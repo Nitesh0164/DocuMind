@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+chroma_db/
+uploads/
+*.db
+.DS_Store
+finetune/outputs/
+node_modules/
+frontend/dist/
+*.gguf
+*.safetensors
