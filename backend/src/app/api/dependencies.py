@@ -1,17 +1,65 @@
-"""Builds the services that routes ask for with `Depends`."""
+"""Builds what routes ask for with `Depends`: services, and the current user."""
 
+from collections.abc import AsyncIterator
 from typing import Annotated
 
 from fastapi import Depends, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
+from app.core.exceptions import AuthenticationError, PermissionDeniedError
+from app.core.security import TokenType
+from app.models import User, UserRole
 from app.repositories.health import HealthRepository
+from app.repositories.user import UserRepository
+from app.services.auth import AuthService
 from app.services.health import HealthService
+
+# request.app.state is filled once, in the lifespan in app/main.py.
 
 
 def get_health_service(request: Request) -> HealthService:
-    # engine and redis are created once, in the lifespan in app/main.py.
     state = request.app.state
     return HealthService(HealthRepository(state.engine, state.redis))
 
 
+async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
+    """One database session per request. Anything not committed is undone at the end."""
+    async with request.app.state.session_factory() as session:
+        yield session
+
+
+def get_auth_service(session: Annotated[AsyncSession, Depends(get_session)]) -> AuthService:
+    return AuthService(UserRepository(session), session, get_settings())
+
+
 HealthServiceDep = Annotated[HealthService, Depends(get_health_service)]
+AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
+
+# Reads "Authorization: Bearer <token>" and adds the Authorize button to the API docs.
+# auto_error=False: we raise our own error, in our own shape.
+_bearer = HTTPBearer(auto_error=False)
+
+
+async def get_current_user(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    service: AuthServiceDep,
+) -> User:
+    """Return the logged-in user, or stop the request with a 401."""
+    if credentials is None:
+        raise AuthenticationError("Not authenticated")
+    return await service.get_user_for_token(credentials.credentials, TokenType.ACCESS)
+
+
+CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+async def require_admin(user: CurrentUser) -> User:
+    """Return the logged-in admin, or stop the request with a 403."""
+    if user.role is not UserRole.ADMIN:
+        raise PermissionDeniedError("Admin access required")
+    return user
+
+
+AdminUser = Annotated[User, Depends(require_admin)]

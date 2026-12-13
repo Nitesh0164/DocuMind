@@ -73,7 +73,9 @@ async def rolled_back_session(engine: AsyncEngine) -> AsyncIterator[AsyncSession
         transaction = await connection.begin()
         try:
             async with AsyncSession(
-                bind=connection, join_transaction_mode="create_savepoint"
+                bind=connection,
+                join_transaction_mode="create_savepoint",
+                expire_on_commit=False,  # like create_session_factory in the app
             ) as session:
                 yield session
         finally:

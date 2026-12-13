@@ -33,7 +33,7 @@ the working rules are in `CLAUDE.md`.
 ### Phase 1 — Database + auth
 
 - [x] 1.1 SQLAlchemy async models + Alembic migrations
-- [ ] 1.2 Register, login, JWT, argon2, roles
+- [x] 1.2 Register, login, JWT, argon2, roles
 
 ### Phase 2 — LLM layer
 
@@ -540,3 +540,102 @@ add. PLAN.md has no phase for deleting documents or users yet.
   says `Expected server "documind-docker"`, run `make up` once.
 - **Saving related rows needs a `flush()` in between.** Without `relationship()`,
   SQLAlchemy does not know that the user must be saved before the document.
+
+## 2026-12-13 — Phase 1.2: Registration, login and roles
+
+**Built:** People can register, log in and make requests as themselves. Passwords are
+stored as Argon2id hashes. Login returns a short access token and a longer refresh token.
+Routes can ask for the current user or for an admin.
+
+**Files:**
+- New in `backend/src/app/`: `core/security.py`, `schemas/auth.py`, `schemas/user.py`,
+  `repositories/user.py`, `services/auth.py`, `api/v1/auth.py`
+- New tests: `tests/test_security.py`, `tests/test_auth_service.py`,
+  `tests/test_auth_routes.py`, `tests/test_database.py`, `tests/integration/test_auth.py`
+- Changed: `api/dependencies.py`, `api/v1/router.py`, `core/config.py`,
+  `core/database.py`, `core/exceptions.py`, `main.py`, `tests/conftest.py`,
+  `tests/test_config.py`, `tests/integration/conftest.py`, `docker-compose.yml`,
+  `.env.example`, `pyproject.toml`, `uv.lock` (added argon2-cffi, pyjwt,
+  email-validator)
+
+**How it works:** At login the service finds the user, checks the password against the
+stored hash and signs two tokens. The client sends the access token with every request.
+`get_current_user` checks its signature, expiry and type, then loads the user from the
+database, so a deactivated account stops working at once. `require_admin` also checks the
+role. When the access token expires, the client trades the refresh token for a new one.
+
+**Key concepts:**
+- **Password hashing:** a one-way calculation. At login we hash again and compare. Argon2
+  is slow and needs much memory on purpose, which makes guessing expensive.
+- **Salt:** random data in each hash, so equal passwords get different hashes.
+- **JWT:** a signed note with the user's ID and an expiry time. Anyone can read it, but
+  only the server can sign it. So it must not contain secrets.
+- **Access and refresh token:** the access token travels with every request, so it lives
+  only 15 minutes. The refresh token is used rarely and lives 7 days.
+- **401 and 403:** 401 means "I do not know who you are", 403 means "I know, but you may
+  not do this".
+- **Timing attack:** learning something from how long an answer takes.
+
+**Decisions:**
+- **The role is read from the database, not stored in the token**, so a change takes
+  effect at once.
+- **Refreshing gives no new refresh token**, otherwise a stolen one could be renewed
+  forever. The user logs in again after 7 days.
+- **JSON login**, not FastAPI's form login, so every request is a Pydantic schema.
+- **The service commits**, not a step after the request, so we never answer "created"
+  for something that was not saved.
+- **19 MiB for Argon2**, the OWASP minimum, not the library's 64 MiB, because several
+  logins at once could fill a small server.
+- **Hashing runs in a separate thread**, so it does not freeze other requests.
+
+**Known limits, accepted in the plan:**
+- No limit on login attempts until Phase 9.1. The app must not be public before that.
+- No logout on the server. A stolen refresh token works for up to 7 days, unless the
+  account is deactivated.
+- Registration shows that an email is taken. There is no email verification and no
+  password reset.
+- The first admin is set by hand, after registering normally:
+  `docker compose exec postgres psql -U documind -d documind -c "UPDATE users SET role='admin' WHERE email='you@example.com'"`
+
+**Commands:**
+- `http://127.0.0.1:8000/api/v1/docs` lets me try the routes. Paste the access token into
+  "Authorize".
+- `make test-all` runs everything. It needs `make up` first.
+- `JWT_SECRET` in `.env` is required. `.env.example` shows how to create one. Changing it
+  logs everyone out.
+
+**Verified:**
+- 110 unit and 48 integration tests pass. Coverage is 95% for `make test` and 99% for
+  `make test-all`.
+- 14 protections were removed on purpose, one at a time. A test failed each time.
+- On the real stack, a failed login took the same time for a known and an unknown email:
+  medians of 25.7 ms and 25.6 ms over 30 tries each.
+- Health answered in about 0.1 s while 20 logins were running.
+- After registering and logging in, the API log held no email, password, hash or token.
+- Five registrations with one email at the same moment created one account.
+- **Phase 1 as a whole:** the tables from 1.1 needed no change, and models and migration
+  still match. Registration and login work in Docker and with `make dev`. The development
+  database and the other PostgreSQL data were the same before and after.
+
+**Interview Q&A:**
+1. *Why Argon2 and not SHA-256?* SHA-256 is built to be fast, so an attacker can try
+   billions of passwords per second. Argon2 is slow and needs memory for every try, which
+   also makes graphics cards much less useful.
+2. *What is the weak point of JWTs?* A signed token is valid until it expires, so it
+   cannot simply be taken back. We keep access tokens short and load the user on every
+   request, so deactivating an account works at once. Ending a single stolen refresh token
+   would need a table of tokens.
+3. *How do you avoid revealing who has an account?* Login gives one answer for every
+   failure, and hashes a password even if the user does not exist, so the time is similar.
+
+**Gotchas:**
+- **A password with half of a Unicode character caused a 500.** JSON can contain
+  `"\ud800"`, which cannot be encoded. It is now refused with a 422.
+- **My first test for that was wrong.** It sent no JSON content type, so it failed for
+  another reason. A test must fail for the right reason before the fix.
+- **SQLAlchemy errors quote the values of the failed statement**, which could put a
+  password hash into the logs. `hide_parameters=True` turns that off.
+- **The test session must be set up like the real one.** Without
+  `expire_on_commit=False` the tests failed with `MissingGreenlet`, but the app did not.
+- **Some addresses are refused even if they look right**, for example those ending in
+  `.test`, because they can never exist. Use `example.com` for tries.

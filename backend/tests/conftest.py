@@ -14,6 +14,7 @@ import pytest
 os.environ["DATABASE_URL"] = "postgresql+asyncpg://user:secret@postgres.test:5432/documind"
 os.environ["REDIS_URL"] = "redis://redis.test:6379/0"
 os.environ["LOG_LEVEL"] = "INFO"
+os.environ["JWT_SECRET"] = "only-for-tests-" + "x" * 32
 
 from app.core.logging import configure_logging  # noqa: E402
 
