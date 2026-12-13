@@ -27,7 +27,7 @@ the working rules are in `CLAUDE.md`.
 
 - [x] 0.1 Monorepo structure + Makefile
 - [x] 0.2 docker-compose: postgres, redis, api, worker, frontend
-- [ ] 0.3 Core: config, JSON logging, exception handlers, health check
+- [x] 0.3 Core: config, JSON logging, exception handlers, health check
 - [ ] 0.4 Tooling: pre-commit, .env.example, pytest coverage, test DB fixture
 
 ### Phase 1 — Database + auth
@@ -264,3 +264,103 @@ result back to Redis, where the caller reads it.
   another project.
 - **`localhost` timed out on Windows.** It tries IPv6 (`::1`) first, and Windows takes
   about 2 s to give up, but arq waits 1 s per attempt. Use `127.0.0.1` in `.env` too.
+
+## 2026-12-13 — Phase 0.3: Core (settings, JSON logs, errors, health)
+
+**Built:** Every log line from our code and from the API and worker libraries is now
+JSON. Each request gets an ID that appears in its logs, its response header and any
+error. All errors have the same shape. `/api/v1/health` reports whether PostgreSQL
+and Redis really answer.
+
+**Files:**
+- New in `backend/src/app/`: `core/logging.py`, `core/middleware.py`,
+  `core/exceptions.py`, `core/database.py`, `core/redis.py`, `schemas/error.py`,
+  `schemas/health.py`, `repositories/health.py`, `services/health.py`,
+  `api/dependencies.py`, `api/v1/__init__.py`, `api/v1/router.py`, `api/v1/health.py`
+- New tests: `tests/test_logging.py`, `tests/test_errors.py`, `tests/test_health.py`,
+  `tests/integration/test_health_endpoint.py`
+- Changed: `core/config.py`, `main.py`, `worker.py`, `tests/conftest.py`,
+  `tests/test_config.py`, `tests/test_worker.py`, `pyproject.toml`, `uv.lock` (added
+  structlog, SQLAlchemy, asyncpg; redis is now listed directly), `docker-compose.yml`,
+  `.env.example`
+
+**How it works:** `RequestContextMiddleware` wraps every request. It creates a
+`request_id`, stores it for the length of the request, and at the end adds it to the
+response and writes one `request_finished` line. The health route asks
+`HealthService`, which asks `HealthRepository` to run `SELECT 1` and `PING` at the
+same time, with a limit of 2 s each. The answer is 200 if both work, otherwise 503.
+
+**Key concepts:**
+- **Structured logging:** a log line is a set of named fields, not a sentence, so
+  tools can search it, for example for every line with `status` 500.
+- **Context variables:** storage that belongs to one async task. Like `MDC` in Java,
+  but a thread-local would not work here, because one thread serves many requests.
+- **ASGI middleware:** code around every request, like a servlet `Filter`.
+- **Exception handlers:** one place that turns errors into responses, like
+  `@RestControllerAdvice`. Services raise an `AppError` and know nothing about HTTP
+  responses.
+- **Dependency injection:** the route asks for a `HealthService` and FastAPI builds
+  it. Tests swap in a fake one.
+- **Connection pool:** opening a database connection is slow, so the engine keeps
+  some open and reuses them, like HikariCP.
+- **Lifespan:** code that runs at startup and shutdown, like `@PostConstruct` and
+  `@PreDestroy`.
+
+**Decisions:**
+- **structlog**, not a hand-written JSON formatter, because fields and request context
+  are built in.
+- **Plain ASGI middleware**, not `BaseHTTPMiddleware`, which has known problems with
+  context variables and adds overhead to streaming.
+- **Crashes are caught in our middleware**, not with `exception_handler(Exception)`.
+  Starlette runs that handler outside our middleware, so the 500 would have no ID
+  header and the crash would be logged twice.
+- **The 503 from health keeps the health report**, not the standard error shape,
+  because the point is to show which part failed. It is the only exception.
+- **The API starts even if a data store is down**, so health can report it and the API
+  recovers by itself.
+- **Nothing secret in output:** validation errors leave out the value, request logs
+  leave out the query string, tracebacks leave out local variables, and settings
+  errors leave out the address.
+
+**Commands:**
+- `curl.exe -i http://127.0.0.1:8000/api/v1/health` shows the report.
+- `docker compose logs api | Select-String "<request_id>"` finds one request.
+- `LOG_LEVEL=DEBUG` in `.env` shows more detail.
+
+**Verified:**
+- 43 unit tests and 2 integration tests pass.
+- With Redis stopped, and then with PostgreSQL stopped, health answered 503 in 2.0 s
+  and named the right part. After each restart it answered 200, without an API restart.
+- Docker marked the API `unhealthy` 48 s after Redis stopped.
+- Compose Watch `rebuild`, left open in 0.2: adding the Python packages changed
+  `uv.lock`, and Watch rebuilt both backend images and replaced both containers in
+  about 115 s. The frontend `package-lock.json` rule is still untested.
+
+**Interview Q&A:**
+1. *How do you trace one request through the logs?* Middleware gives it an ID and
+   stores it in a context variable. The logger adds it to every line, and the user sees
+   it in the error, so a support message leads straight to the right lines.
+2. *Why does the health check test the database and Redis?* A process can run and
+   still be useless. A check of the dependencies shows if it can do its work. The risk
+   is that a platform restarts a healthy API because the database is down, so large
+   systems use two checks: liveness (is it running?) and readiness (can it work?).
+3. *What does the user see when the code crashes?* A general message and a request ID.
+   The traceback goes only to the logs, because it can reveal how the system works.
+
+**Gotchas:**
+- **The worker crashed when Redis stopped and stayed down.** arq exits when it loses
+  Redis. This was already so in 0.2, and the outage test exposed it. Fixed with
+  `restart: on-failure` in Compose.
+- **arq replaces the logging setup** after it imports our file. `--custom-log-dict`
+  makes it use our JSON setup.
+- **Two test files were both named `test_health.py`**, which mypy and pytest refused.
+  The integration test is now `test_health_endpoint.py`.
+- **Some lines are still plain text:** three lines from Uvicorn's `--reload` parent
+  process, and the traceback when the worker process itself dies.
+- **A stopped container causes a timeout, not "connection refused"**, so the logged
+  reason was `TimeoutError()`.
+
+**Final check (added after a second full run):** all the tests and both outage tests
+passed again. A crash was also tried on a real Uvicorn server, with a temporary route
+outside the project: the user got a 500 with the request ID and no internal details,
+and the traceback was logged exactly once, as JSON.

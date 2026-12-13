@@ -9,6 +9,7 @@ x-backend: &backend
     # Inside Docker, containers reach each other by service name, not localhost.
     DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-documind}:${POSTGRES_PASSWORD:-documind}@postgres:5432/${POSTGRES_DB:-documind}
     REDIS_URL: redis://redis:6379/0
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
 
 services:
   postgres:
@@ -56,12 +57,12 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      # Phase 0.3 replaces this with /api/v1/health.
+      # Fails on a 503, which means that Postgres or Redis does not answer.
       test:
         - CMD
         - python
         - -c
-        - "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/api/v1/openapi.json', timeout=3)"
+        - "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=4)"
       interval: 10s
       timeout: 5s
       retries: 5
@@ -80,7 +81,9 @@ services:
 
   worker:
     <<: *backend
-    command: ["arq", "app.worker.WorkerSettings"]
+    command: ["arq", "app.worker.WorkerSettings", "--custom-log-dict", "app.worker.LOG_CONFIG"]
+    # arq exits when it loses Redis and relies on being started again.
+    restart: on-failure
     depends_on:
       redis:
         condition: service_healthy
