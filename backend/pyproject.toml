@@ -60,10 +60,24 @@ markers = ["integration: needs the running Docker stack"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
+[tool.coverage.run]
+source = ["app"]
+# Also check that both outcomes of every `if` were tested.
+branch = true
+# SQLAlchemy's async code runs in greenlets. Unless coverage follows them, lines that
+# ran can be reported as missed.
+concurrency = ["thread", "greenlet"]
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+skip_covered = true # list only files that still have gaps
+
 [dependency-groups]
 dev = [
     "httpx>=0.29.0",
     "mypy>=2.4.1",
+    "pre-commit>=4.7.0",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",

@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from app.api.dependencies import get_health_service
 from app.main import create_app
 from app.services.health import HealthService
-from conftest import ReadLogs
+from tests.conftest import ReadLogs
 
 
 class FakeProbe:

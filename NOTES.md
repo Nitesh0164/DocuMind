@@ -28,7 +28,7 @@ the working rules are in `CLAUDE.md`.
 - [x] 0.1 Monorepo structure + Makefile
 - [x] 0.2 docker-compose: postgres, redis, api, worker, frontend
 - [x] 0.3 Core: config, JSON logging, exception handlers, health check
-- [ ] 0.4 Tooling: pre-commit, .env.example, pytest coverage, test DB fixture
+- [x] 0.4 Tooling: pre-commit, .env.example, pytest coverage, test DB fixture
 
 ### Phase 1 — Database + auth
 
@@ -364,3 +364,86 @@ same time, with a limit of 2 s each. The answer is 200 if both work, otherwise 5
 passed again. A crash was also tried on a real Uvicorn server, with a temporary route
 outside the project: the user got a 500 with the request ID and no internal details,
 and the traceback was logged exactly once, as JSON.
+
+## 2026-12-13 — Phase 0.4: Tooling (Git hooks, coverage, test database)
+
+**Built:** Every `git commit` now runs quick checks and stops if one fails. The tests
+report how much code they ran and fail below 80%. Tests that need a database get their
+own one, and everything they write is undone.
+
+**Files:**
+- New: `.pre-commit-config.yaml`, `backend/tests/integration/conftest.py`,
+  `backend/tests/integration/test_database.py`, `backend/tests/test_database_guard.py`,
+  and an empty `__init__.py` in `backend/tests/` and `backend/tests/integration/`
+- Changed: `Makefile`, `backend/pyproject.toml`, `backend/uv.lock` (added pre-commit),
+  `.env.example`, `tests/test_config.py`, `tests/integration/test_worker_queue.py`, and
+  the import lines of the other tests that use `conftest.py`
+
+**How it works:** `make hooks` puts a small script in `.git/hooks`. Git runs it before
+each commit, and it runs the checks that match the changed files. For database tests,
+the `db_session` fixture opens a transaction, gives the session to the test, and rolls
+the transaction back at the end.
+
+**Key concepts:**
+- **Git hook:** a script Git runs at a certain moment. It is not stored in the
+  repository, so everyone who clones the project runs `make hooks` or `make install`.
+- **Line and branch coverage:** which lines ran, and whether both outcomes of each `if`
+  were tried, like JaCoCo. It shows what is untested, not whether the tests are good.
+- **Fixture:** setup code that pytest passes to a test by name. Code after `yield` is
+  the clean-up.
+- **Transaction rollback:** undoes all changes since the transaction began. In
+  PostgreSQL this includes CREATE TABLE. Like `@Transactional` on a Spring test.
+- **Savepoint:** a bookmark inside a transaction. The code under test may call
+  `commit()`, but it only sets a savepoint, so the outer rollback still undoes it.
+
+**Decisions:**
+- **Hooks run our own ruff, mypy and ESLint**, not copies managed by pre-commit, so a
+  hook and `make lint` always use the same version.
+- **Real PostgreSQL**, not SQLite, because SQLite behaves differently and could hide
+  errors.
+- **A second database in our container**, not Testcontainers, so there is no new
+  dependency.
+- **The name must end in `_test`**, or the fixture refuses to run. The application's
+  settings do not know this database at all.
+- **No tests in the hook**, because slow hooks get skipped. CI will run them.
+- **Tests are packages now**, because two `conftest.py` files would clash like the two
+  `test_health.py` files did in 0.3.
+
+**Commands:**
+- `make hooks` installs the Git hook.
+- `uv --directory backend run pre-commit run --all-files` runs every hook by hand.
+- `make test` runs the tests that need no Docker, with coverage.
+- `make up`, then `make test-all`, runs everything. This shows the full coverage.
+- `TEST_DATABASE_URL` points the database tests to another server if needed.
+
+**Verified:**
+- 51 unit and 6 integration tests pass. Coverage is 96% for `make test` and 99% for
+  `make test-all`. An impossible limit of 99.9% made the run fail, as it should.
+- In a throwaway copy, the hook blocked: bad formatting, an unused import, an undefined
+  name, a type error, an ESLint error, a fake API key, `.env`, `.env.local`, a private
+  key, a 2 MB file and broken YAML. Good commits passed in 2 to 3 seconds.
+- **Isolation:** a dump of the development database, the details of the
+  `insightvault-ai_pgdata` volume, the old container and the Windows PostgreSQL service
+  were the same before and after. `documind_test` had no tables left.
+- **Phase 0 as a whole:** `make lint`, `test`, `up`, `down` and `dev` work, and health
+  answers 200 both in Docker and with `make dev`. `make migrate` fails until Phase 1.1
+  adds Alembic. `make install` was not run in full, only its three steps separately in
+  the throwaway copy.
+
+**Interview Q&A:**
+1. *How do your tests stay independent of each other?* Each database test runs in a
+   transaction that is rolled back, even if the code commits or crashes. The order of
+   the tests does not matter.
+2. *Is 80% coverage enough?* It is a floor, not a goal. It catches new code without any
+   tests. Coverage only shows that lines ran, so the checks in the tests matter more.
+3. *Can a developer skip the hooks?* Yes, with `git commit --no-verify`. Hooks give fast
+   feedback, but only CI on the server can enforce the rules.
+
+**Gotchas:**
+- **The hook stores the path of `backend/.venv`.** After moving the project or deleting
+  that folder, run `make install` or `make hooks` again.
+- **When ruff fixes a file, the commit still stops.** Run `git add` and commit again.
+- **The key check finds keys that start with `sk-`** (OpenAI, Langfuse). It does not know
+  every kind of secret.
+- **The greenlet setting for coverage made no difference yet:** the result was the same
+  without it. It is kept for the larger database code from Phase 1 on.

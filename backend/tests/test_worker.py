@@ -4,7 +4,7 @@ from structlog.contextvars import bound_contextvars
 
 from app.core.logging import get_logger
 from app.worker import WorkerSettings, bind_job_id, ping
-from conftest import ReadLogs
+from tests.conftest import ReadLogs
 
 
 async def test_ping_returns_pong() -> None:

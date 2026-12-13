@@ -1,0 +1,60 @@
+# Checks that run on every `git commit`, only for the kinds of files that changed.
+# Install them once with `make hooks`. Run them by hand on everything with
+# `uv --directory backend run pre-commit run --all-files`.
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-added-large-files
+        args: ["--maxkb=1024"]
+      - id: check-merge-conflict
+      - id: check-toml
+      - id: check-yaml
+      - id: detect-private-key
+
+  # "local" hooks run the tools this project already has, in the versions recorded in
+  # uv.lock and package-lock.json, so they can never disagree with `make lint`.
+  - repo: local
+    hooks:
+      - id: no-env-file
+        name: block .env files
+        language: fail
+        entry: .env files hold secrets and must not be committed. Use .env.example instead.
+        files: (^|/)\.env(\..+)?$
+        exclude: (^|/)\.env\.example$
+
+      - id: no-api-keys
+        name: block API keys
+        language: pygrep
+        # Real OpenAI and Langfuse secret keys, not the short "sk-..." in .env.example.
+        entry: sk-[A-Za-z0-9_-]{20,}
+
+      - id: ruff-check
+        name: ruff check
+        language: system
+        entry: uv --directory backend run ruff check --fix
+        files: ^backend/.*\.py$
+        pass_filenames: false
+
+      - id: ruff-format
+        name: ruff format
+        language: system
+        entry: uv --directory backend run ruff format
+        files: ^backend/.*\.py$
+        pass_filenames: false
+
+      - id: mypy
+        name: mypy
+        language: system
+        entry: uv --directory backend run mypy
+        # Whole project: a change in one file can break the types in another.
+        files: ^backend/(.*\.py|pyproject\.toml|uv\.lock)$
+        pass_filenames: false
+
+      - id: eslint
+        name: eslint
+        language: system
+        entry: npm --prefix frontend run lint
+        files: ^frontend/.*\.(ts|tsx|js)$
+        pass_filenames: false

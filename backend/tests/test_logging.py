@@ -5,7 +5,7 @@ import logging
 from structlog.contextvars import bound_contextvars
 
 from app.core.logging import get_logger
-from conftest import ReadLogs
+from tests.conftest import ReadLogs
 
 
 def test_our_log_lines_are_json_with_fields(read_logs: ReadLogs) -> None:
