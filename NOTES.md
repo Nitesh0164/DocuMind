@@ -25,9 +25,9 @@ the working rules are in `CLAUDE.md`.
 
 ### Phase 0 — Scaffold
 
-- [ ] 0.1 Monorepo structure + Makefile
-- [ ] 0.2 docker-compose: postgres, redis, api, worker, frontend
-- [ ] 0.3 Core: config, JSON logging, exception handlers, health check
+- [x] 0.1 Monorepo structure + Makefile
+- [x] 0.2 docker-compose: postgres, redis, api, worker, frontend
+- [x] 0.3 Core: config, JSON logging, exception handlers, health check
 - [ ] 0.4 Tooling: pre-commit, .env.example, pytest coverage, test DB fixture
 
 ### Phase 1 — Database + auth
@@ -91,3 +91,276 @@ the working rules are in `CLAUDE.md`.
 ## Log
 
 <!-- Append new entries below, using the template in CLAUDE.md. -->
+
+## 2026-12-12 — Phase 0.1: Monorepo structure + Makefile
+
+**Built:** One repository holding a FastAPI backend and a React frontend. Both
+start with `make dev`, and both have linting, strict type checks and tests.
+There is no business logic yet.
+
+**Files:**
+- Root: `Makefile`, `.gitattributes`, `.gitignore` (changed), `NOTES.md` (changed)
+- Backend: `backend/pyproject.toml`, `uv.lock`, `.python-version`, `README.md`,
+  `src/app/main.py`, `src/app/py.typed`, `tests/test_main.py`, and an
+  `__init__.py` in `app/` and in each layer: `api`, `services`, `repositories`,
+  `models`, `schemas`, `core`, `llm`
+- Frontend: `package.json`, `package-lock.json`, `vite.config.ts`,
+  `eslint.config.js`, `tsconfig*.json`, `index.html`, `.gitignore`, `README.md`,
+  `public/favicon.svg`, `src/main.tsx`, `src/App.tsx`, `src/App.test.tsx`,
+  `src/index.css`, `src/test/setup.ts`
+- Placeholders: `evals/README.md`, `finetune/README.md`, `docs/README.md`,
+  `.github/.gitkeep`
+
+**How it works:** `make dev` starts two servers. Uvicorn imports `app` from
+`app/main.py` and serves the API on port 8000. Vite serves the React page on port
+5173. Both reload when a file is saved. `create_app()` builds the API object, and
+the tests call that same function to get their own copy of the app.
+
+**Key concepts:**
+- **App factory:** a function that builds the app. Each test gets a fresh app, so
+  a change made in one test cannot leak into another.
+- **ASGI:** the standard interface between an async Python web app and its server.
+  FastAPI is the app, Uvicorn is the server. Because the interface is standard,
+  tests can call the app in memory through `ASGITransport`, with no network port.
+- **src layout:** code lives in `backend/src/app`, so Python can only import it
+  once it is installed as a package. uv installs it in editable mode, so edits
+  still apply at once.
+- **Lockfiles:** `pyproject.toml` and `package.json` say which versions are
+  allowed. `uv.lock` and `package-lock.json` record the exact versions installed,
+  so every machine gets the same ones.
+- **Static checks:** ruff finds style problems and likely bugs, and mypy checks
+  types. Both work without running the code.
+
+**Decisions:**
+- **src layout**, not a flat `backend/app/`. With a flat layout, imports can work
+  only because of the current folder, then fail inside Docker.
+- **React 18 and ESLint**, not the React 19 and oxlint that the current Vite
+  template generates, because our agreed stack names them.
+- **TypeScript 6.0**, not 7.0, because typescript-eslint supports versions below
+  6.1 only.
+- **jsdom 29**, not 31, because versions 30 and up need Node 24.15 or later and
+  this machine has 24.14.1.
+- **Dependencies added only when a step needs them**, not all at once, so each one
+  has a clear reason to be there.
+
+**Commands:** from the repository root:
+- `make install` installs everything from the lockfiles.
+- `make dev` starts both servers. Ctrl+C stops them.
+- `make lint` runs ruff, mypy, ESLint and the frontend build.
+- `make test` runs pytest and Vitest.
+- `make up` and `make down` need Phase 0.2. `make migrate` needs Phase 1.1.
+
+**Interview Q&A:**
+1. *Why use an app factory instead of one global app?* It gives each test an
+   isolated app and lets configuration be passed in when the app is built. The
+   module still exposes one `app` object, because Uvicorn needs something to import.
+2. *Why a src layout?* It makes tests run against the installed package rather than
+   whatever is in the current folder, so packaging mistakes show up early.
+3. *Why split the backend into api, services, repositories and models?* Each layer
+   has one job. Routes handle HTTP, services hold business rules, repositories run
+   queries. I can test business rules without HTTP and change the database code
+   without touching routes.
+
+**Gotchas:**
+- uv warns that `VIRTUAL_ENV` does not match when the old root `.venv` is active.
+  It is harmless, because uv uses `backend/.venv` anyway. Run `deactivate` to
+  remove the warning.
+- uv may warn that it failed to hardlink files because its cache and the project
+  can be on different drives. It copies the files instead, which is only slower.
+- pytest-asyncio warned about an unset fixture loop scope. Fixed by setting
+  `asyncio_default_fixture_loop_scope = "function"` in `pyproject.toml`.
+- The API did not respond in the first scripted `make dev` test. The log folder for
+  that test did not exist, so there were no logs and the cause is unconfirmed. After
+  creating the folder, the next four `make dev` runs all worked.
+
+## 2026-12-13 — Phase 0.2: Docker Compose stack
+
+**Built:** One command, `make up`, starts five containers: PostgreSQL, Redis, the
+API, a background worker and the frontend. A test job called `ping` proves that
+work can be handed from one process to another through Redis. `make watch` copies
+code edits into the running containers.
+
+**Files:**
+- Root: `docker-compose.yml`, `Makefile` (changed), `.env.example` (changed)
+- Backend: `Dockerfile`, `.dockerignore`, `src/app/core/config.py`,
+  `src/app/worker.py`, `pyproject.toml` and `uv.lock` (changed: arq,
+  pydantic-settings), `tests/conftest.py`, `tests/test_config.py`,
+  `tests/test_worker.py`, `tests/integration/test_worker_queue.py`
+- Frontend: `Dockerfile`, `.dockerignore`
+
+**How it works:** Each Dockerfile is a recipe for an image. Compose starts
+containers from those images on one private network, where each service name works
+as an address, such as `redis:6379`. Postgres and Redis start first. The API waits
+until both are healthy, and the worker waits for Redis. For a job, the caller
+writes the job to Redis, the worker picks it up, runs the function and writes the
+result back to Redis, where the caller reads it.
+
+**Key concepts:**
+- **Image and container:** an image is a read-only template. A container is a
+  running copy of it and can be thrown away.
+- **Layer cache:** each Dockerfile step is saved. We copy the lockfile and install
+  packages before copying our code, so a code edit does not reinstall packages.
+- **Health check:** a command Docker repeats to ask "does this service work?". A
+  process can be running and still be unable to answer.
+- **Named volume:** storage that lives outside the container. `make down` deletes
+  containers but keeps volumes. `docker compose down --volumes` deletes the data.
+- **Job queue (Redis + arq):** slow work, such as indexing a PDF, is put in a queue
+  so the API can answer at once. A separate worker process does the work.
+- **Compose Watch:** `sync` copies a changed file, `sync+restart` also restarts the
+  container, and `rebuild` builds a new image when a lockfile changes.
+- **Port mapping:** `127.0.0.1:5433:5432` means port 5433 on this machine leads to
+  port 5432 in the container, and only this machine can connect.
+- **Typed settings:** `Settings` reads environment variables once and stops the app
+  with a clear error if one is missing or invalid.
+
+**Decisions:**
+- **arq**, not Celery, because arq is built for async Python like our API.
+- **Compose Watch**, not bind mounts. File change events from a Windows folder are
+  unreliable inside Linux containers, and a mount would hide the image's packages.
+- **Port 5433**, not 5432, because a PostgreSQL 18 service on this machine uses 5432.
+- **Own volumes** (`documind_postgres_data`, `documind_redis_data`), not a shared
+  database, so this project cannot damage another project's data.
+- **Integration tests run only on request**, so `make test` works without Docker.
+- **`127.0.0.1`**, not a longer arq timeout, for the `localhost` problem below. A
+  longer timeout would still lose 2 seconds on each connection.
+
+**Commands:**
+- `make up` builds and starts everything, and waits until it is healthy.
+- `docker compose ps` shows the state. `docker compose logs -f worker` follows a log.
+- `make test-integration` sends a real `ping` job. It needs the stack running.
+- `make watch` starts the stack with live code updates. Ctrl+C stops it.
+- `make infra` starts only Postgres and Redis, for use with `make dev`.
+- `make down` stops everything and keeps the data.
+
+**Verified:**
+- All five containers became healthy.
+- `ping` returned `pong`. With the worker stopped, the job waited in Redis and ran
+  18.65 s later when the worker came back.
+- Watch: an API edit was live in about 3 s, the worker restarted and ran the edited
+  job, and the frontend updated through Vite. Not tested: the `rebuild` rules.
+- A Postgres row and a Redis key survived `make down` and `make up`.
+- The existing PostgreSQL service, the `aichatbot-postgres` container and the
+  details of the `insightvault-ai_pgdata` volume were the same before and after.
+
+**Interview Q&A:**
+1. *Why a separate worker instead of doing the work in the API?* Slow work would
+   keep the user waiting and use up the API's capacity. With a queue the API answers
+   at once, jobs wait if the worker is down, and workers can be scaled separately.
+2. *What does `depends_on` with `service_healthy` add?* Plain `depends_on` only waits
+   for the container to start. A database needs more time before it accepts
+   connections, so we wait for its health check to pass.
+3. *What happens to the data when a container is deleted?* Anything inside the
+   container is lost. Data in a named volume stays, and a new container can use it.
+
+**Gotchas:**
+- **Damaged images after the Docker storage problem.** `docker images` listed all six,
+  but two had damaged files. In `node:24-slim`, `npm ci` failed with
+  `ERR_INVALID_PACKAGE_CONFIG`. In the `uv` image, the `uv` program was 0 bytes.
+  Linux ran the empty file as an empty script and reported success, so the build
+  passed and the containers failed later with code 127, "command not found".
+- **Pulling again did not repair the Node image**, most likely because the build cache
+  still held the damaged layers. We removed the image and today's cache entries by
+  ID, then pulled again. `docker builder prune` would also have cleared the cache of
+  another project.
+- **`localhost` timed out on Windows.** It tries IPv6 (`::1`) first, and Windows takes
+  about 2 s to give up, but arq waits 1 s per attempt. Use `127.0.0.1` in `.env` too.
+
+## 2026-12-13 — Phase 0.3: Core (settings, JSON logs, errors, health)
+
+**Built:** Every log line from our code and from the API and worker libraries is now
+JSON. Each request gets an ID that appears in its logs, its response header and any
+error. All errors have the same shape. `/api/v1/health` reports whether PostgreSQL
+and Redis really answer.
+
+**Files:**
+- New in `backend/src/app/`: `core/logging.py`, `core/middleware.py`,
+  `core/exceptions.py`, `core/database.py`, `core/redis.py`, `schemas/error.py`,
+  `schemas/health.py`, `repositories/health.py`, `services/health.py`,
+  `api/dependencies.py`, `api/v1/__init__.py`, `api/v1/router.py`, `api/v1/health.py`
+- New tests: `tests/test_logging.py`, `tests/test_errors.py`, `tests/test_health.py`,
+  `tests/integration/test_health_endpoint.py`
+- Changed: `core/config.py`, `main.py`, `worker.py`, `tests/conftest.py`,
+  `tests/test_config.py`, `tests/test_worker.py`, `pyproject.toml`, `uv.lock` (added
+  structlog, SQLAlchemy, asyncpg; redis is now listed directly), `docker-compose.yml`,
+  `.env.example`
+
+**How it works:** `RequestContextMiddleware` wraps every request. It creates a
+`request_id`, stores it for the length of the request, and at the end adds it to the
+response and writes one `request_finished` line. The health route asks
+`HealthService`, which asks `HealthRepository` to run `SELECT 1` and `PING` at the
+same time, with a limit of 2 s each. The answer is 200 if both work, otherwise 503.
+
+**Key concepts:**
+- **Structured logging:** a log line is a set of named fields, not a sentence, so
+  tools can search it, for example for every line with `status` 500.
+- **Context variables:** storage that belongs to one async task. Like `MDC` in Java,
+  but a thread-local would not work here, because one thread serves many requests.
+- **ASGI middleware:** code around every request, like a servlet `Filter`.
+- **Exception handlers:** one place that turns errors into responses, like
+  `@RestControllerAdvice`. Services raise an `AppError` and know nothing about HTTP
+  responses.
+- **Dependency injection:** the route asks for a `HealthService` and FastAPI builds
+  it. Tests swap in a fake one.
+- **Connection pool:** opening a database connection is slow, so the engine keeps
+  some open and reuses them, like HikariCP.
+- **Lifespan:** code that runs at startup and shutdown, like `@PostConstruct` and
+  `@PreDestroy`.
+
+**Decisions:**
+- **structlog**, not a hand-written JSON formatter, because fields and request context
+  are built in.
+- **Plain ASGI middleware**, not `BaseHTTPMiddleware`, which has known problems with
+  context variables and adds overhead to streaming.
+- **Crashes are caught in our middleware**, not with `exception_handler(Exception)`.
+  Starlette runs that handler outside our middleware, so the 500 would have no ID
+  header and the crash would be logged twice.
+- **The 503 from health keeps the health report**, not the standard error shape,
+  because the point is to show which part failed. It is the only exception.
+- **The API starts even if a data store is down**, so health can report it and the API
+  recovers by itself.
+- **Nothing secret in output:** validation errors leave out the value, request logs
+  leave out the query string, tracebacks leave out local variables, and settings
+  errors leave out the address.
+
+**Commands:**
+- `curl.exe -i http://127.0.0.1:8000/api/v1/health` shows the report.
+- `docker compose logs api | Select-String "<request_id>"` finds one request.
+- `LOG_LEVEL=DEBUG` in `.env` shows more detail.
+
+**Verified:**
+- 43 unit tests and 2 integration tests pass.
+- With Redis stopped, and then with PostgreSQL stopped, health answered 503 in 2.0 s
+  and named the right part. After each restart it answered 200, without an API restart.
+- Docker marked the API `unhealthy` 48 s after Redis stopped.
+- Compose Watch `rebuild`, left open in 0.2: adding the Python packages changed
+  `uv.lock`, and Watch rebuilt both backend images and replaced both containers in
+  about 115 s. The frontend `package-lock.json` rule is still untested.
+
+**Interview Q&A:**
+1. *How do you trace one request through the logs?* Middleware gives it an ID and
+   stores it in a context variable. The logger adds it to every line, and the user sees
+   it in the error, so a support message leads straight to the right lines.
+2. *Why does the health check test the database and Redis?* A process can run and
+   still be useless. A check of the dependencies shows if it can do its work. The risk
+   is that a platform restarts a healthy API because the database is down, so large
+   systems use two checks: liveness (is it running?) and readiness (can it work?).
+3. *What does the user see when the code crashes?* A general message and a request ID.
+   The traceback goes only to the logs, because it can reveal how the system works.
+
+**Gotchas:**
+- **The worker crashed when Redis stopped and stayed down.** arq exits when it loses
+  Redis. This was already so in 0.2, and the outage test exposed it. Fixed with
+  `restart: on-failure` in Compose.
+- **arq replaces the logging setup** after it imports our file. `--custom-log-dict`
+  makes it use our JSON setup.
+- **Two test files were both named `test_health.py`**, which mypy and pytest refused.
+  The integration test is now `test_health_endpoint.py`.
+- **Some lines are still plain text:** three lines from Uvicorn's `--reload` parent
+  process, and the traceback when the worker process itself dies.
+- **A stopped container causes a timeout, not "connection refused"**, so the logged
+  reason was `TimeoutError()`.
+
+**Final check (added after a second full run):** all the tests and both outage tests
+passed again. A crash was also tried on a real Uvicorn server, with a temporary route
+outside the project: the user got a 500 with the request ID and no internal details,
+and the traceback was logged exactly once, as JSON.

@@ -1,0 +1,142 @@
+# Local development stack. Start it with `make up`, stop it with `make down`.
+name: documind
+
+# The API and the worker run the same code with different commands.
+x-backend: &backend
+  build: ./backend
+  init: true
+  environment:
+    # Inside Docker, containers reach each other by service name, not localhost.
+    DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-documind}:${POSTGRES_PASSWORD:-documind}@postgres:5432/${POSTGRES_DB:-documind}
+    REDIS_URL: redis://redis:6379/0
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      # Local development defaults only. Production uses real secrets.
+      POSTGRES_USER: ${POSTGRES_USER:-documind}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-documind}
+      POSTGRES_DB: ${POSTGRES_DB:-documind}
+    ports:
+      # 127.0.0.1 keeps the port private to this machine. 5433 avoids a clash
+      # with a PostgreSQL installed directly on it.
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # $$ passes a single $ to the container instead of Compose filling it in.
+      # -h checks the network port, which only opens once first-time setup is done.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    # Write every change to disk, so queued jobs survive a restart.
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    <<: *backend
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # Fails on a 503, which means that Postgres or Redis does not answer.
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=4)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    develop:
+      watch:
+        # Uvicorn --reload notices the copied files and restarts itself.
+        - action: sync
+          path: ./backend/src
+          target: /app/src
+          ignore:
+            - "**/__pycache__/"
+        # The lockfile changes whenever a dependency does.
+        - action: rebuild
+          path: ./backend/uv.lock
+
+  worker:
+    <<: *backend
+    command: ["arq", "app.worker.WorkerSettings", "--custom-log-dict", "app.worker.LOG_CONFIG"]
+    # arq exits when it loses Redis and relies on being started again.
+    restart: on-failure
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "arq", "--check", "app.worker.WorkerSettings"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    develop:
+      watch:
+        # arq does not reload itself, so restart the container after copying.
+        - action: sync+restart
+          path: ./backend/src
+          target: /app/src
+          ignore:
+            - "**/__pycache__/"
+        - action: rebuild
+          path: ./backend/uv.lock
+
+  frontend:
+    build: ./frontend
+    init: true
+    ports:
+      - "127.0.0.1:5173:5173"
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:5173').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    develop:
+      watch:
+        - action: sync
+          path: ./frontend/src
+          target: /app/src
+        - action: sync
+          path: ./frontend/public
+          target: /app/public
+        - action: sync
+          path: ./frontend/index.html
+          target: /app/index.html
+        - action: sync+restart
+          path: ./frontend/vite.config.ts
+          target: /app/vite.config.ts
+        - action: rebuild
+          path: ./frontend/package-lock.json
+
+# Named volumes outlive containers. Only `docker compose down --volumes` deletes them.
+volumes:
+  postgres_data:
+  redis_data:

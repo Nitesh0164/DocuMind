@@ -1,0 +1,37 @@
+"""Shared test setup. pytest loads this file before any test module."""
+
+import json
+import logging
+import os
+from collections.abc import Callable, Iterator
+from io import StringIO
+from typing import Any
+
+import pytest
+
+# The app reads settings on import, so these must be set first. Real environment
+# variables beat the .env file, so tests never use the developer's own values.
+os.environ["DATABASE_URL"] = "postgresql+asyncpg://user:secret@postgres.test:5432/documind"
+os.environ["REDIS_URL"] = "redis://redis.test:6379/0"
+os.environ["LOG_LEVEL"] = "INFO"
+
+from app.core.logging import configure_logging  # noqa: E402
+
+ReadLogs = Callable[[], list[dict[str, Any]]]
+
+
+@pytest.fixture
+def read_logs() -> Iterator[ReadLogs]:
+    """Capture log output. Calling the result parses every line as JSON."""
+    root = logging.getLogger()
+    previous_handlers, previous_level = root.handlers[:], root.level
+    configure_logging("INFO")
+    output = StringIO()
+    handler = root.handlers[0]
+    assert isinstance(handler, logging.StreamHandler)
+    handler.setStream(output)
+
+    yield lambda: [json.loads(line) for line in output.getvalue().splitlines()]
+
+    root.handlers[:] = previous_handlers
+    root.setLevel(previous_level)

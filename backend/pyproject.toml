@@ -1,0 +1,71 @@
+[project]
+name = "documind-backend"
+version = "0.1.0"
+description = "DocuMind API: multimodal RAG assistant"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "arq>=0.28.0",
+    "asyncpg>=0.32.0",
+    "fastapi>=0.168.0",
+    "pydantic-settings>=2.16.4",
+    "redis>=5.3.1,<6",
+    "sqlalchemy[asyncio]>=2.1.10",
+    "structlog>=26.1.0",
+    "uvicorn[standard]>=0.56.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+# The import package is "app", which differs from the project name, so
+# hatchling needs to be told where it lives.
+[tool.hatch.build.targets.wheel]
+packages = ["src/app"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",     # pycodestyle errors
+    "F",     # pyflakes: unused imports, undefined names
+    "I",     # import sorting
+    "UP",    # modern Python syntax
+    "B",     # likely bugs
+    "SIM",   # simplifications
+    "ASYNC", # blocking calls inside async code
+    "S",     # security checks
+    "T20",   # no print()
+    "ANN",   # type annotations required
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"] # pytest relies on assert
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+plugins = ["pydantic.mypy"] # teaches mypy how Settings() is filled in
+files = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Integration tests are skipped unless asked for with `-m integration`.
+addopts = ["--strict-markers", "--strict-config", "-m", "not integration"]
+markers = ["integration: needs the running Docker stack"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "mypy>=2.4.1",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.7",
+]

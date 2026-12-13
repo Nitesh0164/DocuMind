@@ -1,0 +1,7 @@
+# Store and check out text files with LF so scripts work inside Linux containers.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.pdf binary
+*.mp4 binary
