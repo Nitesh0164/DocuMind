@@ -1,18 +1,22 @@
 """Fixtures for tests that need the Docker stack. Start it with `make up`.
 
-Database tests never touch development data. They use a second database, whose name
-must end in "_test", and everything a test writes is undone when the test ends.
+The test database is dropped and rebuilt on every run, so two checks come first:
+1. The address must be exactly documind_test on 127.0.0.1:5433.
+2. The server must report the name that only docker-compose.yml gives it.
+Everything a single test writes is undone when that test ends.
 """
 
 import os
-import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import URL, make_url, text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import URL, Connection, make_url, text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 # The Docker services as seen from the developer's machine. Not "localhost": Windows
@@ -22,13 +26,39 @@ DEFAULT_TEST_DATABASE_URL = (
     "postgresql+asyncpg://documind:documind@127.0.0.1:5433/documind_test"  # local only
 )
 
+# cluster_name in docker-compose.yml
+DOCKER_SERVER_NAME = "documind-docker"
+
+ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"
+
 
 def parse_test_database_url(raw_url: str) -> URL:
-    """Refuse any database that is not clearly meant for tests."""
+    """Refuse everything except the one test database. Only the login may differ."""
     url = make_url(raw_url)
-    if not re.fullmatch(r"[a-z0-9_]+_test", url.database or ""):
-        raise ValueError(f'Test database name must end in "_test", got "{url.database}"')
+    target = (url.drivername, url.host, url.port, url.database)
+    if target != ("postgresql+asyncpg", "127.0.0.1", 5433, "documind_test"):
+        # The full address is not shown, because it contains a password.
+        raise ValueError(f"Not the test database: {url.host}:{url.port}/{url.database}")
+    if url.query:
+        raise ValueError("Options are not allowed: ?host=... could lead to another server")
     return url
+
+
+async def ensure_docker_server(connection: AsyncConnection, expected: str) -> None:
+    """Stop unless this is DocuMind's own PostgreSQL container."""
+    name = await connection.scalar(text("SHOW cluster_name"))
+    if name != expected:
+        raise RuntimeError(f'Expected server "{expected}", got "{name}". Run `make up` first.')
+
+
+def migrate(connection: Connection, revision: str) -> None:
+    """Run Alembic on this connection: "head" is the newest version, "base" is empty."""
+    config = Config(ALEMBIC_INI)
+    config.attributes["connection"] = connection  # see migrations/env.py
+    if revision == "base":
+        command.downgrade(config, revision)
+    else:
+        command.upgrade(config, revision)
 
 
 @asynccontextmanager
@@ -52,23 +82,28 @@ async def rolled_back_session(engine: AsyncEngine) -> AsyncIterator[AsyncSession
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def test_database_url() -> URL:
-    """Create the test database if it is missing, once per test run."""
+    """Rebuild the test database from the migrations, once per test run."""
     # Read here and not in Settings, because the application must never know it.
     url = parse_test_database_url(os.environ.get("TEST_DATABASE_URL", DEFAULT_TEST_DATABASE_URL))
 
-    # A database cannot create itself, so connect to the built-in "postgres" one.
-    # CREATE DATABASE is not allowed inside a transaction, hence AUTOCOMMIT.
+    # A database cannot drop itself, so connect to the built-in "postgres" one.
+    # DROP and CREATE DATABASE do not work in a transaction, hence AUTOCOMMIT.
     admin = create_async_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT")
     try:
         async with admin.connect() as connection:
-            exists = await connection.scalar(
-                text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": url.database}
-            )
-            if not exists:
-                # Safe to insert: parse_test_database_url allows only a-z, 0-9 and _.
-                await connection.execute(text(f'CREATE DATABASE "{url.database}"'))
+            await ensure_docker_server(connection, DOCKER_SERVER_NAME)
+            # The name is written out, so this can never drop anything else.
+            await connection.execute(text("DROP DATABASE IF EXISTS documind_test WITH (FORCE)"))
+            await connection.execute(text("CREATE DATABASE documind_test"))
     finally:
         await admin.dispose()
+
+    engine = create_async_engine(url)
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(migrate, "head")
+    finally:
+        await engine.dispose()
     return url
 
 

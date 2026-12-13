@@ -1,0 +1,42 @@
+"""Conversations and their messages."""
+
+from enum import StrEnum
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import BigInteger, ForeignKey, Identity, Index, String, Text, UniqueConstraint, text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.models.base import Base, CreatedAtMixin, IdMixin, TimestampMixin, enum_type
+
+
+class MessageRole(StrEnum):
+    USER = "user"
+    ASSISTANT = "assistant"
+
+
+class ChatSession(IdMixin, TimestampMixin, Base):
+    __tablename__ = "chat_sessions"
+    # Serves "my conversations, latest first".
+    __table_args__ = (Index(None, "user_id", "updated_at"),)
+
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    title: Mapped[str] = mapped_column(String(200))
+
+
+class Message(IdMixin, CreatedAtMixin, Base):
+    __tablename__ = "messages"
+    __table_args__ = (UniqueConstraint("session_id", "sequence"),)
+
+    session_id: Mapped[UUID] = mapped_column(ForeignKey("chat_sessions.id", ondelete="CASCADE"))
+    # Sort by this, not by created_at: rows saved in one transaction get the same time.
+    # The database counts up for the whole table, so numbers in one chat have gaps.
+    sequence: Mapped[int] = mapped_column(BigInteger, Identity(always=True))
+    role: Mapped[MessageRole] = mapped_column(enum_type(MessageRole, "role"))
+    content: Mapped[str] = mapped_column(Text)
+    # Citations as they were when answered. They stay even if the document is deleted.
+    sources: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, default=list, server_default=text("'[]'::jsonb")
+    )
+    model: Mapped[str | None] = mapped_column(String(100))  # answers only

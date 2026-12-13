@@ -1,0 +1,33 @@
+"""One row per paid or timed model call. Source of all cost reports."""
+
+from decimal import Decimal
+from uuid import UUID
+
+from sqlalchemy import CheckConstraint, ForeignKey, Index, Numeric, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.models.base import Base, CreatedAtMixin, IdMixin
+
+
+class UsageLog(IdMixin, CreatedAtMixin, Base):
+    __tablename__ = "usage_logs"
+    __table_args__ = (
+        CheckConstraint("input_tokens >= 0", name="input_tokens_not_negative"),
+        CheckConstraint("output_tokens >= 0", name="output_tokens_not_negative"),
+        CheckConstraint("cost_usd >= 0", name="cost_usd_not_negative"),
+        CheckConstraint("latency_ms >= 0", name="latency_ms_not_negative"),
+        Index(None, "user_id", "created_at"),  # one user's cost today
+        Index(None, "created_at"),  # everyone's cost per day
+    )
+
+    # SET NULL: when a user is deleted the row stays, without a name, so totals stay right.
+    user_id: Mapped[UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    operation: Mapped[str] = mapped_column(String(50))  # e.g. "chat" or "embedding"
+    provider: Mapped[str] = mapped_column(String(50))  # e.g. "openai"
+    model: Mapped[str] = mapped_column(String(100))
+    input_tokens: Mapped[int]
+    output_tokens: Mapped[int]
+    # Exact decimal, not float. One short embedding can cost less than $0.000001.
+    cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 8))
+    latency_ms: Mapped[int]
+    request_id: Mapped[str | None] = mapped_column(String(64))  # finds the matching logs

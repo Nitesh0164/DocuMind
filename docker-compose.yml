@@ -14,6 +14,9 @@ x-backend: &backend
 services:
   postgres:
     image: postgres:16-alpine
+    # A name the server reports about itself. Tests check it before they drop the test
+    # database, so they can never do that on another PostgreSQL server.
+    command: ["postgres", "-c", "cluster_name=documind-docker"]
     environment:
       # Local development defaults only. Production uses real secrets.
       POSTGRES_USER: ${POSTGRES_USER:-documind}
