@@ -5,7 +5,9 @@ description = "DocuMind API: multimodal RAG assistant"
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
 dependencies = [
+    "arq>=0.28.0",
     "fastapi>=0.168.0",
+    "pydantic-settings>=2.16.4",
     "uvicorn[standard]>=0.56.0",
 ]
 
@@ -43,11 +45,14 @@ select = [
 [tool.mypy]
 python_version = "3.11"
 strict = true
+plugins = ["pydantic.mypy"] # teaches mypy how Settings() is filled in
 files = ["src", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = ["--strict-markers", "--strict-config"]
+# Integration tests are skipped unless asked for with `-m integration`.
+addopts = ["--strict-markers", "--strict-config", "-m", "not integration"]
+markers = ["integration: needs the running Docker stack"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 

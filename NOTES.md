@@ -26,7 +26,7 @@ the working rules are in `CLAUDE.md`.
 ### Phase 0 — Scaffold
 
 - [x] 0.1 Monorepo structure + Makefile
-- [ ] 0.2 docker-compose: postgres, redis, api, worker, frontend
+- [x] 0.2 docker-compose: postgres, redis, api, worker, frontend
 - [ ] 0.3 Core: config, JSON logging, exception handlers, health check
 - [ ] 0.4 Tooling: pre-commit, .env.example, pytest coverage, test DB fixture
 
@@ -172,3 +172,95 @@ the tests call that same function to get their own copy of the app.
 - The API did not respond in the first scripted `make dev` test. The log folder for
   that test did not exist, so there were no logs and the cause is unconfirmed. After
   creating the folder, the next four `make dev` runs all worked.
+
+## 2026-12-13 — Phase 0.2: Docker Compose stack
+
+**Built:** One command, `make up`, starts five containers: PostgreSQL, Redis, the
+API, a background worker and the frontend. A test job called `ping` proves that
+work can be handed from one process to another through Redis. `make watch` copies
+code edits into the running containers.
+
+**Files:**
+- Root: `docker-compose.yml`, `Makefile` (changed), `.env.example` (changed)
+- Backend: `Dockerfile`, `.dockerignore`, `src/app/core/config.py`,
+  `src/app/worker.py`, `pyproject.toml` and `uv.lock` (changed: arq,
+  pydantic-settings), `tests/conftest.py`, `tests/test_config.py`,
+  `tests/test_worker.py`, `tests/integration/test_worker_queue.py`
+- Frontend: `Dockerfile`, `.dockerignore`
+
+**How it works:** Each Dockerfile is a recipe for an image. Compose starts
+containers from those images on one private network, where each service name works
+as an address, such as `redis:6379`. Postgres and Redis start first. The API waits
+until both are healthy, and the worker waits for Redis. For a job, the caller
+writes the job to Redis, the worker picks it up, runs the function and writes the
+result back to Redis, where the caller reads it.
+
+**Key concepts:**
+- **Image and container:** an image is a read-only template. A container is a
+  running copy of it and can be thrown away.
+- **Layer cache:** each Dockerfile step is saved. We copy the lockfile and install
+  packages before copying our code, so a code edit does not reinstall packages.
+- **Health check:** a command Docker repeats to ask "does this service work?". A
+  process can be running and still be unable to answer.
+- **Named volume:** storage that lives outside the container. `make down` deletes
+  containers but keeps volumes. `docker compose down --volumes` deletes the data.
+- **Job queue (Redis + arq):** slow work, such as indexing a PDF, is put in a queue
+  so the API can answer at once. A separate worker process does the work.
+- **Compose Watch:** `sync` copies a changed file, `sync+restart` also restarts the
+  container, and `rebuild` builds a new image when a lockfile changes.
+- **Port mapping:** `127.0.0.1:5433:5432` means port 5433 on this machine leads to
+  port 5432 in the container, and only this machine can connect.
+- **Typed settings:** `Settings` reads environment variables once and stops the app
+  with a clear error if one is missing or invalid.
+
+**Decisions:**
+- **arq**, not Celery, because arq is built for async Python like our API.
+- **Compose Watch**, not bind mounts. File change events from a Windows folder are
+  unreliable inside Linux containers, and a mount would hide the image's packages.
+- **Port 5433**, not 5432, because a PostgreSQL 18 service on this machine uses 5432.
+- **Own volumes** (`documind_postgres_data`, `documind_redis_data`), not a shared
+  database, so this project cannot damage another project's data.
+- **Integration tests run only on request**, so `make test` works without Docker.
+- **`127.0.0.1`**, not a longer arq timeout, for the `localhost` problem below. A
+  longer timeout would still lose 2 seconds on each connection.
+
+**Commands:**
+- `make up` builds and starts everything, and waits until it is healthy.
+- `docker compose ps` shows the state. `docker compose logs -f worker` follows a log.
+- `make test-integration` sends a real `ping` job. It needs the stack running.
+- `make watch` starts the stack with live code updates. Ctrl+C stops it.
+- `make infra` starts only Postgres and Redis, for use with `make dev`.
+- `make down` stops everything and keeps the data.
+
+**Verified:**
+- All five containers became healthy.
+- `ping` returned `pong`. With the worker stopped, the job waited in Redis and ran
+  18.65 s later when the worker came back.
+- Watch: an API edit was live in about 3 s, the worker restarted and ran the edited
+  job, and the frontend updated through Vite. Not tested: the `rebuild` rules.
+- A Postgres row and a Redis key survived `make down` and `make up`.
+- The existing PostgreSQL service, the `aichatbot-postgres` container and the
+  details of the `insightvault-ai_pgdata` volume were the same before and after.
+
+**Interview Q&A:**
+1. *Why a separate worker instead of doing the work in the API?* Slow work would
+   keep the user waiting and use up the API's capacity. With a queue the API answers
+   at once, jobs wait if the worker is down, and workers can be scaled separately.
+2. *What does `depends_on` with `service_healthy` add?* Plain `depends_on` only waits
+   for the container to start. A database needs more time before it accepts
+   connections, so we wait for its health check to pass.
+3. *What happens to the data when a container is deleted?* Anything inside the
+   container is lost. Data in a named volume stays, and a new container can use it.
+
+**Gotchas:**
+- **Damaged images after the Docker storage problem.** `docker images` listed all six,
+  but two had damaged files. In `node:24-slim`, `npm ci` failed with
+  `ERR_INVALID_PACKAGE_CONFIG`. In the `uv` image, the `uv` program was 0 bytes.
+  Linux ran the empty file as an empty script and reported success, so the build
+  passed and the containers failed later with code 127, "command not found".
+- **Pulling again did not repair the Node image**, most likely because the build cache
+  still held the damaged layers. We removed the image and today's cache entries by
+  ID, then pulled again. `docker builder prune` would also have cleared the cache of
+  another project.
+- **`localhost` timed out on Windows.** It tries IPv6 (`::1`) first, and Windows takes
+  about 2 s to give up, but arq waits 1 s per attempt. Use `127.0.0.1` in `.env` too.
