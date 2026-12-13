@@ -3,7 +3,7 @@
 
 .DEFAULT_GOAL := help
 .PHONY: help install hooks dev dev-backend dev-frontend test test-integration test-all \
-	lint migrate infra up watch down
+	lint migrate migration infra up watch down
 
 UV := uv --directory backend run
 NPM := npm --prefix frontend
@@ -16,7 +16,8 @@ help:
 	@echo make test-integration - test the running Docker stack
 	@echo make test-all - run every test with coverage, needs make up first
 	@echo make lint     - run linters, format check, type checks and frontend build
-	@echo make migrate  - apply database migrations, available from Phase 1.1
+	@echo make migrate  - apply database migrations
+	@echo make migration name=add_something - draft a migration from model changes
 	@echo make infra    - start only Postgres and Redis, for use with make dev
 	@echo make up       - build and start the full Docker stack
 	@echo make watch    - start the full stack and copy code changes into it
@@ -62,6 +63,10 @@ lint:
 
 migrate:
 	$(UV) alembic upgrade head
+
+# Always read the new file before applying it. Alembic does not notice everything.
+migration:
+	$(UV) alembic revision --autogenerate -m "$(name)"
 
 # --wait returns only when the containers are healthy, or fails if one is not.
 infra:

@@ -32,8 +32,8 @@ the working rules are in `CLAUDE.md`.
 
 ### Phase 1 — Database + auth
 
-- [ ] 1.1 SQLAlchemy async models + Alembic migrations
-- [ ] 1.2 Register, login, JWT, argon2, roles
+- [x] 1.1 SQLAlchemy async models + Alembic migrations
+- [x] 1.2 Register, login, JWT, argon2, roles
 
 ### Phase 2 — LLM layer
 
@@ -447,3 +447,195 @@ the transaction back at the end.
   every kind of secret.
 - **The greenlet setting for coverage made no difference yet:** the result was the same
   without it. It is kept for the larger database code from Phase 1 on.
+
+## 2026-12-13 — Phase 1.1: Database models and migrations
+
+**Built:** Six tables, described as Python classes and created by a versioned migration:
+users, documents, chunks, chat sessions, messages and usage logs. The database itself
+refuses invalid data. There is no register or login yet; that is Phase 1.2.
+
+**Files:**
+- New in `backend/src/app/models/`: `base.py`, `user.py`, `document.py`, `chat.py`,
+  `usage.py`
+- New migration setup: `backend/alembic.ini`, `backend/migrations/env.py`,
+  `backend/migrations/script.py.mako`, and the first migration in
+  `backend/migrations/versions/`
+- New tests: `tests/test_models_metadata.py`, `tests/integration/test_migrations.py`,
+  `tests/integration/test_models.py`
+- New document: `docs/data-lifecycle.md`
+- Changed: `models/__init__.py`, `tests/integration/conftest.py`,
+  `tests/integration/test_database.py`, `tests/test_database_guard.py`, `Makefile`,
+  `docker-compose.yml`, `pyproject.toml`, `uv.lock` (added Alembic), `docs/README.md`
+
+**How it works:** The models say what the tables should look like. `make migration`
+compares them with the database and drafts a Python file with the changes. After I have
+read it, `make migrate` applies it. Alembic keeps the last applied version in the table
+`alembic_version`, so each migration runs only once.
+
+**Key concepts:**
+- **ORM model:** a class that stands for a table, like a JPA `@Entity`.
+- **Migration:** one versioned step that changes the database, like a Flyway script.
+  `upgrade` applies it and `downgrade` undoes it.
+- **Constraint:** a rule the database checks on every write, even if our code has a bug.
+- **Cascade:** what happens to the rows that point to a deleted row. `CASCADE` deletes
+  them too, `SET NULL` keeps them without the link.
+- **Index:** a sorted lookup, like the index of a book. PostgreSQL does not create one
+  for foreign keys by itself.
+- **Schema drift:** models and database no longer match, usually because someone changed
+  a model and forgot the migration.
+
+**Decisions:**
+- **Migrations run only with `make migrate`**, not when the API starts, because several
+  API copies would all try it at once.
+- **UUIDs**, not 1, 2, 3, because they cannot be guessed and are known before saving.
+- **Text with a CHECK rule**, not a PostgreSQL ENUM, which is awkward to change later.
+- **Deleting a user deletes their documents and chats. Usage rows stay without a name.**
+- **Chunk text is only in ChromaDB**, so there is one copy. If ChromaDB is lost, the
+  documents must be processed again.
+- **Messages are sorted by `sequence`**, not `created_at`, because rows saved in one
+  transaction have the same time. A test with 50 messages shows it.
+- **No `relationship()` between models yet.** In async code, loading related rows by
+  accident causes errors. Queries will ask for what they need.
+
+**Clean-up that is still needed:** deleting a row does not delete its ChromaDB vectors or
+its uploaded file. `docs/data-lifecycle.md` has the rules and what Phases 3, 6 and 9 must
+add. PLAN.md has no phase for deleting documents or users yet.
+
+**Commands:**
+- `make migrate` applies all new migrations.
+- `make migration name=add_something` drafts one. Always read it before applying it.
+- `docker compose exec postgres psql -U documind -d documind -c "\dt"` lists the tables.
+- `make up`, then `make test-all`, runs everything.
+
+**Verified:**
+- 60 unit and 38 integration tests pass. Coverage is 97% for `make test` and 99% for
+  `make test-all`.
+- Upgrade, downgrade to empty and upgrade again work, in a test and on the command line
+  with `documind_test`.
+- Models and migration match exactly. To test the test, four changes were made to the
+  models on purpose, and each one was found. Alembic's own comparison missed two of them:
+  a changed CHECK rule and a new enum value.
+- **Safety:** only `documind_test` on `127.0.0.1:5433` can be dropped, and only if the
+  server reports the name `documind-docker`. Before the container had that name, the
+  tests refused to run. A marker row in the development database survived a full test
+  run. The other PostgreSQL service, container and volume did not change.
+
+**Interview Q&A:**
+1. *Why not let the ORM create the tables?* That works only for an empty database. Real
+   ones hold data and must change step by step, in the same order everywhere, with a
+   history in Git.
+2. *Why check rules in the database as well as in the code?* Code has bugs, and two
+   requests can run at the same moment. If both check that an email is free, both can
+   pass. Only the database's unique rule can stop the second one.
+3. *What happens when a user is deleted?* Their documents, chunks and chats are deleted
+   by cascade. Usage rows stay without a name for correct totals. Vectors and files are
+   outside PostgreSQL, so a job must delete them before the row is removed.
+
+**Gotchas:**
+- **`make migration` also creates the empty table `alembic_version`** in the database it
+  compares with. I expected it only to read.
+- **Alembic's comparison does not see every change.** It missed changed CHECK rules, so
+  our own stricter test compares those too.
+- **`make test-integration` now needs the server name from `docker-compose.yml`.** If it
+  says `Expected server "documind-docker"`, run `make up` once.
+- **Saving related rows needs a `flush()` in between.** Without `relationship()`,
+  SQLAlchemy does not know that the user must be saved before the document.
+
+## 2026-12-13 — Phase 1.2: Registration, login and roles
+
+**Built:** People can register, log in and make requests as themselves. Passwords are
+stored as Argon2id hashes. Login returns a short access token and a longer refresh token.
+Routes can ask for the current user or for an admin.
+
+**Files:**
+- New in `backend/src/app/`: `core/security.py`, `schemas/auth.py`, `schemas/user.py`,
+  `repositories/user.py`, `services/auth.py`, `api/v1/auth.py`
+- New tests: `tests/test_security.py`, `tests/test_auth_service.py`,
+  `tests/test_auth_routes.py`, `tests/test_database.py`, `tests/integration/test_auth.py`
+- Changed: `api/dependencies.py`, `api/v1/router.py`, `core/config.py`,
+  `core/database.py`, `core/exceptions.py`, `main.py`, `tests/conftest.py`,
+  `tests/test_config.py`, `tests/integration/conftest.py`, `docker-compose.yml`,
+  `.env.example`, `pyproject.toml`, `uv.lock` (added argon2-cffi, pyjwt,
+  email-validator)
+
+**How it works:** At login the service finds the user, checks the password against the
+stored hash and signs two tokens. The client sends the access token with every request.
+`get_current_user` checks its signature, expiry and type, then loads the user from the
+database, so a deactivated account stops working at once. `require_admin` also checks the
+role. When the access token expires, the client trades the refresh token for a new one.
+
+**Key concepts:**
+- **Password hashing:** a one-way calculation. At login we hash again and compare. Argon2
+  is slow and needs much memory on purpose, which makes guessing expensive.
+- **Salt:** random data in each hash, so equal passwords get different hashes.
+- **JWT:** a signed note with the user's ID and an expiry time. Anyone can read it, but
+  only the server can sign it. So it must not contain secrets.
+- **Access and refresh token:** the access token travels with every request, so it lives
+  only 15 minutes. The refresh token is used rarely and lives 7 days.
+- **401 and 403:** 401 means "I do not know who you are", 403 means "I know, but you may
+  not do this".
+- **Timing attack:** learning something from how long an answer takes.
+
+**Decisions:**
+- **The role is read from the database, not stored in the token**, so a change takes
+  effect at once.
+- **Refreshing gives no new refresh token**, otherwise a stolen one could be renewed
+  forever. The user logs in again after 7 days.
+- **JSON login**, not FastAPI's form login, so every request is a Pydantic schema.
+- **The service commits**, not a step after the request, so we never answer "created"
+  for something that was not saved.
+- **19 MiB for Argon2**, the OWASP minimum, not the library's 64 MiB, because several
+  logins at once could fill a small server.
+- **Hashing runs in a separate thread**, so it does not freeze other requests.
+
+**Known limits, accepted in the plan:**
+- No limit on login attempts until Phase 9.1. The app must not be public before that.
+- No logout on the server. A stolen refresh token works for up to 7 days, unless the
+  account is deactivated.
+- Registration shows that an email is taken. There is no email verification and no
+  password reset.
+- The first admin is set by hand, after registering normally:
+  `docker compose exec postgres psql -U documind -d documind -c "UPDATE users SET role='admin' WHERE email='you@example.com'"`
+
+**Commands:**
+- `http://127.0.0.1:8000/api/v1/docs` lets me try the routes. Paste the access token into
+  "Authorize".
+- `make test-all` runs everything. It needs `make up` first.
+- `JWT_SECRET` in `.env` is required. `.env.example` shows how to create one. Changing it
+  logs everyone out.
+
+**Verified:**
+- 110 unit and 48 integration tests pass. Coverage is 95% for `make test` and 99% for
+  `make test-all`.
+- 14 protections were removed on purpose, one at a time. A test failed each time.
+- On the real stack, a failed login took the same time for a known and an unknown email:
+  medians of 25.7 ms and 25.6 ms over 30 tries each.
+- Health answered in about 0.1 s while 20 logins were running.
+- After registering and logging in, the API log held no email, password, hash or token.
+- Five registrations with one email at the same moment created one account.
+- **Phase 1 as a whole:** the tables from 1.1 needed no change, and models and migration
+  still match. Registration and login work in Docker and with `make dev`. The development
+  database and the other PostgreSQL data were the same before and after.
+
+**Interview Q&A:**
+1. *Why Argon2 and not SHA-256?* SHA-256 is built to be fast, so an attacker can try
+   billions of passwords per second. Argon2 is slow and needs memory for every try, which
+   also makes graphics cards much less useful.
+2. *What is the weak point of JWTs?* A signed token is valid until it expires, so it
+   cannot simply be taken back. We keep access tokens short and load the user on every
+   request, so deactivating an account works at once. Ending a single stolen refresh token
+   would need a table of tokens.
+3. *How do you avoid revealing who has an account?* Login gives one answer for every
+   failure, and hashes a password even if the user does not exist, so the time is similar.
+
+**Gotchas:**
+- **A password with half of a Unicode character caused a 500.** JSON can contain
+  `"\ud800"`, which cannot be encoded. It is now refused with a 422.
+- **My first test for that was wrong.** It sent no JSON content type, so it failed for
+  another reason. A test must fail for the right reason before the fix.
+- **SQLAlchemy errors quote the values of the failed statement**, which could put a
+  password hash into the logs. `hide_parameters=True` turns that off.
+- **The test session must be set up like the real one.** Without
+  `expire_on_commit=False` the tests failed with `MissingGreenlet`, but the app did not.
+- **Some addresses are refused even if they look right**, for example those ending in
+  `.test`, because they can never exist. Use `example.com` for tries.

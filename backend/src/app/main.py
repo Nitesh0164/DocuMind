@@ -7,7 +7,7 @@ from fastapi import FastAPI
 
 from app.api.v1.router import router as v1_router
 from app.core.config import get_settings
-from app.core.database import create_engine
+from app.core.database import create_engine, create_session_factory
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import RequestContextMiddleware
@@ -25,6 +25,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     settings = get_settings()
     app.state.engine = create_engine(settings)
+    app.state.session_factory = create_session_factory(app.state.engine)
     app.state.redis = create_redis(settings)
     try:
         yield

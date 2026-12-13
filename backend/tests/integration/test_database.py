@@ -7,7 +7,12 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from app.main import create_app
-from tests.integration.conftest import REDIS_URL, rolled_back_session
+from tests.integration.conftest import (
+    DOCKER_SERVER_NAME,
+    REDIS_URL,
+    ensure_docker_server,
+    rolled_back_session,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -15,8 +20,14 @@ pytestmark = pytest.mark.integration
 async def test_session_uses_the_test_database(db_session: AsyncSession) -> None:
     name = await db_session.scalar(text("SELECT current_database()"))
 
-    assert isinstance(name, str)
-    assert name.endswith("_test")
+    assert name == "documind_test"
+
+
+async def test_only_our_docker_server_is_accepted(db_engine: AsyncEngine) -> None:
+    async with db_engine.connect() as connection:
+        await ensure_docker_server(connection, DOCKER_SERVER_NAME)
+        with pytest.raises(RuntimeError, match="Expected server"):
+            await ensure_docker_server(connection, "another-server")
 
 
 async def test_changes_are_undone_even_after_a_commit(db_engine: AsyncEngine) -> None:

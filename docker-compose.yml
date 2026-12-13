@@ -10,10 +10,17 @@ x-backend: &backend
     DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-documind}:${POSTGRES_PASSWORD:-documind}@postgres:5432/${POSTGRES_DB:-documind}
     REDIS_URL: redis://redis:6379/0
     LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    # No default on purpose. Compose stops with this message if it is missing.
+    JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env. See .env.example}
+    ACCESS_TOKEN_MINUTES: ${ACCESS_TOKEN_MINUTES:-15}
+    REFRESH_TOKEN_DAYS: ${REFRESH_TOKEN_DAYS:-7}
 
 services:
   postgres:
     image: postgres:16-alpine
+    # A name the server reports about itself. Tests check it before they drop the test
+    # database, so they can never do that on another PostgreSQL server.
+    command: ["postgres", "-c", "cluster_name=documind-docker"]
     environment:
       # Local development defaults only. Production uses real secrets.
       POSTGRES_USER: ${POSTGRES_USER:-documind}
