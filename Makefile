@@ -2,17 +2,19 @@
 # Recipes avoid shell-specific syntax so they work on Windows, macOS and Linux.
 
 .DEFAULT_GOAL := help
-.PHONY: help install dev dev-backend dev-frontend test test-integration lint migrate \
-	infra up watch down
+.PHONY: help install hooks dev dev-backend dev-frontend test test-integration test-all \
+	lint migrate infra up watch down
 
 UV := uv --directory backend run
 NPM := npm --prefix frontend
 
 help:
 	@echo make install  - install backend and frontend dependencies
+	@echo make hooks    - install the Git hook that checks every commit
 	@echo make dev      - run API and frontend with auto-reload
-	@echo make test     - run all tests
+	@echo make test     - run the tests that need no Docker, with coverage
 	@echo make test-integration - test the running Docker stack
+	@echo make test-all - run every test with coverage, needs make up first
 	@echo make lint     - run linters, format check, type checks and frontend build
 	@echo make migrate  - apply database migrations, available from Phase 1.1
 	@echo make infra    - start only Postgres and Redis, for use with make dev
@@ -23,6 +25,10 @@ help:
 install:
 	uv --directory backend sync
 	$(NPM) ci
+	$(MAKE) hooks
+
+hooks:
+	$(UV) pre-commit install
 
 # -j2 runs both servers at the same time. Ctrl+C stops them.
 dev:
@@ -35,12 +41,17 @@ dev-frontend:
 	$(NPM) run dev
 
 test:
-	$(UV) pytest
+	$(UV) pytest --cov
 	$(NPM) test
 
 # Needs `make up` first.
 test-integration:
 	$(UV) pytest -m integration
+
+# Needs `make up` first. The -m replaces the "not integration" in pyproject.toml.
+test-all:
+	$(UV) pytest --cov -m "integration or not integration"
+	$(NPM) test
 
 lint:
 	$(UV) ruff check

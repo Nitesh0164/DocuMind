@@ -12,7 +12,7 @@ from structlog.contextvars import get_contextvars
 
 from app.core.exceptions import AppError
 from app.main import create_app
-from conftest import ReadLogs
+from tests.conftest import ReadLogs
 
 
 class TeapotError(AppError):

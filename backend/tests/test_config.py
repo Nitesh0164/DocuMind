@@ -1,9 +1,14 @@
 """Tests for application settings."""
 
+from pathlib import Path
+
 import pytest
+from dotenv import dotenv_values
 from pydantic import ValidationError
 
 from app.core.config import Settings, get_settings
+
+ENV_EXAMPLE = Path(__file__).resolve().parents[2] / ".env.example"
 
 
 def test_addresses_are_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -52,3 +57,14 @@ def test_error_message_does_not_reveal_the_password(monkeypatch: pytest.MonkeyPa
 
 def test_settings_are_loaded_once() -> None:
     assert get_settings() is get_settings()
+
+
+def test_env_example_lists_every_setting_with_a_valid_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    names = {name.upper() for name in Settings.model_fields}
+    for name in names:
+        monkeypatch.delenv(name, raising=False)  # so that only the file counts
+
+    assert names <= dotenv_values(ENV_EXAMPLE).keys()
+    Settings(_env_file=ENV_EXAMPLE)  # raises an error if a value is invalid

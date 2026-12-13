@@ -5,14 +5,12 @@ from arq import create_pool
 from arq.connections import RedisSettings
 from arq.jobs import JobStatus
 
-# The Docker Redis as seen from the developer's machine. Not "localhost": Windows tries
-# IPv6 first and needs 2 s to give up, but arq waits only 1 s per attempt.
-REDIS_DSN = "redis://127.0.0.1:6379/0"
+from tests.integration.conftest import REDIS_URL
 
 
 @pytest.mark.integration
 async def test_ping_job_travels_through_redis_and_returns_pong() -> None:
-    pool = await create_pool(RedisSettings.from_dsn(REDIS_DSN))
+    pool = await create_pool(RedisSettings.from_dsn(REDIS_URL))
     try:
         job = await pool.enqueue_job("ping")
         assert job is not None
