@@ -62,10 +62,17 @@ select = [
 python_version = "3.11"
 strict = true
 plugins = ["pydantic.mypy"] # teaches mypy how Settings() is filled in
-files = ["src", "tests", "migrations"]
+files = [
+    "src",
+    "tests",
+    "migrations",
+    "../evals/run_evals.py",
+    "../sample_data/build_pdfs.py",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["../evals"] # for tests/test_run_evals.py
 # Integration tests are skipped unless asked for with `-m integration`.
 addopts = ["--strict-markers", "--strict-config", "-m", "not integration"]
 markers = ["integration: needs the running Docker stack"]
