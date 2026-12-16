@@ -23,7 +23,7 @@ def test_addresses_are_read_from_the_environment(monkeypatch: pytest.MonkeyPatch
     assert settings.database_url.port == 5433
 
 
-@pytest.mark.parametrize("name", ["REDIS_URL", "DATABASE_URL", "JWT_SECRET"])
+@pytest.mark.parametrize("name", ["REDIS_URL", "DATABASE_URL", "JWT_SECRET", "OPENAI_API_KEY"])
 def test_missing_value_is_rejected(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     monkeypatch.delenv(name)
 
@@ -41,6 +41,11 @@ def test_missing_value_is_rejected(monkeypatch: pytest.MonkeyPatch, name: str) -
         ("JWT_SECRET", "change-me-to-a-long-random-string"),  # everyone can read this one
         ("ACCESS_TOKEN_MINUTES", "0"),
         ("REFRESH_TOKEN_DAYS", "-1"),
+        ("OPENAI_API_KEY", "sk-..."),  # the example value
+        ("OPENAI_MODEL", "gpt-6.3-astra"),  # 80 times the price of Luna
+        ("LANGFUSE_HOST", "not an address"),
+        ("DAILY_COST_LIMIT_USD", "0"),
+        ("DAILY_COST_LIMIT_USD", "NaN"),
     ],
 )
 def test_invalid_value_is_rejected(monkeypatch: pytest.MonkeyPatch, name: str, value: str) -> None:
@@ -69,17 +74,42 @@ def test_env_example_lists_every_setting_with_a_valid_value(
     names = {name.upper() for name in Settings.model_fields}
     assert names <= dotenv_values(ENV_EXAMPLE).keys()
 
-    # Only the file counts, except for JWT_SECRET: its example value must be refused.
-    for name in names - {"JWT_SECRET"}:
+    # Only the file counts, except for secrets whose example value must be refused.
+    secrets = {"JWT_SECRET", "OPENAI_API_KEY"}
+    for name in names - secrets:
         monkeypatch.delenv(name, raising=False)
     Settings(_env_file=ENV_EXAMPLE)  # raises an error if a value is invalid
 
-    monkeypatch.delenv("JWT_SECRET")
-    with pytest.raises(ValidationError, match="still the example value"):
-        Settings(_env_file=ENV_EXAMPLE)
+    for name in secrets:
+        with monkeypatch.context() as only_here:
+            only_here.delenv(name)
+            with pytest.raises(ValidationError, match=f"{name} is still the example value"):
+                Settings(_env_file=ENV_EXAMPLE)
 
 
-def test_jwt_secret_is_not_printed() -> None:
+def test_secrets_are_not_printed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-langfuse-test")
     settings = Settings(_env_file=None)
 
-    assert settings.jwt_secret.get_secret_value() not in repr(settings)
+    assert settings.langfuse_secret_key is not None
+    for secret in (settings.jwt_secret, settings.openai_api_key, settings.langfuse_secret_key):
+        assert secret.get_secret_value() not in repr(settings)
+
+
+def test_model_can_be_changed_without_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
+    assert Settings(_env_file=None).openai_model == "gpt-4o-mini"
+
+    monkeypatch.delenv("OPENAI_MODEL")
+    assert Settings(_env_file=None).openai_model == "gpt-6-luna"
+
+
+def test_empty_langfuse_keys_mean_no_tracing_but_one_alone_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert Settings(_env_file=None).langfuse_public_key is None  # conftest.py sets ""
+
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-test")
+    with pytest.raises(ValidationError, match="or neither"):
+        Settings(_env_file=None)

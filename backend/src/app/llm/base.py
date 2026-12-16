@@ -1,0 +1,90 @@
+"""What every model provider has in common. Nothing here knows about OpenAI."""
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from decimal import Decimal
+from http import HTTPStatus
+from typing import Literal, Protocol
+
+from app.core.exceptions import AppError
+
+DEFAULT_MAX_OUTPUT_TOKENS = 1000
+
+
+@dataclass(frozen=True)
+class ChatMessage:
+    role: Literal["system", "user", "assistant"]
+    content: str = field(repr=False)  # private text must not reach a log by accident
+
+
+@dataclass(frozen=True)
+class TokenUsage:
+    """Token counts of one call. The cache counts are parts of input_tokens."""
+
+    input_tokens: int
+    output_tokens: int  # includes hidden reasoning tokens, which are paid too
+    cached_tokens: int = 0  # read from OpenAI's prompt cache: cheaper
+    cache_write_tokens: int = 0  # saved to that cache: slightly more expensive
+
+
+@dataclass(frozen=True)
+class Price:
+    """US dollars per one million tokens."""
+
+    input: Decimal
+    cached_input: Decimal
+    cache_write: Decimal
+    output: Decimal
+
+
+@dataclass(frozen=True)
+class LLMResult:
+    text: str = field(repr=False)
+    usage: TokenUsage
+    finish_reason: str  # "stop" is normal, "length" means the answer was cut off
+    # Earlier attempts of this call that failed, but may still be billed. `usage` is only
+    # about the attempt that worked.
+    uncertain_attempts: int = 0
+
+
+class LLMProvider(Protocol):
+    """A model we can ask. OpenAI now, the local model in Phase 7."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def model(self) -> str: ...
+
+    @property
+    def price(self) -> Price: ...
+
+    @property
+    def max_attempts(self) -> int:
+        """How often one complete() may ask the model, and so be billed."""
+        ...
+
+    async def complete(
+        self, messages: Sequence[ChatMessage], *, max_output_tokens: int
+    ) -> LLMResult:
+        """Return the model's answer, or raise an LLMError."""
+        ...
+
+
+class LLMError(AppError):
+    """The call failed, and trying again would not help."""
+
+    status_code = HTTPStatus.BAD_GATEWAY
+    code = "llm_error"
+
+    def __init__(self, message: str, *, uncertain_attempts: int) -> None:
+        """`uncertain_attempts`: how many attempts may be billed, although all failed."""
+        super().__init__(message)
+        self.uncertain_attempts = uncertain_attempts
+
+
+class LLMUnavailableError(LLMError):
+    """The model could not be reached or is overloaded, even after several attempts."""
+
+    status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    code = "llm_unavailable"

@@ -1,0 +1,63 @@
+"""Reads and writes usage rows. It never commits: that is the service's decision."""
+
+from decimal import Decimal
+from uuid import UUID
+
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models import UsageLog, User
+
+
+class UsageRepository:
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def lock_user(self, user_id: UUID) -> None:
+        """Let other callers of this method wait until our transaction ends.
+
+        key_share=True makes it FOR NO KEY UPDATE, a weaker lock. Other code can still
+        save rows that point to this user, such as documents.
+        """
+        await self._session.execute(
+            select(User.id).where(User.id == user_id).with_for_update(key_share=True)
+        )
+
+    async def cost_today(self, user_id: UUID) -> Decimal:
+        """Add up the user's costs since midnight UTC, estimates included."""
+        midnight = func.date_trunc("day", func.now(), "UTC")
+        total = await self._session.scalar(
+            select(func.sum(UsageLog.cost_usd)).where(
+                UsageLog.user_id == user_id, UsageLog.created_at >= midnight
+            )
+        )
+        return total or Decimal(0)
+
+    async def add(self, usage: UsageLog) -> None:
+        self._session.add(usage)
+        await self._session.flush()
+
+    async def settle(
+        self,
+        usage_id: UUID,
+        *,
+        input_tokens: int,
+        output_tokens: int,
+        cost_usd: Decimal,
+        latency_ms: int,
+        is_estimate: bool,
+    ) -> None:
+        await self._session.execute(
+            update(UsageLog)
+            .where(UsageLog.id == usage_id)
+            .values(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cost_usd=cost_usd,
+                latency_ms=latency_ms,
+                is_estimate=is_estimate,
+            )
+        )
+
+    async def delete(self, usage_id: UUID) -> None:
+        await self._session.execute(delete(UsageLog).where(UsageLog.id == usage_id))
