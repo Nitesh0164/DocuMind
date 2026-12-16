@@ -2,6 +2,7 @@
 
 import re
 import time
+from collections.abc import Mapping
 from http import HTTPStatus
 from uuid import uuid4
 
@@ -79,3 +80,63 @@ class RequestContextMiddleware:
                     status=status,
                     duration_ms=round((time.perf_counter() - started_at) * 1000, 1),
                 )
+
+
+class _BodyTooLargeError(Exception):
+    """Stops the code that is reading the body."""
+
+
+class BodySizeLimitMiddleware:
+    """Refuse a request body that is too large, before it fills the memory or the disk.
+
+    The size that the client claims is checked first, and the bytes are counted as well,
+    because a client may leave the size out.
+    """
+
+    def __init__(self, app: ASGIApp, default_limit: int, limits_by_path: Mapping[str, int]) -> None:
+        self.app = app
+        self._default_limit = default_limit
+        self._limits_by_path = limits_by_path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        limit = self._limits_by_path.get(scope["path"], self._default_limit)
+        too_large = build_error_response(
+            HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "request_too_large", "The request is too large"
+        )
+        claimed = Headers(scope=scope).get("content-length", "")
+        if claimed.isdecimal() and int(claimed) > limit:
+            await too_large(scope, receive, send)
+            return
+
+        received = 0
+        exceeded = False
+        answer_started = False
+
+        async def counting_receive() -> Message:
+            nonlocal received, exceeded
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > limit:
+                exceeded = True
+                raise _BodyTooLargeError
+            return message
+
+        async def send_unless_exceeded(message: Message) -> None:
+            nonlocal answer_started
+            # FastAPI turns our error into an answer of its own. We send a better one below.
+            if exceeded and not answer_started:
+                return
+            answer_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, counting_receive, send_unless_exceeded)
+        except Exception:  # ours can be wrapped in an ExceptionGroup
+            if not exceeded or answer_started:
+                raise
+        if exceeded and not answer_started:
+            await too_large(scope, receive, send)

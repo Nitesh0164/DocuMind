@@ -1,6 +1,7 @@
 # Data lifecycle: what must be cleaned up when something is deleted
 
-**Status: a requirement for later phases. Nothing here is built yet.**
+**Status: a requirement for later phases. Only the `delete` method of the storage exists
+(Phase 3.1). It is used when an upload fails. Nobody can delete a document or user yet.**
 
 One document is stored in three places. PostgreSQL can only clean up the first.
 
@@ -64,15 +65,17 @@ still be running.
 
 | Phase | Work |
 |---|---|
-| 3.1 | `delete` in the storage interface, and a way to mark a document as being deleted. A new `status` value needs a migration, because the database allows only the current four |
+| 3.1 | Done: `delete` in the storage interface |
+| Not decided | A way to mark a document as being deleted, and the delete routes. Postponed on 2026-12-16. Needs a migration: a new column, or a new `status` value, because the database allows only the current four |
 | 3.2 | `doc_id` and `owner_id` on every vector, the document clean-up job, and the check in the ingestion job |
 | 3.3 | Search ignores vectors whose document is missing or being deleted |
 | 6.1, 6.2 | Thumbnails, video frames and audio belong to the document and go with it |
 | 9.1 | Remove cached answers of deleted users and documents |
 | 9.2 | User deletion, and the safety-net job |
 
-**Not in PLAN.md yet:** no phase lists deleting documents or users. This has to be added
-to the plan, at the latest before Phase 3.1.
+**Not in PLAN.md yet:** no phase lists deleting documents or users. It was
+decided on 2026-12-16 to leave the plan as it is for now. It has to be settled before the
+app has real users.
 
 ## Tests these phases need
 

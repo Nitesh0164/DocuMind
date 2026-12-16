@@ -14,6 +14,7 @@ from app.models import User, UserRole
 from app.repositories.health import HealthRepository
 from app.repositories.user import UserRepository
 from app.services.auth import AuthService
+from app.services.documents import DocumentService
 from app.services.health import HealthService
 
 # request.app.state is filled once, in the lifespan in app/main.py.
@@ -34,8 +35,14 @@ def get_auth_service(session: Annotated[AsyncSession, Depends(get_session)]) -> 
     return AuthService(UserRepository(session), session, get_settings())
 
 
+def get_document_service(request: Request) -> DocumentService:
+    state = request.app.state
+    return DocumentService(state.session_factory, state.storage, get_settings())
+
+
 HealthServiceDep = Annotated[HealthService, Depends(get_health_service)]
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
+DocumentServiceDep = Annotated[DocumentService, Depends(get_document_service)]
 
 # Reads "Authorization: Bearer <token>" and adds the Authorize button to the API docs.
 # auto_error=False: we raise our own error, in our own shape.
@@ -53,6 +60,21 @@ async def get_current_user(
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
+
+
+async def get_uploading_user(
+    user: CurrentUser, session: Annotated[AsyncSession, Depends(get_session)]
+) -> User:
+    """Return the logged-in user, and give their database connection back.
+
+    Normally it is kept until the request ends. An upload can take minutes, so a few slow
+    ones would leave no connection for anybody else.
+    """
+    await session.close()
+    return user
+
+
+UploadingUser = Annotated[User, Depends(get_uploading_user)]
 
 
 async def require_admin(user: CurrentUser) -> User:

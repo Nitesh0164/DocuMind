@@ -22,6 +22,12 @@ x-backend: &backend
     LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
     LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
     LANGFUSE_CAPTURE_CONTENT: ${LANGFUSE_CAPTURE_CONTENT:-false}
+    UPLOAD_DIR: /app/uploads
+    MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-20}
+    MAX_VIDEO_SECONDS: ${MAX_VIDEO_SECONDS:-180}
+  volumes:
+    # Shared: the API saves uploaded files here, and the worker will read them.
+    - uploads_data:/app/uploads
 
 services:
   postgres:
@@ -155,3 +161,4 @@ services:
 volumes:
   postgres_data:
   redis_data:
+  uploads_data:

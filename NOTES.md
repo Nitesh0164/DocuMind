@@ -42,7 +42,7 @@ the working rules are in `CLAUDE.md`.
 
 ### Phase 3 — Ingestion + RAG
 
-- [ ] 3.1 Upload API + storage interface
+- [x] 3.1 Upload API + storage interface
 - [ ] 3.2 arq ingestion job: PDF to chunks to embeddings to ChromaDB
 - [ ] 3.3 Retrieval + cited, streaming chat
 
@@ -873,3 +873,132 @@ still bill. If it does not fit, the user gets a 429 and OpenAI is not asked.
   limit. A 429 from OpenAI reaches the user as a 503 or 502.
 - **In PowerShell, `$env:NAME = ''` removes a variable.** The app then takes the value from
   `.env`.
+
+## 2026-12-16 — Phase 3.1: Upload API and storage
+
+**Built:** A logged-in user can upload a PDF, PNG, JPG or MP4, list their documents and look
+one up. Every file is checked, stored on disk and recorded with the status `queued`.
+Nothing is processed yet; that comes in Phase 3.2.
+
+**Files:**
+- New in `backend/src/app/`: `api/uploads.py`, `api/v1/documents.py`, `core/threads.py`,
+  `repositories/document.py`, `schemas/document.py`, `services/documents.py`,
+  `services/file_validation.py`, `storage/base.py`, `storage/local.py`
+- New tests: `tests/files.py`, `tests/test_body_limit.py`, `tests/test_file_validation.py`,
+  `tests/test_storage.py`, `tests/test_threads.py`, `tests/test_upload_routes.py`,
+  `tests/integration/test_documents.py`, `tests/integration/test_video_check.py`,
+  `tests/integration/videos.py`
+- Changed: `api/dependencies.py`, `api/v1/router.py`, `core/config.py`,
+  `core/middleware.py`, `main.py`, `Dockerfile`, `docker-compose.yml`, `.env.example`,
+  `pyproject.toml`, `uv.lock`, `docs/data-lifecycle.md`, and the shared test fixtures
+- No migration: the `documents` table from Phase 1.1 already has every column.
+
+**How it works:**
+1. A request that claims to be too large is refused at once. Otherwise the bytes are counted
+   while they arrive.
+2. The login is checked before the body is read, and the database connection is given back.
+3. The file goes into a temporary folder. On the way we count its bytes and calculate its
+   SHA-256 hash.
+4. The first bytes show the real type, and the file name must match it. For a video,
+   `ffprobe` reads the length.
+5. If this user already has a file with the same hash, they get that document back with
+   200 instead of 201.
+6. The file is saved as `<owner id>/<document id>`, and then the row is written.
+
+**Key concepts:**
+- **Magic bytes:** most formats start with fixed bytes, such as `%PDF-`. The file name and
+  the `Content-Type` come from the client and can be wrong.
+- **Path traversal:** a name like `../../etc/passwd` that leads out of the folder. We never
+  use the user's name as a path, and the storage accepts only keys with a strict pattern.
+- **Symbolic link:** a folder entry that points somewhere else. The storage refuses links,
+  so nobody can redirect a file.
+- **Atomic write:** we write to a second name and then rename. Others see the whole file or
+  none.
+- **Compensation:** one transaction cannot cover a disk and a database. If the second step
+  fails, we undo the first one ourselves.
+
+**Decisions:**
+- **The file is saved before the row.** The other order could leave a document without its
+  file, which the user sees as broken. Now the worst case is a file that nobody sees.
+- **If the connection breaks during the commit, we ask the database if the row exists.** If
+  even that fails, the file stays. Deleting it could destroy a saved document.
+- **The route reads the form itself.** FastAPI's `UploadFile` parameter is shorter, but it
+  reads the whole body before it checks the login.
+- **The unique rule in the database decides between simultaneous uploads**, not a lock. The
+  loser deletes its own file and returns the winner's document.
+- **Documents of other users give 404, not 403**, and uploading a file that somebody else
+  has gives a normal 201. So nobody can find out what others have.
+- **PDFs and images are not opened in the API.** A hostile file could crash it. The worker
+  opens them in Phases 3.2 and 6.1.
+- **`ffprobe` instead of a Python library.** It runs as a separate program, with a time
+  limit, without a shell, without our secrets and without network access.
+- **No delete route and no "being deleted" mark**, as decided for this phase. The storage
+  has `delete` only to clean up after a failed upload. See `docs/data-lifecycle.md`.
+
+**Known limits:**
+- There is no limit on the number of uploads per user until Phase 9.1. The app must not be
+  public before that.
+- If the server crashes between saving the file and the row, an unused file stays. The log
+  shows `unused_file_remains` or `upload_outcome_unknown` in the cases that we notice.
+- A damaged PDF or image is accepted if its first bytes are right. The worker has to set
+  `failed`.
+- Uploading a file again returns the existing document, also if it has failed. Phase 3.2 has
+  to decide how a user tries again.
+- The length of a video comes from the file's own description of its tracks, which can be
+  false. Phase 6.2 must also stop after three minutes.
+- On Render, the API and the worker cannot share a disk. Phase 10.3 needs a storage such as
+  S3.
+
+**Commands:**
+- `make up` builds and starts everything. The first build downloads ffmpeg.
+- `make test-all` needs `ffmpeg` on your machine, and so do video uploads with `make dev`.
+  CI (Phase 10.2) has to install it.
+- `UPLOAD_DIR`, `MAX_UPLOAD_MB` and `MAX_VIDEO_SECONDS` in `.env` change the settings. Docker
+  always uses its own volume, `uploads_data`.
+
+**Verified:**
+- 544 unit and 98 integration tests pass. Coverage is 87% for `make test` and 98% for
+  `make test-all`. `make lint` reports nothing.
+- The unit tests and the tests with the real `ffprobe` also pass on Linux, in the API's own
+  Docker image. Real links and file permissions can only be tested there.
+- 36 protections were removed on purpose, one at a time. A test fails for each of them.
+- A disguised "video" that points to a web address did reach the network when `ffprobe` was
+  allowed to. With our options it did not.
+- On the real stack: a wrong login gets its 401 before any of the body is sent. A connection
+  that breaks after 5 MB leaves no row and no file. Eight identical uploads at once give one
+  201, seven 200 and one file.
+- The worker sees the files, and they survive replacing the containers.
+- The development database has the same number of rows as before. No paid call was made.
+- **Checked by hand** on the Docker stack, with two test users. All of these passed:
+  - Uploads: a PDF and a short MP4 are accepted and stay `queued`.
+  - Duplicates: the same file again returns the same document. Another user gets their own.
+  - File validation: a program renamed to `.pdf` is refused.
+  - Size limit: a 21 MB file is refused.
+  - Video length: a video of 181 seconds is refused.
+  - User isolation: one user cannot open the document of the other.
+  - Shared storage: the worker sees the files that the API saved.
+
+**Interview Q&A:**
+1. *How do you check an uploaded file?* We trust nothing the client says. We count the bytes
+   ourselves, recognise the type by its first bytes, and compare that with the file
+   extension. The name is only shown, never used as a path. Risky parsing happens outside
+   the API process.
+2. *How do you keep files and database rows consistent?* File first, then the row. If the
+   row fails, we delete the file. If we cannot tell whether the row was saved, we keep the
+   file, because an unused file does less harm than a document without one.
+3. *What if the same file is uploaded twice at the same moment?* Checking first is not
+   enough, because both requests see "not there yet". A unique rule on owner and hash lets
+   only one row in. The other request removes its file and returns the first document.
+
+**Gotchas:**
+- **The form parser accepts a form that was cut off** and then does not close its temporary
+  file. Our own small parser class treats a missing end as an error.
+- **Cancelling a request does not stop a thread.** With `asyncio.to_thread`, the clean-up
+  could run while the thread was still writing. `run_in_thread` waits for it first.
+- **One protection had no test.** Without the check of the claimed size, all tests still
+  passed, because the byte counter refused the file later. Removing it on purpose showed
+  the gap, and there is a test now.
+- **asyncio cannot start programs on Windows when Uvicorn runs with `--reload`.** So
+  `ffprobe` is started with the normal `subprocess` module, in a thread.
+- **The first Docker build took 13 minutes** because ffmpeg needs many packages and the
+  download was slow. Later builds reuse that layer.

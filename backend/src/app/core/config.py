@@ -53,6 +53,7 @@ class Settings(BaseSettings):
         extra="ignore",
         # Error messages must not repeat the value: addresses contain passwords.
         hide_input_in_errors=True,
+        validate_default=True,
     )
 
     # No defaults: a missing value should stop the app with a clear error.
@@ -77,7 +78,22 @@ class Settings(BaseSettings):
     # Off by default: prompts contain text from the users' documents.
     langfuse_capture_content: bool = False
 
+    # Where uploaded files are kept. A relative path starts at the repository root.
+    upload_dir: Path = Path("uploads")
+    max_upload_mb: PositiveInt = 20
+    max_video_seconds: PositiveInt = 180
+
     log_level: LogLevel = "INFO"
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return self.max_upload_mb * 1024 * 1024
+
+    @field_validator("upload_dir")
+    @classmethod
+    def start_at_repository_root(cls, value: Path) -> Path:
+        """Otherwise the folder would depend on where the app was started."""
+        return _REPO_ROOT / value  # an absolute path stays as it is
 
     @field_validator("jwt_secret")
     @classmethod
