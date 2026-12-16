@@ -6,9 +6,9 @@ from typing import get_args
 import pytest
 
 from app.core.config import OpenAIModel
-from app.llm.base import TokenUsage
+from app.llm.base import ChatMessage, Price, TokenUsage
 from app.llm.openai_provider import _REASONING
-from app.llm.pricing import PRICES, calculate_cost
+from app.llm.pricing import PRICES, Charge, calculate_cost, charge_for, highest_usage
 
 MILLION = 1_000_000
 
@@ -41,3 +41,36 @@ def test_cost_fits_the_database_column() -> None:
     cost = calculate_cost(PRICES["gpt-6-luna"], TokenUsage(3, 0, cache_write_tokens=3))
 
     assert cost == Decimal("0.00000038")  # 0.000000375, rounded to 8 places
+
+
+@pytest.mark.parametrize("text", ["Hello", "नमस्ते दुनिया", "👩‍👩‍👧‍👦", "\ud800"])
+def test_highest_usage_counts_bytes_and_the_whole_output_limit(text: str) -> None:
+    usage = highest_usage([ChatMessage("system", "Be brief."), ChatMessage("user", text)], 500)
+
+    size = len("Be brief.") + len(text.encode("utf-8", "surrogatepass"))
+    assert usage == TokenUsage(size + 40, 500, cache_write_tokens=size + 40)
+
+
+@pytest.mark.parametrize("price", PRICES.values())
+def test_no_kind_of_input_costs_more_than_the_estimate(price: Price) -> None:
+    assert price.cache_write >= max(price.input, price.cached_input)
+
+
+@pytest.mark.parametrize("price", PRICES.values())
+@pytest.mark.parametrize("size", [1, 1000, 271_990, 272_000, 400_000])  # also very long ones
+def test_no_attempt_can_cost_more_than_the_highest_charge(price: Price, size: int) -> None:
+    highest_tokens = highest_usage([ChatMessage("user", "x" * size)], 1000)
+    highest = charge_for(price, highest_tokens).cost
+
+    for tokens in (1, size // 4, size, highest_tokens.input_tokens):
+        for cached, written in [(0, 0), (tokens, 0), (0, tokens), (tokens // 2, tokens // 2)]:
+            for output in (0, 1, 1000):
+                usage = TokenUsage(tokens, output, cached, written)
+                assert calculate_cost(price, usage) <= highest
+
+
+def test_charges_can_be_multiplied_and_added() -> None:
+    one = Charge(10, 5, Decimal("0.1"))
+
+    assert one.times(0) == Charge(0, 0, Decimal(0))
+    assert one.times(2).plus(one) == Charge(30, 15, Decimal("0.3"))

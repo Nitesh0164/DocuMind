@@ -44,6 +44,8 @@ def test_missing_value_is_rejected(monkeypatch: pytest.MonkeyPatch, name: str) -
         ("OPENAI_API_KEY", "sk-..."),  # the example value
         ("OPENAI_MODEL", "gpt-6.3-astra"),  # 80 times the price of Luna
         ("LANGFUSE_HOST", "not an address"),
+        ("DAILY_COST_LIMIT_USD", "0"),
+        ("DAILY_COST_LIMIT_USD", "NaN"),
     ],
 )
 def test_invalid_value_is_rejected(monkeypatch: pytest.MonkeyPatch, name: str, value: str) -> None:

@@ -80,6 +80,7 @@ class LLMTracer:
         *,
         operation: str,
         user_id: UUID | None,
+        prompt_label: str | None,
         max_output_tokens: int,
     ) -> LLMTrace:
         if self._client is None:
@@ -96,6 +97,7 @@ class LLMTracer:
                     input=self._readable(messages) if self._capture_content else None,
                     metadata={
                         "provider": provider.name,
+                        "prompt": prompt_label,
                         # Finds the matching log lines.
                         "request_id": get_contextvars().get("request_id"),
                     },

@@ -52,10 +52,10 @@ async def ensure_docker_server(connection: AsyncConnection, expected: str) -> No
 
 
 def migrate(connection: Connection, revision: str) -> None:
-    """Run Alembic on this connection: "head" is the newest version, "base" is empty."""
+    """Run Alembic on this connection: "head" is the newest version. Others go back."""
     config = Config(ALEMBIC_INI)
     config.attributes["connection"] = connection  # see migrations/env.py
-    if revision == "base":
+    if revision != "head":
         command.downgrade(config, revision)
     else:
         command.upgrade(config, revision)

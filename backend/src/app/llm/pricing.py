@@ -3,10 +3,12 @@
 Checked on 2026-12-16: https://developers.openai.com/api/docs/pricing
 """
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from decimal import Decimal
 
 from app.core.config import OpenAIModel
-from app.llm.base import Price, TokenUsage
+from app.llm.base import ChatMessage, Price, TokenUsage
 
 _MILLION = 1_000_000
 # usage_logs.cost_usd stores 8 decimal places.
@@ -16,6 +18,9 @@ _SMALLEST_STEP = Decimal("0.00000001")
 _LONG_PROMPT_TOKENS = 272_000
 _LONG_INPUT_FACTOR = Decimal("2")
 _LONG_OUTPUT_FACTOR = Decimal("1.5")
+
+# Generous room for what OpenAI adds around each message, such as its role.
+_EXTRA_TOKENS_PER_MESSAGE = 20
 
 
 PRICES: dict[OpenAIModel, Price] = {
@@ -47,3 +52,41 @@ def calculate_cost(price: Price, usage: TokenUsage) -> Decimal:
         input_cost *= _LONG_INPUT_FACTOR
         output_cost *= _LONG_OUTPUT_FACTOR
     return ((input_cost + output_cost) / _MILLION).quantize(_SMALLEST_STEP)
+
+
+@dataclass(frozen=True)
+class Charge:
+    """Tokens and what they cost, for one attempt or several together."""
+
+    input_tokens: int
+    output_tokens: int
+    cost: Decimal
+
+    def times(self, attempts: int) -> "Charge":
+        return Charge(
+            self.input_tokens * attempts, self.output_tokens * attempts, self.cost * attempts
+        )
+
+    def plus(self, other: "Charge") -> "Charge":
+        return Charge(
+            self.input_tokens + other.input_tokens,
+            self.output_tokens + other.output_tokens,
+            self.cost + other.cost,
+        )
+
+
+def charge_for(price: Price, usage: TokenUsage) -> Charge:
+    return Charge(usage.input_tokens, usage.output_tokens, calculate_cost(price, usage))
+
+
+def highest_usage(messages: Sequence[ChatMessage], max_output_tokens: int) -> TokenUsage:
+    """Return token counts that one attempt with these messages cannot exceed.
+
+    A token is at least one byte of text, so there are never more tokens than bytes. All
+    input counts as written to the cache, which is the most expensive kind.
+    """
+    input_tokens = sum(
+        len(message.content.encode("utf-8", "surrogatepass")) + _EXTRA_TOKENS_PER_MESSAGE
+        for message in messages
+    )
+    return TokenUsage(input_tokens, max_output_tokens, cache_write_tokens=input_tokens)

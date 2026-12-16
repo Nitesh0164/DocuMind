@@ -42,6 +42,9 @@ class LLMResult:
     text: str = field(repr=False)
     usage: TokenUsage
     finish_reason: str  # "stop" is normal, "length" means the answer was cut off
+    # Earlier attempts of this call that failed, but may still be billed. `usage` is only
+    # about the attempt that worked.
+    uncertain_attempts: int = 0
 
 
 class LLMProvider(Protocol):
@@ -56,6 +59,11 @@ class LLMProvider(Protocol):
     @property
     def price(self) -> Price: ...
 
+    @property
+    def max_attempts(self) -> int:
+        """How often one complete() may ask the model, and so be billed."""
+        ...
+
     async def complete(
         self, messages: Sequence[ChatMessage], *, max_output_tokens: int
     ) -> LLMResult:
@@ -68,6 +76,11 @@ class LLMError(AppError):
 
     status_code = HTTPStatus.BAD_GATEWAY
     code = "llm_error"
+
+    def __init__(self, message: str, *, uncertain_attempts: int) -> None:
+        """`uncertain_attempts`: how many attempts may be billed, although all failed."""
+        super().__init__(message)
+        self.uncertain_attempts = uncertain_attempts
 
 
 class LLMUnavailableError(LLMError):

@@ -15,6 +15,7 @@ from app.core.middleware import RequestContextMiddleware
 from app.core.redis import create_redis
 from app.llm.openai_provider import OpenAIProvider, create_openai_client
 from app.llm.tracing import LLMTracer, create_langfuse_client
+from app.services.cost_guard import CostGuard
 from app.services.llm import LLMService
 
 API_V1_PREFIX = "/api/v1"
@@ -36,7 +37,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         create_langfuse_client(settings), capture_content=settings.langfuse_capture_content
     )
     app.state.llm_service = LLMService(
-        OpenAIProvider(openai_client, settings.openai_model), tracer, app.state.session_factory
+        OpenAIProvider(openai_client, settings.openai_model),
+        tracer,
+        CostGuard(app.state.session_factory, settings.daily_cost_limit_usd),
     )
     try:
         yield

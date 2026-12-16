@@ -1,58 +1,74 @@
-"""Tests for LLMService and its tracing. OpenAI, Langfuse and PostgreSQL are fakes."""
+"""Tests for LLMService and its tracing. OpenAI, Langfuse and the cost guard are fakes."""
 
 import asyncio
+from collections.abc import Callable
+from contextlib import suppress
 from decimal import Decimal
+from itertools import product
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx2
 import pytest
 from langfuse import Langfuse
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import SecretStr
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.contextvars import bound_contextvars
 
 from app.core.config import get_settings
-from app.llm.base import ChatMessage, LLMError
+from app.llm.base import ChatMessage, LLMError, LLMProvider
+from app.llm.pricing import PRICES, Charge, charge_for, highest_usage
+from app.llm.prompts import Prompt
 from app.llm.tracing import LLMTracer, create_langfuse_client
-from app.models import UsageLog
+from app.services.cost_guard import CostGuard, DailyLimitError
 from app.services.llm import LLMService
 from tests.conftest import ReadLogs
-from tests.llm_fakes import ANSWER, API_KEY, PROMPT, FakeOpenAI, answer, error
+from tests.llm_fakes import ANSWER, API_KEY, PROMPT, FakeOpenAI, Reply, answer, error
 
 MESSAGES = [ChatMessage("user", PROMPT)]
 USER_ID = uuid4()
+# The most that one attempt with these messages can cost.
+HIGHEST = charge_for(PRICES["gpt-6-luna"], highest_usage(MESSAGES, 1000))
 NO_TRACING = LLMTracer(None, capture_content=False)
 
 
-class FakeSession(AsyncSession):
-    """Counts as saved only what was committed."""
+class FakeGuard(CostGuard):
+    """Remembers what it was asked to do. The real one is tested with PostgreSQL."""
 
-    saved: list[UsageLog]
-    broken = False
+    def __init__(self) -> None:
+        self.steps: list[str] = []
+        self.reserved: Charge | None = None
+        self.settled: tuple[Charge, bool] | None = None
+        self.limit_reached = False
 
-    def add(self, instance: object, _warn: bool = True) -> None:
-        assert isinstance(instance, UsageLog)
-        self.waiting = instance
+    async def reserve(
+        self, provider: LLMProvider, highest: Charge, *, operation: str, user_id: UUID | None
+    ) -> UUID:
+        if self.limit_reached:
+            raise DailyLimitError
+        self.steps.append("reserve")
+        self.reserved = highest
+        return uuid4()
 
-    async def flush(self, objects: object = None) -> None:
-        if self.broken:
-            raise ConnectionError("database is down")
+    async def settle(
+        self, reservation: UUID, charge: Charge, latency_ms: int, *, is_estimate: bool
+    ) -> None:
+        self.steps.append("settle")
+        self.settled = (charge, is_estimate)
 
-    async def commit(self) -> None:
-        self.saved.append(self.waiting)
+    async def release(self, reservation: UUID) -> None:
+        self.steps.append("release")
 
 
 @pytest.fixture
-def session_type() -> type[FakeSession]:
-    return type("Session", (FakeSession,), {"saved": []})
+def guard() -> FakeGuard:
+    return FakeGuard()
 
 
 def make_service(
-    openai: FakeOpenAI, session_type: type[FakeSession], tracer: LLMTracer = NO_TRACING
+    openai: FakeOpenAI, guard: FakeGuard, tracer: LLMTracer = NO_TRACING
 ) -> LLMService:
-    return LLMService(openai.provider(), tracer, async_sessionmaker(class_=session_type))
+    return LLMService(openai.provider(), tracer, guard)
 
 
 class FakeLangfuse:
@@ -73,65 +89,171 @@ class FakeLangfuse:
         return {"name": span.name, **(span.attributes or {})}
 
 
-async def test_call_is_saved_with_tokens_cost_and_request_id(
-    session_type: type[FakeSession],
-) -> None:
-    service = make_service(FakeOpenAI(answer()), session_type)
-
-    with bound_contextvars(request_id="request-1"):
-        result = await service.complete(MESSAGES, operation="chat", user_id=USER_ID)
-
-    assert result.text == ANSWER
-    (row,) = session_type.saved
-    assert (row.user_id, row.operation, row.request_id) == (USER_ID, "chat", "request-1")
-    assert (row.provider, row.model) == ("openai", "gpt-6-luna")
-    assert (row.input_tokens, row.output_tokens) == (2000, 100)
-    assert row.cost_usd == Decimal("0.00017")
-    assert row.latency_ms >= 0
-
-
-async def test_output_is_limited_by_default(session_type: type[FakeSession]) -> None:
-    openai = FakeOpenAI(answer())
-
-    await make_service(openai, session_type).complete(MESSAGES, operation="chat", user_id=None)
-
-    assert openai.requests[0]["max_completion_tokens"] == 1000
-
-
-async def test_failed_call_saves_no_row(session_type: type[FakeSession]) -> None:
-    with pytest.raises(LLMError):
-        await make_service(FakeOpenAI(error(400)), session_type).complete(
-            MESSAGES, operation="chat", user_id=USER_ID
-        )
-
-    assert session_type.saved == []
-
-
-async def test_answer_is_returned_even_if_saving_fails(
-    session_type: type[FakeSession], read_logs: ReadLogs
-) -> None:
-    session_type.broken = True
-
-    result = await make_service(FakeOpenAI(answer()), session_type).complete(
+async def test_call_is_reserved_then_settled_with_the_real_cost(guard: FakeGuard) -> None:
+    result = await make_service(FakeOpenAI(answer()), guard).complete(
         MESSAGES, operation="chat", user_id=USER_ID
     )
 
     assert result.text == ANSWER
-    lines = read_logs()
-    assert "usage_not_saved" in [line["event"] for line in lines]
-    assert PROMPT not in str(lines)
-    assert ANSWER not in str(lines)
+    assert guard.steps == ["reserve", "settle"]
+    assert guard.reserved == HIGHEST.times(3)  # one for each attempt
+    assert guard.settled == (Charge(2000, 100, Decimal("0.00017")), False)
+
+
+async def test_output_is_limited_by_default(guard: FakeGuard) -> None:
+    openai = FakeOpenAI(answer())
+
+    await make_service(openai, guard).complete(MESSAGES, operation="chat", user_id=None)
+
+    assert openai.requests[0]["max_completion_tokens"] == 1000
+
+
+async def test_blocked_call_never_reaches_openai(guard: FakeGuard) -> None:
+    openai = FakeOpenAI(answer())
+    guard.limit_reached = True
+
+    with pytest.raises(DailyLimitError):
+        await make_service(openai, guard).complete(MESSAGES, operation="chat", user_id=USER_ID)
+
+    assert openai.requests == []
+
+
+TIMEOUT = httpx2.ReadTimeout("slow")
+SMALL_USAGE = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+SMALL = Charge(10, 5, Decimal("0.0000035"))
+
+
+@pytest.mark.parametrize(
+    ("failures", "uncertain"),
+    [
+        ([], 0),
+        ([error(429)], 0),  # refused, so certainly free
+        ([TIMEOUT], 1),
+        ([error(500)], 1),
+        ([error(408)], 1),
+        ([httpx2.ConnectError("lost")], 1),
+        ([TIMEOUT, error(429)], 1),
+        ([error(429), TIMEOUT], 1),
+        ([TIMEOUT, error(503)], 2),
+    ],
+)
+async def test_success_after_retries_also_counts_the_attempts_before_it(
+    guard: FakeGuard, read_logs: ReadLogs, failures: list[Reply], uncertain: int
+) -> None:
+    openai = FakeOpenAI(*failures, answer(usage=SMALL_USAGE))
+
+    await make_service(openai, guard).complete(MESSAGES, operation="chat", user_id=USER_ID)
+
+    assert guard.settled == (SMALL.plus(HIGHEST.times(uncertain)), uncertain > 0)
+    (line,) = [line for line in read_logs() if line["event"] == "llm_call_finished"]
+    assert line["uncertain_attempts"] == uncertain
+
+
+@pytest.mark.parametrize(
+    ("replies", "uncertain"),
+    [
+        ([error(401)], 0),
+        ([error(429, "insufficient_quota")], 0),
+        ([error(429)] * 3, 0),
+        ([error(500)] * 3, 3),
+        ([error(408)] * 3, 3),
+        ([TIMEOUT] * 3, 3),
+        ([TIMEOUT, error(429), error(429)], 1),
+        ([error(500), TIMEOUT, error(429)], 2),
+        ([TIMEOUT, error(401)], 1),  # ends with an error that is free by itself
+        ([answer(choices=[])], 1),
+        ([TIMEOUT, answer(choices=[])], 2),
+    ],
+)
+async def test_failed_call_counts_every_attempt_that_may_be_billed(
+    guard: FakeGuard, replies: list[Reply], uncertain: int
+) -> None:
+    openai = FakeOpenAI(*replies)
+
+    with pytest.raises(LLMError):
+        await make_service(openai, guard).complete(MESSAGES, operation="chat", user_id=USER_ID)
+
+    assert len(openai.requests) == len(replies)
+    if uncertain:
+        assert guard.steps == ["reserve", "settle"]
+        assert guard.settled == (HIGHEST.times(uncertain), True)
+    else:
+        assert guard.steps == ["reserve", "release"]
+
+
+async def test_unexpected_error_keeps_the_whole_reservation(
+    guard: FakeGuard, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("a bug in our code")
+
+    monkeypatch.setattr("app.llm.openai_provider.OpenAIProvider.complete", fail)
+    with pytest.raises(RuntimeError):
+        await make_service(FakeOpenAI(), guard).complete(
+            MESSAGES, operation="chat", user_id=USER_ID
+        )
+
+    assert guard.steps == ["reserve"]
+
+
+OUTCOMES: dict[str, Callable[[], Reply]] = {
+    "answer": lambda: answer(usage=SMALL_USAGE),
+    "broken answer": lambda: answer(choices=[]),
+    "timeout": lambda: httpx2.ReadTimeout("slow"),
+    "server error": lambda: error(500),
+    "rate limit": lambda: error(429),
+    "refused": lambda: error(401),
+}
+
+
+@pytest.mark.parametrize("outcomes", list(product(OUTCOMES, repeat=3)), ids="-".join)
+async def test_counted_cost_lies_between_the_highest_bill_and_the_reservation(
+    outcomes: tuple[str, ...],
+) -> None:
+    """Every possible course of three attempts. The bill is worked out separately."""
+    guard = FakeGuard()
+    openai = FakeOpenAI(*[OUTCOMES[outcome]() for outcome in outcomes])
+    with suppress(LLMError):
+        await make_service(openai, guard).complete(MESSAGES, operation="chat", user_id=USER_ID)
+
+    highest_bill = Decimal(0)
+    for outcome in outcomes[: len(openai.requests)]:
+        if outcome == "answer":
+            highest_bill += SMALL.cost
+        elif outcome in ("broken answer", "timeout", "server error"):
+            highest_bill += HIGHEST.cost
+
+    assert guard.reserved is not None
+    counted = guard.settled[0].cost if guard.settled else Decimal(0)
+    assert counted == highest_bill
+    assert counted <= guard.reserved.cost
+
+
+async def test_prompt_version_is_in_log_and_trace(guard: FakeGuard, read_logs: ReadLogs) -> None:
+    langfuse = FakeLangfuse()
+    prompt = Prompt("greeting", "v2", "Say hello to $name.")
+    service = make_service(
+        FakeOpenAI(answer()), guard, LLMTracer(langfuse.client, capture_content=False)
+    )
+
+    await service.complete(MESSAGES, operation="chat", user_id=USER_ID, prompt=prompt)
+
+    (line,) = [line for line in read_logs() if line["event"] == "llm_call_finished"]
+    assert line["prompt"] == "greeting@v2"
+    trace = str(langfuse.read_one())
+    assert "greeting@v2" in trace
+    assert "Say hello" not in trace
 
 
 @pytest.mark.parametrize("capture_content", [False, True])
 async def test_trace_has_numbers_and_text_only_if_wanted(
-    session_type: type[FakeSession], capture_content: bool
+    guard: FakeGuard, capture_content: bool
 ) -> None:
     langfuse = FakeLangfuse()
     tracer = LLMTracer(langfuse.client, capture_content=capture_content)
 
     with bound_contextvars(request_id="request-1"):
-        await make_service(FakeOpenAI(answer()), session_type, tracer).complete(
+        await make_service(FakeOpenAI(answer()), guard, tracer).complete(
             MESSAGES, operation="chat", user_id=USER_ID
         )
 
@@ -143,12 +265,12 @@ async def test_trace_has_numbers_and_text_only_if_wanted(
     assert (ANSWER in str(trace)) is capture_content
 
 
-async def test_failed_call_is_traced_without_details(session_type: type[FakeSession]) -> None:
+async def test_failed_call_is_traced_without_details(guard: FakeGuard) -> None:
     langfuse = FakeLangfuse()
     tracer = LLMTracer(langfuse.client, capture_content=False)
 
     with pytest.raises(LLMError):
-        await make_service(FakeOpenAI(error(401)), session_type, tracer).complete(
+        await make_service(FakeOpenAI(error(401)), guard, tracer).complete(
             MESSAGES, operation="chat", user_id=USER_ID
         )
 
@@ -159,7 +281,7 @@ async def test_failed_call_is_traced_without_details(session_type: type[FakeSess
     assert API_KEY not in trace
 
 
-async def test_cancelled_call_ends_its_trace(session_type: type[FakeSession]) -> None:
+async def test_cancelled_call_ends_its_trace(guard: FakeGuard) -> None:
     langfuse = FakeLangfuse()
     openai = FakeOpenAI()
 
@@ -170,18 +292,19 @@ async def test_cancelled_call_ends_its_trace(session_type: type[FakeSession]) ->
     openai.client = openai.client.with_options(
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(wait_forever))
     )
-    service = make_service(openai, session_type, LLMTracer(langfuse.client, capture_content=False))
+    service = make_service(openai, guard, LLMTracer(langfuse.client, capture_content=False))
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.05):
             await service.complete(MESSAGES, operation="chat", user_id=USER_ID)
 
     assert "CancelledError" in str(langfuse.read_one())
+    assert guard.steps == ["reserve"]  # all three attempts stay reserved
 
 
 @pytest.mark.parametrize("broken_step", ["Langfuse.start_observation", "LangfuseGeneration.update"])
 @pytest.mark.parametrize("call_works", [True, False])
 async def test_broken_langfuse_does_not_change_the_outcome(
-    session_type: type[FakeSession],
+    guard: FakeGuard,
     read_logs: ReadLogs,
     monkeypatch: pytest.MonkeyPatch,
     broken_step: str,
@@ -192,7 +315,7 @@ async def test_broken_langfuse_does_not_change_the_outcome(
 
     monkeypatch.setattr(f"langfuse.{broken_step}", fail)
     tracer = LLMTracer(FakeLangfuse().client, capture_content=True)
-    service = make_service(FakeOpenAI(answer() if call_works else error(400)), session_type, tracer)
+    service = make_service(FakeOpenAI(answer() if call_works else error(400)), guard, tracer)
 
     if call_works:
         await service.complete(MESSAGES, operation="chat", user_id=USER_ID)
@@ -200,7 +323,7 @@ async def test_broken_langfuse_does_not_change_the_outcome(
         with pytest.raises(LLMError):
             await service.complete(MESSAGES, operation="chat", user_id=USER_ID)
 
-    assert len(session_type.saved) == int(call_works)
+    assert guard.steps == ["reserve", "settle" if call_works else "release"]
     assert "llm_trace_failed" in [line["event"] for line in read_logs()]
 
 

@@ -1,9 +1,9 @@
-"""One row per paid or timed model call. Source of all cost reports."""
+"""One row per model call that cost money, or may have. Source of all cost reports."""
 
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, ForeignKey, Index, Numeric, String
+from sqlalchemy import CheckConstraint, ForeignKey, Index, Numeric, String, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, CreatedAtMixin, IdMixin
@@ -29,5 +29,8 @@ class UsageLog(IdMixin, CreatedAtMixin, Base):
     output_tokens: Mapped[int]
     # Exact decimal, not float. One short embedding can cost less than $0.000001.
     cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 8))
+    # True while a call runs. It stays true if an attempt may have been billed without
+    # telling us its cost. Tokens and cost then include the highest values for it.
+    is_estimate: Mapped[bool] = mapped_column(default=False, server_default=false())
     latency_ms: Mapped[int]
     request_id: Mapped[str | None] = mapped_column(String(64))  # finds the matching logs

@@ -38,7 +38,7 @@ the working rules are in `CLAUDE.md`.
 ### Phase 2 — LLM layer
 
 - [x] 2.1 LLMProvider protocol + OpenAIProvider (retries, cost, tracing)
-- [ ] 2.2 Versioned prompt registry + daily cost guard
+- [x] 2.2 Versioned prompt registry + daily cost guard
 
 ### Phase 3 — Ingestion + RAG
 
@@ -758,3 +758,118 @@ Luna works with the Chat Completions API and reads images, which Phase 6.1 needs
 - **Docker's engine did not answer at first**, so the database tests ran only after Docker
   worked again.
 - **Langfuse now calls its address `base_url`.** Our setting is still `LANGFUSE_HOST`.
+
+## 2026-12-16 — Phase 2.2: Prompt registry and daily cost guard
+
+**Built:** Every prompt gets a name and a version. Each user can spend at most $0.025 per
+day on model calls, even if they send many requests at once. No route uses this yet; chat
+comes in Phase 3.3.
+
+**Files:**
+- New in `backend/src/app/`: `llm/prompts.py`, `services/cost_guard.py`
+- New migration: `20261216_1000_mark_estimated_costs.py`
+- New tests: `tests/test_prompts.py`, `tests/test_cost_guard.py`,
+  `tests/integration/test_cost_guard.py` (replaces `test_llm_usage.py`)
+- Changed: `models/usage.py`, `repositories/usage.py`, `services/llm.py`, `llm/base.py`,
+  `llm/pricing.py`, `llm/openai_provider.py`, `llm/tracing.py`, `core/config.py`,
+  `main.py`, `.env.example`, `docker-compose.yml`, and the existing LLM and config tests
+
+**How it works:** Before a call, the guard locks the user's row, adds up today's costs and
+checks if the highest possible cost of this call still fits. One call can take three
+attempts, so that is three times the highest cost of one attempt. If it fits, the guard
+saves a usage row with that cost, marked `is_estimate`. Then the model is asked. Afterwards
+the row gets the real cost, plus the highest cost of every failed attempt that OpenAI may
+still bill. If it does not fit, the user gets a 429 and OpenAI is not asked.
+
+**Key concepts:**
+- **Race condition:** two requests both check the limit before either has saved its cost.
+  Both see "below the limit", and together they go over it.
+- **Reservation:** set the money aside first, correct the amount later. Hotels and petrol
+  stations do the same with a credit card.
+- **Row lock:** the second transaction waits until the first one ends. Ours lasts only
+  milliseconds, because it ends before the model is asked.
+- **Fail closed:** if we cannot check or record something, we do not spend money.
+- **Prompt version:** a label such as `answer@v2` in every log line and trace. It shows
+  which wording produced an answer.
+
+**Decisions:**
+- **The reservation is the usage row itself**, not an entry in Redis. So there is only one
+  place to look, and losing Redis loses no budget data.
+- **When in doubt, count too much.** An attempt that ends with a timeout, a lost connection
+  or a 5xx error counts with its highest cost, also if a later attempt works. Only a clear
+  refusal by OpenAI counts as free. After a crash or a cancelled call, all three attempts
+  stay reserved.
+- **All three attempts are reserved at the start.** The alternative was to reserve each
+  attempt just before it starts. That would block less, but the limit could then stop a
+  call halfway, after money was spent and without an answer.
+- **The highest cost is counted in bytes**, because a token is at least one byte. An exact
+  count would need another library. The result is too high for normal text, so a user can
+  be stopped a little early.
+- **`FOR NO KEY UPDATE`, not `FOR UPDATE`.** The stronger lock would also block other code
+  from saving rows that point to the user, such as a new chat.
+- **The guard is a class of its own**, not part of `LLMService` as first planned. So it can
+  be tested alone, and `LLMService` needs no database code.
+- **Prompts are in the code**, not in Langfuse or the database, so every change is
+  reviewed and in Git. The registry is empty until Phase 3.3 adds the first prompt.
+
+**Known limits:**
+- For a failed attempt we count the highest possible cost, because OpenAI does not tell us
+  the real one. The total can be higher than the bill, but not lower, as long as the prices
+  in `pricing.py` are right.
+- Langfuse shows only the cost of the answer. `usage_logs` also has the failed attempts.
+- There is no limit for all users together. Many accounts could use up the $5 budget. A
+  spending limit in the OpenAI dashboard would cover that.
+- Calls without a user, such as evals, are recorded but not limited.
+- An estimate that stays after a crash is never corrected. It stops counting for the user
+  at midnight UTC, but cost reports (Phase 9.2) must show it as an estimate.
+
+**Commands:**
+- `make migrate` adds the new column. Every database needs it before the first model call.
+- `DAILY_COST_LIMIT_USD` in `.env` changes the limit. Restart the API afterwards.
+- `make up`, then `make test-all`, runs everything.
+
+**Verified:**
+- 428 unit and 62 integration tests pass. Coverage is 93% for `make test` and 99% for
+  `make test-all`. `make lint` reports nothing.
+- 20 calls at once, with budget for 3: exactly 3 reached the fake OpenAI and 17 got a 429.
+  No database connection was held while the model was working. The result was the same in
+  several runs in a row.
+- All 216 ways in which three attempts can go were tested: answer, broken answer, timeout,
+  server error, rate limit and refusal, in every order. The cost we count was always equal
+  to the highest possible bill and never above the reservation.
+- 25 protections were removed or changed on purpose, one at a time. A test failed each
+  time, also without the lock.
+- The migration keeps an existing row and marks its cost as real.
+- The stack starts with the new setting, and the limit can be changed from outside.
+- With a tiny limit and a fake key, a real user in the development database was blocked
+  with 429 and no row was added.
+- **Checked by hand**, with a fake provider and the test database, for the message "Hello"
+  and the $0.025 limit:
+  - Reserved for three attempts: $0.00150936.
+  - After a normal answer (13 input, 5 output tokens): $0.00000380.
+  - After one lost attempt and an answer: $0.00050692, still marked as an estimate.
+  - With $0.024 already spent: 429 with `Retry-After`, and the provider was not called.
+- The migration is applied to the development database.
+- No paid call was made.
+
+**Interview Q&A:**
+1. *How do you stop parallel requests from going over a budget?* Checking first and saving
+   later leaves a gap. We lock the user's row, check, and save the highest possible cost in
+   one short transaction. The next request already sees it.
+2. *Why not keep the lock until the model has answered?* A call can take many seconds. The
+   user could make only one call at a time, and every waiting request would hold a database
+   connection until none are left.
+3. *What if the server crashes during a call?* The estimate was saved before the call, so
+   the money still counts. The user may lose a little budget for that day, but we never
+   forget a cost.
+
+**Gotchas:**
+- **The first version forgot failed attempts.** If one timed out and the next one worked,
+  only the second was counted, and only one attempt was reserved. The tests did not notice,
+  because they checked retries and costs separately, but never together.
+- **The limit is small compared with the reservations.** A question with 12,000 characters
+  of text reserves about $0.006 while it runs, so only four of them fit at the same time.
+- **A 429 can now mean two things.** From our API, `daily_limit_reached` is the user's own
+  limit. A 429 from OpenAI reaches the user as a 503 or 502.
+- **In PowerShell, `$env:NAME = ''` removes a variable.** The app then takes the value from
+  `.env`.

@@ -1,5 +1,6 @@
 """Application settings: the only place that reads environment variables."""
 
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal, Self
@@ -66,6 +67,8 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr
     # OpenAI shuts gpt-4o-mini down on 2027-01-14 and names gpt-6-luna as its replacement.
     openai_model: OpenAIModel = "gpt-6-luna"
+    # What one user may spend on model calls per day (UTC), in dollars.
+    daily_cost_limit_usd: Annotated[Decimal, Field(gt=0)] = Decimal("0.025")
 
     # Optional. Without both keys nothing is sent to Langfuse.
     langfuse_public_key: str | None = None

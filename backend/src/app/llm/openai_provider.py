@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Sequence
+from http import HTTPStatus
 
 from openai import (
     APIConnectionError,
@@ -68,6 +69,15 @@ def is_retryable(error: BaseException) -> bool:
     return isinstance(error, APIConnectionError | TimeoutError)
 
 
+def _may_be_billed(error: BaseException) -> bool:
+    """Only a 4xx status proves that OpenAI did no work. 408 is a timeout on its side."""
+    return not (
+        isinstance(error, APIStatusError)
+        and 400 <= error.status_code < 500
+        and error.status_code != HTTPStatus.REQUEST_TIMEOUT
+    )
+
+
 def _describe(error: BaseException | None) -> dict[str, object]:
     """Details for the log. Not the message: it can quote a part of the API key."""
     details: dict[str, object] = {"error_type": type(error).__name__}
@@ -96,10 +106,13 @@ def _to_openai(message: ChatMessage) -> ChatCompletionMessageParam:
             return {"role": "assistant", "content": message.content}
 
 
-def _to_result(completion: ChatCompletion) -> LLMResult:
+def _to_result(completion: ChatCompletion, uncertain_attempts: int) -> LLMResult:
     if not completion.choices or completion.usage is None:
         logger.error("llm_answer_incomplete", completion_id=completion.id)
-        raise LLMError("The AI model could not answer. Please try again later.")
+        raise LLMError(
+            "The AI model could not answer. Please try again later.",
+            uncertain_attempts=uncertain_attempts + 1,  # this one was certainly processed
+        )
     choice, usage = completion.choices[0], completion.usage
     details = usage.prompt_tokens_details
     return LLMResult(
@@ -112,6 +125,7 @@ def _to_result(completion: ChatCompletion) -> LLMResult:
             cache_write_tokens=(details.cache_write_tokens or 0) if details else 0,
         ),
         finish_reason=choice.finish_reason,
+        uncertain_attempts=uncertain_attempts,
     )
 
 
@@ -141,6 +155,10 @@ class OpenAIProvider:
     def price(self) -> Price:
         return PRICES[self._model]
 
+    @property
+    def max_attempts(self) -> int:
+        return MAX_ATTEMPTS
+
     async def complete(
         self, messages: Sequence[ChatMessage], *, max_output_tokens: int
     ) -> LLMResult:
@@ -151,17 +169,32 @@ class OpenAIProvider:
             before_sleep=_log_retry,
             reraise=True,  # the original error, not tenacity's own
         )
+        uncertain_attempts = 0
+
+        async def attempt() -> ChatCompletion:
+            nonlocal uncertain_attempts
+            try:
+                return await self._ask_once(messages, max_output_tokens)
+            except Exception as error:
+                if _may_be_billed(error):
+                    uncertain_attempts += 1
+                raise
+
         try:
-            completion: ChatCompletion = await retrying(self._ask_once, messages, max_output_tokens)
+            completion: ChatCompletion = await retrying(attempt)
         except (OpenAIError, TimeoutError) as error:
             logger.error("llm_call_failed", model=self._model, **_describe(error))
             # "from None" drops the original error, whose text can contain private details.
             if is_retryable(error):
                 raise LLMUnavailableError(
-                    "The AI model is not reachable right now. Please try again later."
+                    "The AI model is not reachable right now. Please try again later.",
+                    uncertain_attempts=uncertain_attempts,
                 ) from None
-            raise LLMError("The AI model could not answer. Please try again later.") from None
-        return _to_result(completion)
+            raise LLMError(
+                "The AI model could not answer. Please try again later.",
+                uncertain_attempts=uncertain_attempts,
+            ) from None
+        return _to_result(completion, uncertain_attempts)
 
     async def _ask_once(
         self, messages: Sequence[ChatMessage], max_output_tokens: int

@@ -16,6 +16,7 @@ x-backend: &backend
     REFRESH_TOKEN_DAYS: ${REFRESH_TOKEN_DAYS:-7}
     OPENAI_API_KEY: ${OPENAI_API_KEY:?Set OPENAI_API_KEY in .env. See .env.example}
     OPENAI_MODEL: ${OPENAI_MODEL:-gpt-6-luna}
+    DAILY_COST_LIMIT_USD: ${DAILY_COST_LIMIT_USD:-0.025}
     # Optional. Empty keys turn tracing off.
     LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
     LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}

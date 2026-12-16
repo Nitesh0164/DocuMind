@@ -1,5 +1,6 @@
 """A fake OpenAI server. The real SDK runs, but nothing leaves this machine."""
 
+import asyncio
 import json
 from collections.abc import Callable
 from typing import Any
@@ -54,14 +55,19 @@ class FakeOpenAI:
     def __init__(self, *replies: Reply | Callable[[], Reply]) -> None:
         self._replies = list(replies)
         self.requests: list[dict[str, Any]] = []
+        self.arrived = asyncio.Semaphore(0)  # acquire() waits for the next request
+        self.may_answer = asyncio.Event()  # clear it to keep calls waiting
+        self.may_answer.set()
         self.client = AsyncOpenAI(
             api_key=API_KEY,
             max_retries=0,
             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(self._handle)),
         )
 
-    def _handle(self, request: httpx2.Request) -> httpx2.Response:
+    async def _handle(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(json.loads(request.content))
+        self.arrived.release()
+        await self.may_answer.wait()
         reply = self._replies.pop(0)
         if callable(reply):
             reply = reply()
