@@ -53,13 +53,15 @@ class RetrievalService:
         session_factory: async_sessionmaker[AsyncSession],
         embeddings: EmbeddingService,
         vectors: ChromaStore,
+        top_k: int = TOP_K,
     ) -> None:
         self._session_factory = session_factory
         self._embeddings = embeddings
         self._vectors = vectors
+        self._top_k = top_k  # only the evals use another value
 
     async def search(self, owner_id: UUID, question: str) -> list[Passage]:
-        """Return up to TOP_K passages, the best one first.
+        """Return up to top_k passages, the best one first.
 
         Raises DailyLimitError, LLMError or SearchUnavailableError.
         """
@@ -73,7 +75,7 @@ class RetrievalService:
             [tokenize(question)], user_id=owner_id, operation=OPERATION
         )
         try:
-            found = await self._vectors.search(owner_id, index_ids, vector, TOP_K + _SPARE)
+            found = await self._vectors.search(owner_id, index_ids, vector, self._top_k + _SPARE)
         except VectorStoreError:
             raise SearchUnavailableError from None
 
@@ -84,7 +86,7 @@ class RetrievalService:
         confirmed = [chunk for chunk in found if chunk.id in places]
         if len(confirmed) < len(found):
             logger.warning("vectors_not_confirmed", number=len(found) - len(confirmed))
-        best = confirmed[:TOP_K]
+        best = confirmed[: self._top_k]
         # Phase 4 can use the similarities to choose a lower limit.
         logger.info("passages_found", similarities=[round(chunk.similarity, 3) for chunk in best])
         return [

@@ -1,0 +1,247 @@
+[
+  {
+    "id": "q01",
+    "type": "single",
+    "question": "How much notice must an employee give when resigning after six years at the company?",
+    "answer": "Three months.",
+    "sources": [
+      {
+        "file": "employee-handbook.pdf",
+        "page": 10,
+        "quote": "Length of service Notice by the employee Notice by the company During the probation period 2 weeks 2 weeks Up to 2 years 1 month 1 month More than 2 and up to 5 years 2 months 3 months More than 5 and up to 10 years 3 months 4 months"
+      }
+    ]
+  },
+  {
+    "id": "q02",
+    "type": "single",
+    "question": "How many days of annual leave can be moved to the next year without giving a reason, and by when must they be used?",
+    "answer": "Up to six days. They must be used by 31 March.",
+    "sources": [
+      {
+        "file": "employee-handbook.pdf",
+        "page": 4,
+        "quote": "Up to six days may be moved to the next year without giving a reason. They must be used by 31 March"
+      }
+    ]
+  },
+  {
+    "id": "q03",
+    "type": "single",
+    "question": "What is the maximum hotel price per night for a business trip to a large city in our own country?",
+    "answer": "145 euros.",
+    "sources": [
+      {
+        "file": "employee-handbook.pdf",
+        "page": 9,
+        "quote": "Destination Hotel per night, maximum Daily allowance for meals, full day Travel day Domestic, smaller towns 115 euros 28 euros 14 euros Domestic, large cities 145 euros 28 euros 14 euros"
+      }
+    ]
+  },
+  {
+    "id": "q04",
+    "type": "single",
+    "question": "How long does a new battery last in a CL-410 that records every 5 minutes at 20 °C?",
+    "answer": "13 months.",
+    "sources": [
+      {
+        "file": "product-manual.pdf",
+        "page": 4,
+        "quote": "Recording interval CL-400 CL-410 CL-420 1 minute 7 months 5 months 4 months 5 minutes 16 months 13 months 10 months"
+      }
+    ]
+  },
+  {
+    "id": "q05",
+    "type": "single",
+    "question": "What does error code E17 mean, and what should I do?",
+    "answer": "There is moisture in the housing. Stop using the device, remove the battery and send it to the service centre.",
+    "sources": [
+      {
+        "file": "product-manual.pdf",
+        "page": 8,
+        "quote": "E17 Moisture in the housing Stop using the device, remove the battery and send it to the service centre"
+      }
+    ]
+  },
+  {
+    "id": "q06",
+    "type": "single",
+    "question": "For how long does the GW-2 gateway store readings if the network connection fails?",
+    "answer": "For up to 14 days. It sends them later.",
+    "sources": [
+      {
+        "file": "product-manual.pdf",
+        "page": 4,
+        "quote": "If the network connection fails, the gateway stores the readings of all monitors for up to 14 days and sends them later."
+      }
+    ]
+  },
+  {
+    "id": "q07",
+    "type": "single",
+    "question": "What is the minimum password length for an administrator account?",
+    "answer": "18 characters.",
+    "sources": [
+      {
+        "file": "security-policy.pdf",
+        "page": 3,
+        "quote": "Type of account Minimum length Change required Personal account 14 characters Only after suspicion Administrator account 18 characters Every 180 days"
+      }
+    ]
+  },
+  {
+    "id": "q08",
+    "type": "single",
+    "question": "After how many days must video recordings of the entrances be deleted?",
+    "answer": "After 21 days.",
+    "sources": [
+      {
+        "file": "security-policy.pdf",
+        "page": 6,
+        "quote": "Video recordings of the entrances 21 days Recording"
+      }
+    ]
+  },
+  {
+    "id": "q09",
+    "type": "reworded",
+    "question": "Can I bring my pet dog to the office?",
+    "answer": "No. Animals may not be brought into any company building. Registered assistance animals are the only exception, and a pet is not one.",
+    "sources": [
+      {
+        "file": "employee-handbook.pdf",
+        "page": 11,
+        "quote": "Animals may not be brought into any company building, with the exception of registered assistance animals."
+      }
+    ]
+  },
+  {
+    "id": "q10",
+    "type": "reworded",
+    "question": "How much money do I get if a friend of mine is hired because of me, and when is it paid?",
+    "answer": "1,500 euros before tax, if the friend signs a permanent contract. It is paid with the salary of the month after the friend has completed the probation period.",
+    "sources": [
+      {
+        "file": "employee-handbook.pdf",
+        "page": 2,
+        "quote": "If someone you suggested signs a permanent contract, you receive a referral bonus of 1,500 euros before tax. It is paid with the salary of the month after the new colleague has completed the probation period."
+      }
+    ]
+  },
+  {
+    "id": "q11",
+    "type": "reworded",
+    "question": "My cold-chain monitor is inside a freezer at -28 °C, and its screen has gone blank. Is that normal, and is it still recording the temperature?",
+    "answer": "Yes to both. Below -25 °C the display switches itself off. Measurement and recording continue without restriction.",
+    "sources": [
+      {
+        "file": "product-manual.pdf",
+        "page": 3,
+        "quote": "Below -25 °C, the display switches itself off, because liquid crystals react too slowly at this temperature. Measurement, recording and radio continue without restriction."
+      }
+    ]
+  },
+  {
+    "id": "q12",
+    "type": "reworded",
+    "question": "Somebody I do not know, who is not wearing a badge, slipped through the door right after me. What should I do, and what if I feel unsafe approaching them?",
+    "answer": "Speak to the person politely, ask whom they are visiting and accompany them to the reception. If you do not feel safe, do not confront them. Call the reception on extension 4100 instead.",
+    "sources": [
+      {
+        "file": "security-policy.pdf",
+        "page": 6,
+        "quote": "If an unknown person without a visible badge comes in behind you, speak to them politely, ask whom they are visiting and accompany them to the reception. If you do not feel safe doing this, do not confront the person. Call the reception on extension 4100 instead."
+      }
+    ]
+  },
+  {
+    "id": "q13",
+    "type": "multi",
+    "question": "How many days of annual leave does a full-time employee get in total who works in rotating shifts for the whole year?",
+    "answer": "30 working days: 27 days of annual leave plus three additional days for rotating shifts.",
+    "sources": [
+      {
+        "file": "employee-handbook.pdf",
+        "page": 4,
+        "quote": "Every full-time employee has 27 working days of annual leave per calendar year."
+      },
+      {
+        "file": "employee-handbook.pdf",
+        "page": 3,
+        "quote": "Employees who work in rotating shifts throughout the calendar year therefore receive three additional days of annual leave."
+      }
+    ]
+  },
+  {
+    "id": "q14",
+    "type": "multi",
+    "question": "My company laptop was stolen on a business trip. How quickly must I tell the Service Desk, and how quickly the police?",
+    "answer": "The Service Desk within one hour after noticing it, at any time of day or night. The local police within 24 hours.",
+    "sources": [
+      {
+        "file": "security-policy.pdf",
+        "page": 4,
+        "quote": "Report a lost or stolen laptop or telephone to the Service Desk within one hour after you have noticed it, at any time of day or night."
+      },
+      {
+        "file": "employee-handbook.pdf",
+        "page": 9,
+        "quote": "report it to the local police within 24 hours and ask for a written confirmation"
+      }
+    ]
+  },
+  {
+    "id": "q15",
+    "type": "multi",
+    "question": "We use a CL-420 for vaccines. How often should it be calibrated, and how long does the normal calibration take at the service centre?",
+    "answer": "Every 6 months. It takes 8 working days after the device has arrived.",
+    "sources": [
+      {
+        "file": "product-manual.pdf",
+        "page": 7,
+        "quote": "Model General use Vaccines, blood and medicines CL-400 Every 24 months Every 12 months CL-410 Every 18 months Every 12 months CL-420 Every 12 months Every 6 months"
+      },
+      {
+        "file": "product-manual.pdf",
+        "page": 9,
+        "quote": "Service Duration after arrival Remark Calibration at three temperatures 8 working days Certificate included"
+      }
+    ]
+  },
+  {
+    "id": "q16",
+    "type": "unanswerable",
+    "question": "How much does an employee pay per month for the group dental plan?",
+    "answer": null,
+    "sources": []
+  },
+  {
+    "id": "q17",
+    "type": "unanswerable",
+    "question": "What is the price of a CL-BAT2 battery pack?",
+    "answer": null,
+    "sources": []
+  },
+  {
+    "id": "q18",
+    "type": "unanswerable",
+    "question": "What is the name of the Data Protection Officer?",
+    "answer": null,
+    "sources": []
+  },
+  {
+    "id": "q19",
+    "type": "unanswerable",
+    "question": "In which year did the GDPR start to apply?",
+    "answer": null,
+    "sources": []
+  },
+  {
+    "id": "q20",
+    "type": "unanswerable",
+    "question": "What is the capital of Australia?",
+    "answer": null,
+    "sources": []
+  }
+]
