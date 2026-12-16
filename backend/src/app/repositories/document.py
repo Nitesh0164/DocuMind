@@ -57,6 +57,16 @@ class DocumentRepository:
         )
         return result.all()
 
+    async def list_ready_indexes(self, owner_id: UUID) -> list[UUID]:
+        """Return the ID of the valid index in ChromaDB for each ready document."""
+        rows = await self._session.scalars(
+            select(Document.claim_id).where(
+                Document.owner_id == owner_id,
+                Document.status == DocumentStatus.READY,
+            )
+        )
+        return [index_id for index_id in rows if index_id is not None]
+
     async def add(self, document: Document) -> None:
         self._session.add(document)
         try:

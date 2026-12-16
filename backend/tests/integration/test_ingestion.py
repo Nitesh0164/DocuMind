@@ -4,14 +4,13 @@ Most tests also replace the PDF program, to choose the chunks themselves.
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-import chromadb
 import httpx2
 import pytest
 from pydantic import HttpUrl
@@ -46,17 +45,6 @@ LOST = httpx2.ReadError("connection lost")
 
 class KilledError(BaseException):
     """Stands for a worker that disappears. No code of ours catches it."""
-
-
-@pytest.fixture
-async def collection() -> AsyncIterator[Any]:
-    """A collection for one test only. The app's own is never touched."""
-    client = await chromadb.AsyncHttpClient(host="127.0.0.1", port=8001)
-    name = f"test-{uuid4()}"
-    yield await client.get_or_create_collection(
-        name, embedding_function=None, configuration={"hnsw": {"space": "cosine"}}
-    )
-    await client.delete_collection(name)
 
 
 @pytest.fixture

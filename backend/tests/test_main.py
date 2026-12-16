@@ -6,7 +6,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.main import create_app
-from app.services.llm import LLMService
+from app.services.chat import ChatService
 
 
 @pytest.fixture
@@ -41,9 +41,9 @@ def test_factory_returns_independent_apps() -> None:
     assert create_app() is not create_app()
 
 
-async def test_startup_creates_the_llm_service_and_shutdown_works() -> None:
+async def test_startup_creates_the_chat_service_and_shutdown_works() -> None:
     """No client connects at startup, so this needs neither Docker nor OpenAI."""
     app = create_app()
 
     async with app.router.lifespan_context(app):
-        assert isinstance(app.state.llm_service, LLMService)
+        assert isinstance(app.state.chat_service, ChatService)

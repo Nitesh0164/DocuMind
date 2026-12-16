@@ -1,6 +1,6 @@
 """What every model provider has in common. Nothing here knows about OpenAI."""
 
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from http import HTTPStatus
@@ -48,6 +48,21 @@ class LLMResult:
 
 
 @dataclass(frozen=True)
+class StreamStarted:
+    """The first event of a stream. From here on, the call is not repeated."""
+
+    uncertain_attempts: int  # as in LLMResult
+
+
+@dataclass(frozen=True)
+class StreamFinished:
+    """The last event of a stream."""
+
+    finish_reason: str  # as in LLMResult
+    usage: TokenUsage | None  # None if the model did not say what the call used
+
+
+@dataclass(frozen=True)
 class EmbeddingResult:
     """One vector per text, in the same order. Similar texts have similar vectors."""
 
@@ -81,6 +96,15 @@ class LLMProvider(PaidModel, Protocol):
         self, messages: Sequence[ChatMessage], *, max_output_tokens: int
     ) -> LLMResult:
         """Return the model's answer, or raise an LLMError."""
+        ...
+
+    def stream(
+        self, messages: Sequence[ChatMessage], *, max_output_tokens: int
+    ) -> AsyncGenerator[StreamStarted | str | StreamFinished]:
+        """Yield StreamStarted, then pieces of text, then StreamFinished.
+
+        Raises an LLMError. Always close it with aclosing(), or the model goes on writing.
+        """
         ...
 
 

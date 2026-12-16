@@ -71,6 +71,13 @@ class ExistingVectors:
     index_ids: frozenset[UUID]  # of any model
 
 
+@dataclass(frozen=True)
+class FoundChunk:
+    id: UUID
+    similarity: float  # 1 means the same direction, about 0 means unrelated
+    text: str = field(repr=False)
+
+
 def collection_name(model: str) -> str:
     """One collection per model: vectors of different models cannot be compared."""
     return f"chunks-{model}"
@@ -88,6 +95,12 @@ def _metadata(index: Index, chunk: ChunkText) -> dict[str, str | int]:
         "text_hash": chunk.text_hash,
         "embedding_model": index.embedding_model,
     }
+
+
+def _one_of(index_ids: Collection[UUID]) -> Where:
+    ids: list[str | int | float | bool] = [str(index_id) for index_id in index_ids]
+    listed: dict[Literal["$in", "$nin"], list[str | int | float | bool]] = {"$in": ids}
+    return {"index_id": listed}
 
 
 def _belongs_to(owner_id: UUID, document_id: UUID) -> list[Where]:
@@ -143,6 +156,29 @@ class ChromaStore:
             if metadata["embedding_model"] == model:
                 by_text_hash[str(metadata["text_hash"])] = UUID(vector_id)
         return ExistingVectors(by_text_hash, frozenset(index_ids))
+
+    async def search(
+        self, owner_id: UUID, index_ids: Collection[UUID], vector: Sequence[float], limit: int
+    ) -> list[FoundChunk]:
+        """Find the most similar chunks of this owner, but only in the given indexes."""
+        if not index_ids:
+            return []
+        query: list[Sequence[float] | Sequence[int]] = [vector]
+        async with self._connected() as collection:
+            answer = await collection.query(
+                query_embeddings=query,
+                n_results=limit,
+                where={"$and": [{"owner_id": str(owner_id)}, _one_of(index_ids)]},
+                include=["documents", "distances"],
+            )
+        # One list per question, and we asked only one.
+        ids, texts, distances = (answer["ids"], answer["documents"], answer["distances"])
+        if not texts or not distances:
+            raise VectorStoreError
+        return [
+            FoundChunk(UUID(chunk_id), 1 - distance, text)
+            for chunk_id, text, distance in zip(ids[0], texts[0], distances[0], strict=True)
+        ]
 
     async def load_vectors(
         self, owner_id: UUID, document_id: UUID, ids: Collection[UUID]
@@ -213,14 +249,7 @@ class ChromaStore:
         """
         if not index_ids:
             return
-        ids: list[str | int | float | bool] = [str(index_id) for index_id in index_ids]
-        listed: dict[Literal["$in", "$nin"], list[str | int | float | bool]] = {"$in": ids}
         async with self._connected() as collection:
             await collection.delete(
-                where={
-                    "$and": [
-                        *_belongs_to(owner_id, document_id),
-                        {"index_id": listed},
-                    ]
-                }
+                where={"$and": [*_belongs_to(owner_id, document_id), _one_of(index_ids)]}
             )

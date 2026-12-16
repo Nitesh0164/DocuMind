@@ -8,8 +8,9 @@ from typing import Any
 import pytest
 
 from app.ingestion import extract as extract_module
-from app.ingestion.extract import load_tokenizer, run, split_sentences
+from app.ingestion.extract import run, split_sentences
 from app.ingestion.limits import PdfLimits
+from app.llm.tokenizer import load_tokenizer
 from tests.files import make_pdf
 
 LIMITS = PdfLimits(max_pages=20)

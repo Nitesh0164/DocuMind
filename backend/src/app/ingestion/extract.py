@@ -11,13 +11,13 @@ import json
 import os
 import re
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from importlib import import_module
-from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from app.ingestion.limits import CHUNK_TOKENS, OVERLAP_TOKENS, PdfLimits
+from app.llm.tokenizer import load_tokenizer
 
 # What the library says when text got lost. It does not raise an error for these, and the
 # page simply comes back shorter. Errors of any kind are included to be on the safe side.
@@ -85,20 +85,6 @@ def read_pages(path: Path, limits: PdfLimits) -> Iterator[str]:
 def split_sentences(text: str) -> list[str]:
     """Joined together again, the parts are exactly the text."""
     return _SENTENCE.findall(text)
-
-
-def load_tokenizer() -> Callable[[str], list[int]]:
-    """The tokenizer of our embedding model. LlamaIndex brings its data file along, so
-    nothing is downloaded."""
-    spec = find_spec("llama_index.core")
-    if spec is None or not spec.submodule_search_locations:
-        raise RuntimeError("LlamaIndex is not installed")
-    folder = Path(next(iter(spec.submodule_search_locations)), "_static", "tiktoken_cache")
-    os.environ["TIKTOKEN_CACHE_DIR"] = str(folder)
-    import tiktoken
-
-    # "ordinary": the text "<|endoftext|>" in a PDF is text and not a command.
-    return tiktoken.get_encoding("cl100k_base").encode_ordinary
 
 
 def make_chunks(pages: Iterator[str]) -> dict[str, Any]:

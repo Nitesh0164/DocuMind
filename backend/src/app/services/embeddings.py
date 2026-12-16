@@ -13,7 +13,7 @@ from app.services.llm import milliseconds_since
 
 logger = get_logger(__name__)
 
-OPERATION = "embedding"  # the name in cost reports
+OPERATION = "embedding"  # the name of document chunks in cost reports
 
 
 class EmbeddingService:
@@ -30,7 +30,9 @@ class EmbeddingService:
         """Raise TooExpensiveError if this many tokens cannot fit into today's budget."""
         await self._guard.check_total(user_id, self._charge(tokens).cost)
 
-    async def embed(self, texts: Sequence[Sequence[int]], *, user_id: UUID) -> list[list[float]]:
+    async def embed(
+        self, texts: Sequence[Sequence[int]], *, user_id: UUID, operation: str = OPERATION
+    ) -> list[list[float]]:
         """Return one vector per text, or raise DailyLimitError or LLMError.
 
         Each text is a list of token numbers. Their count is exactly what OpenAI bills, for
@@ -40,11 +42,11 @@ class EmbeddingService:
         reservation = await self._guard.reserve(
             self._provider,
             highest.times(self._provider.max_attempts),
-            operation=OPERATION,
+            operation=operation,
             user_id=user_id,
         )
         trace = self._tracer.start_embedding(
-            self._provider, texts=len(texts), operation=OPERATION, user_id=user_id
+            self._provider, texts=len(texts), operation=operation, user_id=user_id
         )
         started_at = time.perf_counter()
         try:

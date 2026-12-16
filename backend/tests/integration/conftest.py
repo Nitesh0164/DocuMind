@@ -10,7 +10,10 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
+import chromadb
 import pytest
 import pytest_asyncio
 from alembic import command
@@ -153,3 +156,14 @@ async def engine(test_database_url: URL) -> AsyncIterator[AsyncEngine]:
 @pytest.fixture
 def sessions(engine: AsyncEngine) -> Sessions:
     return create_session_factory(engine)
+
+
+@pytest.fixture
+async def collection() -> AsyncIterator[Any]:
+    """A collection for one test only. The app's own is never touched."""
+    client = await chromadb.AsyncHttpClient(host="127.0.0.1", port=8001)
+    name = f"test-{uuid4()}"
+    yield await client.get_or_create_collection(
+        name, embedding_function=None, configuration={"hnsw": {"space": "cosine"}}
+    )
+    await client.delete_collection(name)

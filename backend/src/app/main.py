@@ -14,11 +14,16 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import BodySizeLimitMiddleware, RequestContextMiddleware
 from app.core.redis import create_redis
+from app.llm.openai_embeddings import EMBEDDING_MODEL, OpenAIEmbeddings
 from app.llm.openai_provider import OpenAIProvider, create_openai_client
 from app.llm.tracing import LLMTracer, create_langfuse_client
+from app.services.chat import ChatService
 from app.services.cost_guard import CostGuard
+from app.services.embeddings import EmbeddingService
 from app.services.llm import LLMService
+from app.services.retrieval import RetrievalService
 from app.storage.local import LocalStorage
+from app.vectorstore.chroma import ChromaStore, collection_name
 
 API_V1_PREFIX = "/api/v1"
 MAX_BODY_BYTES = 1024 * 1024  # for everything except uploads
@@ -40,10 +45,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     tracer = LLMTracer(
         create_langfuse_client(settings), capture_content=settings.langfuse_capture_content
     )
-    app.state.llm_service = LLMService(
-        OpenAIProvider(openai_client, settings.openai_model),
-        tracer,
-        CostGuard(app.state.session_factory, settings.daily_cost_limit_usd),
+    # One budget for everything a user does: questions, answers and documents.
+    guard = CostGuard(app.state.session_factory, settings.daily_cost_limit_usd)
+    app.state.chat_service = ChatService(
+        app.state.session_factory,
+        RetrievalService(
+            app.state.session_factory,
+            EmbeddingService(OpenAIEmbeddings(openai_client), tracer, guard),
+            ChromaStore(settings.chroma_url, collection_name(EMBEDDING_MODEL)),
+        ),
+        LLMService(OpenAIProvider(openai_client, settings.openai_model), tracer, guard),
     )
     try:
         yield

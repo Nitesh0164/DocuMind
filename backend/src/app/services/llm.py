@@ -1,15 +1,19 @@
 """The one way to ask a model. Adds the cost guard, tracing and logs to every call."""
 
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import aclosing
 from uuid import UUID
 
 from app.core.logging import get_logger
 from app.llm.base import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     ChatMessage,
+    LLMError,
     LLMProvider,
     LLMResult,
+    StreamFinished,
+    StreamStarted,
 )
 from app.llm.pricing import charge_for, highest_usage
 from app.llm.prompts import Prompt
@@ -28,6 +32,10 @@ class LLMService:
         self._provider = provider
         self._tracer = tracer
         self._guard = guard
+
+    @property
+    def model(self) -> str:
+        return self._provider.model
 
     async def complete(
         self,
@@ -92,3 +100,91 @@ class LLMService:
             is_estimate=result.uncertain_attempts > 0,
         )
         return result
+
+    async def stream(
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        operation: str,
+        user_id: UUID,
+        prompt: Prompt,
+        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    ) -> AsyncGenerator[str]:
+        """Like complete(), but yields the answer piece by piece. Use it with aclosing().
+
+        If the caller stops early, we never learn the real cost. Then the highest cost of
+        each attempt that was made is charged.
+        """
+        price = self._provider.price
+        highest = charge_for(price, highest_usage(messages, max_output_tokens))  # per attempt
+        reservation = await self._guard.reserve(
+            self._provider,
+            highest.times(self._provider.max_attempts),
+            operation=operation,
+            user_id=user_id,
+        )
+        trace = self._tracer.start(
+            self._provider,
+            messages,
+            operation=operation,
+            user_id=user_id,
+            prompt_label=prompt.label,
+            max_output_tokens=max_output_tokens,
+        )
+        started_at = time.perf_counter()
+        started: StreamStarted | None = None
+        finished: StreamFinished | None = None
+        pieces: list[str] = []
+        try:
+            events = self._provider.stream(messages, max_output_tokens=max_output_tokens)
+            async with aclosing(events):
+                async for event in events:
+                    match event:
+                        case StreamStarted():
+                            started = event
+                        case StreamFinished():
+                            finished = event
+                        case str():
+                            pieces.append(event)
+                            yield event
+        except BaseException as error:  # also when the user leaves
+            trace.fail(type(error).__name__)
+            latency_ms = milliseconds_since(started_at)
+            if isinstance(error, LLMError) or started is None:
+                # Before the start, we cannot tell how many attempts were made. Then the
+                # whole reservation stays.
+                await self._guard.settle_failed(reservation, error, highest, latency_ms)
+            else:
+                await self._guard.settle(
+                    reservation,
+                    highest.times(started.uncertain_attempts + 1),
+                    latency_ms,
+                    is_estimate=True,
+                )
+            raise
+        latency_ms = milliseconds_since(started_at)
+        uncertain_attempts = started.uncertain_attempts if started else 0
+        if finished is None or finished.usage is None:
+            logger.error("llm_usage_missing", model=self._provider.model)
+            trace.fail("usage missing")
+            charge = highest.times(uncertain_attempts + 1)
+            is_estimate = True
+        else:
+            answered = charge_for(price, finished.usage)
+            result = LLMResult("".join(pieces), finished.usage, finished.finish_reason)
+            trace.finish(result, answered.cost)
+            charge = answered.plus(highest.times(uncertain_attempts))
+            is_estimate = uncertain_attempts > 0
+        logger.info(
+            "llm_stream_finished",
+            operation=operation,
+            prompt=prompt.label,
+            model=self._provider.model,
+            input_tokens=charge.input_tokens,
+            output_tokens=charge.output_tokens,
+            cost_usd=f"{charge.cost:f}",
+            uncertain_attempts=uncertain_attempts,
+            latency_ms=latency_ms,
+            finish_reason=finished.finish_reason if finished else None,
+        )
+        await self._guard.settle(reservation, charge, latency_ms, is_estimate=is_estimate)

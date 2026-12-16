@@ -3,7 +3,7 @@
 import asyncio
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import httpx2
@@ -49,6 +49,64 @@ def error(status: int, code: str | None = None) -> httpx2.Response:
     # Like OpenAI, the message quotes private details.
     message = f"Problem with key {API_KEY} and {PROMPT}"
     return httpx2.Response(status, json={"error": {"message": message, "code": code}})
+
+
+class StreamedAnswer(httpx2.AsyncByteStream):
+    """A streamed reply. Use .response() as a reply of FakeOpenAI.
+
+    2000 input and 100 output tokens, like answer().
+    """
+
+    def __init__(
+        self,
+        *pieces: str,
+        finish_reason: str | None = "stop",
+        usage: bool = True,
+        problem: Exception | None = None,
+        pause_after: int | None = None,
+    ) -> None:
+        self._pieces = pieces
+        self._finish_reason = finish_reason
+        self._usage = usage
+        self._problem = problem  # raised after the pieces
+        self._pause_after = pause_after  # wait forever after this many pieces
+        self.paused = asyncio.Event()
+        self.closed = False
+
+    def response(self) -> httpx2.Response:
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=self)
+
+    @staticmethod
+    def _event(**changes: object) -> bytes:
+        body: dict[str, Any] = {
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gpt-6-luna",
+            "choices": [],
+        }
+        return f"data: {json.dumps(body | changes)}\n\n".encode()
+
+    def _choice(self, delta: dict[str, str], finish_reason: str | None = None) -> bytes:
+        return self._event(choices=[{"index": 0, "delta": delta, "finish_reason": finish_reason}])
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._choice({"role": "assistant", "content": ""})
+        for number, piece in enumerate(self._pieces):
+            if number == self._pause_after:
+                self.paused.set()
+                await asyncio.Event().wait()
+            yield self._choice({"content": piece})
+        if self._problem:
+            raise self._problem
+        if self._finish_reason:
+            yield self._choice({}, self._finish_reason)
+        if self._usage:
+            yield self._event(usage=json.loads(answer().content)["usage"])
+        yield b"data: [DONE]\n\n"
+
+    async def aclose(self) -> None:
+        self.closed = True
 
 
 class FakeOpenAI:

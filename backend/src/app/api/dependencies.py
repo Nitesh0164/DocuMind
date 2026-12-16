@@ -14,6 +14,7 @@ from app.models import User, UserRole
 from app.repositories.health import HealthRepository
 from app.repositories.user import UserRepository
 from app.services.auth import AuthService
+from app.services.chat import ChatService
 from app.services.documents import DocumentService
 from app.services.health import HealthService
 from app.services.job_queue import JobQueue
@@ -43,9 +44,15 @@ def get_document_service(request: Request) -> DocumentService:
     )
 
 
+def get_chat_service(request: Request) -> ChatService:
+    service: ChatService = request.app.state.chat_service
+    return service
+
+
 HealthServiceDep = Annotated[HealthService, Depends(get_health_service)]
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
 DocumentServiceDep = Annotated[DocumentService, Depends(get_document_service)]
+ChatServiceDep = Annotated[ChatService, Depends(get_chat_service)]
 
 # Reads "Authorization: Bearer <token>" and adds the Authorize button to the API docs.
 # auto_error=False: we raise our own error, in our own shape.
@@ -78,6 +85,7 @@ async def get_uploading_user(
 
 
 UploadingUser = Annotated[User, Depends(get_uploading_user)]
+ChatUser = UploadingUser  # writing an answer also takes a while
 
 
 async def require_admin(user: CurrentUser) -> User:

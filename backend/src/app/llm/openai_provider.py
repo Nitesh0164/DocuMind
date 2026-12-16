@@ -1,7 +1,8 @@
 """Asks OpenAI's chat models. It knows nothing about users, costs or the database."""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections import deque
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from http import HTTPStatus
 from typing import TypeVar
 
@@ -9,12 +10,14 @@ from openai import (
     APIConnectionError,
     APIStatusError,
     AsyncOpenAI,
+    AsyncStream,
     Omit,
     OpenAIError,
     RateLimitError,
     omit,
 )
-from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
+from openai.types import CompletionUsage
+from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessageParam
 from openai.types.shared import ReasoningEffort
 from tenacity import (
     AsyncRetrying,
@@ -33,12 +36,15 @@ from app.llm.base import (
     LLMResult,
     LLMUnavailableError,
     Price,
+    StreamFinished,
+    StreamStarted,
     TokenUsage,
 )
 from app.llm.pricing import PRICES
 
 MAX_ATTEMPTS = 3
-ATTEMPT_TIMEOUT_SECONDS = 30.0
+ATTEMPT_TIMEOUT_SECONDS = 30.0  # for a stream: until the first text
+STREAM_TIMEOUT_SECONDS = 60.0  # from the first text to the end
 # Random, so that many waiting requests do not all come back at the same moment.
 DEFAULT_WAIT = wait_random_exponential(multiplier=1, max=8)
 
@@ -154,6 +160,23 @@ def _to_openai(message: ChatMessage) -> ChatCompletionMessageParam:
             return {"role": "assistant", "content": message.content}
 
 
+def _to_usage(usage: CompletionUsage) -> TokenUsage:
+    details = usage.prompt_tokens_details
+    return TokenUsage(
+        input_tokens=usage.prompt_tokens,
+        output_tokens=usage.completion_tokens,
+        cached_tokens=(details.cached_tokens or 0) if details else 0,
+        cache_write_tokens=(details.cache_write_tokens or 0) if details else 0,
+    )
+
+
+def _text_of(chunk: ChatCompletionChunk) -> str:
+    if not chunk.choices:
+        return ""  # the last chunk has only the usage
+    delta = chunk.choices[0].delta
+    return delta.content or delta.refusal or ""
+
+
 def _to_result(completion: ChatCompletion, uncertain_attempts: int) -> LLMResult:
     if not completion.choices or completion.usage is None:
         logger.error("llm_answer_incomplete", completion_id=completion.id)
@@ -161,17 +184,11 @@ def _to_result(completion: ChatCompletion, uncertain_attempts: int) -> LLMResult
             "The AI model could not answer. Please try again later.",
             uncertain_attempts=uncertain_attempts + 1,  # this one was certainly processed
         )
-    choice, usage = completion.choices[0], completion.usage
-    details = usage.prompt_tokens_details
+    choice = completion.choices[0]
     return LLMResult(
         # A refusal comes in its own field. Text can also be missing if the limit was hit.
         text=choice.message.content or choice.message.refusal or "",
-        usage=TokenUsage(
-            input_tokens=usage.prompt_tokens,
-            output_tokens=usage.completion_tokens,
-            cached_tokens=(details.cached_tokens or 0) if details else 0,
-            cache_write_tokens=(details.cache_write_tokens or 0) if details else 0,
-        ),
+        usage=_to_usage(completion.usage),
         finish_reason=choice.finish_reason,
         uncertain_attempts=uncertain_attempts,
     )
@@ -188,11 +205,13 @@ class OpenAIProvider:
         model: OpenAIModel,
         *,
         attempt_timeout: float = ATTEMPT_TIMEOUT_SECONDS,
+        stream_timeout: float = STREAM_TIMEOUT_SECONDS,
         wait: wait_base = DEFAULT_WAIT,
     ) -> None:
         self._client = client
         self._model: OpenAIModel = model
         self._attempt_timeout = attempt_timeout
+        self._stream_timeout = stream_timeout
         self._wait = wait
 
     @property
@@ -227,3 +246,68 @@ class OpenAIProvider:
             max_completion_tokens=max_output_tokens,
             reasoning_effort=_REASONING[self._model],
         )
+
+    async def stream(
+        self, messages: Sequence[ChatMessage], *, max_output_tokens: int
+    ) -> AsyncGenerator[StreamStarted | str | StreamFinished]:
+        # Only this part is repeated. Once the user may have seen text, starting again would
+        # show it twice.
+        (stream, first_chunks), uncertain_attempts = await ask_with_retries(
+            lambda: self._open_stream(messages, max_output_tokens),
+            model=self._model,
+            attempt_timeout=self._attempt_timeout,
+            wait=self._wait,
+        )
+        finish_reason: str | None = None
+        usage: TokenUsage | None = None
+        waiting = deque(first_chunks)
+        deadline = asyncio.get_running_loop().time() + self._stream_timeout
+        try:
+            yield StreamStarted(uncertain_attempts)
+            while True:
+                if waiting:
+                    chunk: ChatCompletionChunk | None = waiting.popleft()
+                else:
+                    async with asyncio.timeout_at(deadline):
+                        chunk = await anext(stream, None)
+                if chunk is None:
+                    break
+                if chunk.usage:
+                    usage = _to_usage(chunk.usage)
+                if chunk.choices and chunk.choices[0].finish_reason:
+                    finish_reason = chunk.choices[0].finish_reason
+                if text := _text_of(chunk):
+                    yield text
+        except (OpenAIError, TimeoutError) as error:
+            logger.error("llm_stream_failed", model=self._model, **_describe(error))
+        finally:
+            await stream.close()
+        if finish_reason is None:  # after an error, or if the stream just ended
+            raise LLMUnavailableError(
+                "The AI model stopped in the middle of the answer. Please try again.",
+                uncertain_attempts=uncertain_attempts + 1,
+            )
+        yield StreamFinished(finish_reason, usage)
+
+    async def _open_stream(
+        self, messages: Sequence[ChatMessage], max_output_tokens: int
+    ) -> tuple[AsyncStream[ChatCompletionChunk], list[ChatCompletionChunk]]:
+        """Start a stream and wait for its first text. Returns all chunks up to there."""
+        stream = await self._client.chat.completions.create(
+            model=self._model,
+            messages=[_to_openai(message) for message in messages],
+            max_completion_tokens=max_output_tokens,
+            reasoning_effort=_REASONING[self._model],
+            stream=True,
+            stream_options={"include_usage": True},  # otherwise we never learn the cost
+        )
+        chunks: list[ChatCompletionChunk] = []
+        try:
+            while (chunk := await anext(stream, None)) is not None:
+                chunks.append(chunk)
+                if _text_of(chunk):
+                    break
+        except BaseException:
+            await stream.close()
+            raise
+        return stream, chunks

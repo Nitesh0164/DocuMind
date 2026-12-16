@@ -1,0 +1,246 @@
+"""Searching documents with the real PostgreSQL and ChromaDB. OpenAI is a fake.
+
+In the fake, equal texts have equal vectors. So a question finds the chunk with its text.
+"""
+
+import asyncio
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+from pydantic import HttpUrl
+from sqlalchemy import delete, select, update
+
+from app.ingestion.limits import PdfLimits
+from app.ingestion.pdf import PdfChunk
+from app.llm.tokenizer import load_tokenizer
+from app.llm.tracing import LLMTracer
+from app.models import Chunk, Document, DocumentStatus, UsageLog
+from app.schemas.chat import ChatDone, ChatText
+from app.services import ingestion as ingestion_module
+from app.services.chat import ChatService
+from app.services.cost_guard import CostGuard, DailyLimitError
+from app.services.embeddings import EmbeddingService
+from app.services.llm import LLMService
+from app.services.retrieval import RetrievalService, SearchUnavailableError
+from app.storage.local import LocalStorage
+from app.vectorstore.chroma import ChunkText, Index
+from tests.conftest import ReadLogs
+from tests.integration.conftest import Sessions
+from tests.integration.ingestion_world import World
+from tests.llm_fakes import FakeEmbeddings, FakeOpenAI, StreamedAnswer, fake_vector
+
+pytestmark = pytest.mark.integration
+
+QUESTION = "How long do cats sleep?"
+
+
+def chunks(*texts: str) -> list[PdfChunk]:
+    return [
+        PdfChunk(page=page, text=text, tokens=load_tokenizer()(text))
+        for page, text in enumerate(texts, start=1)
+    ]
+
+
+def service(world: World) -> RetrievalService:
+    embeddings = EmbeddingService(
+        world.openai.embeddings(),
+        LLMTracer(None, capture_content=False),
+        CostGuard(world.sessions, world.limit),
+    )
+    return RetrievalService(world.sessions, embeddings, world.store())
+
+
+@pytest.fixture
+def world(
+    sessions: Sessions,
+    tmp_path: Path,
+    collection: Any,  # noqa: ANN401
+    monkeypatch: pytest.MonkeyPatch,
+) -> World:
+    storage = LocalStorage(tmp_path / "uploads")
+    world = World(sessions, storage, tmp_path, FakeEmbeddings(), collection, pdf=[])
+
+    async def fake_extract(path: Path, limits: PdfLimits) -> list[PdfChunk]:
+        assert isinstance(world.pdf, list)
+        return world.pdf
+
+    monkeypatch.setattr(ingestion_module, "extract_chunks", fake_extract)
+    return world
+
+
+@pytest.fixture
+async def owner(world: World) -> UUID:
+    return await world.add_user("a@example.com")
+
+
+async def add_ready(world: World, owner_id: UUID, *texts: str) -> Document:
+    world.pdf = chunks(*texts)
+    document = await world.add_document(owner_id)
+    await world.run(document)
+    return await world.read(document)
+
+
+async def test_best_five_passages_with_their_place(
+    world: World, owner: UUID, read_logs: ReadLogs
+) -> None:
+    others = [f"Something else {number}" for number in range(11)]
+    document = await add_ready(world, owner, *others, QUESTION)
+
+    passages = await service(world).search(owner, QUESTION)
+
+    assert len(passages) == 5
+    best = passages[0]
+    assert (best.text, best.page) == (QUESTION, 12)
+    assert (best.document_id, best.filename) == (document.id, "report.pdf")
+    assert len({passage.chunk_id for passage in passages}) == 5
+    async with world.sessions() as session:
+        usage = await session.scalar(
+            select(UsageLog).where(UsageLog.operation == "question_embedding")
+        )
+    assert usage is not None
+    assert usage.user_id == owner
+    assert "cats" not in str(read_logs())
+
+
+async def test_documents_of_others_are_never_found(world: World, owner: UUID) -> None:
+    stranger = await world.add_user("b@example.com")
+    await add_ready(world, stranger, QUESTION, "Other secret")
+    mine = await add_ready(world, owner, "My own text")
+
+    passages = await service(world).search(owner, QUESTION)
+
+    assert [(p.document_id, p.text) for p in passages] == [(mine.id, "My own text")]
+
+
+async def test_nothing_is_paid_without_ready_documents(world: World, owner: UUID) -> None:
+    stranger = await world.add_user("b@example.com")
+    await add_ready(world, stranger, QUESTION)
+    await world.add_document(owner)  # still queued
+    requests = len(world.openai.requests)
+
+    assert await service(world).search(owner, QUESTION) == []
+    assert len(world.openai.requests) == requests
+
+
+async def test_only_ready_documents_are_searched(world: World, owner: UUID) -> None:
+    hidden = await add_ready(world, owner, QUESTION)
+    ready = await add_ready(world, owner, "Visible")
+    async with world.sessions() as session:
+        await session.execute(
+            update(Document).where(Document.id == hidden.id).values(status=DocumentStatus.FAILED)
+        )
+        await session.commit()
+
+    passages = await service(world).search(owner, QUESTION)
+
+    assert [passage.document_id for passage in passages] == [ready.id]
+
+
+async def test_leftovers_do_not_push_out_valid_passages(world: World, owner: UUID) -> None:
+    """An expired worker can leave vectors behind, even with a perfect match."""
+    document = await add_ready(world, owner, "Valid 1", "Valid 2")
+    leftover = Index(uuid4(), owner, document.id, "report.pdf", "pdf", "text-embedding-3-small")
+    vector = fake_vector(load_tokenizer()(QUESTION))
+    await world.store().save(
+        leftover, [ChunkText(i, 1, QUESTION) for i in range(20)], [vector] * 20
+    )
+
+    passages = await service(world).search(owner, QUESTION)
+
+    assert {passage.text for passage in passages} == {"Valid 1", "Valid 2"}
+
+
+async def test_unconfirmed_vector_is_replaced_by_the_next_one(
+    world: World, owner: UUID, read_logs: ReadLogs
+) -> None:
+    document = await add_ready(world, owner, QUESTION, *[f"Text {n}" for n in range(7)])
+    async with world.sessions() as session:
+        await session.execute(
+            delete(Chunk).where(Chunk.document_id == document.id, Chunk.position == 0)
+        )
+        await session.commit()
+
+    passages = await service(world).search(owner, QUESTION)
+
+    assert len(passages) == 5
+    assert QUESTION not in [passage.text for passage in passages]
+    assert "vectors_not_confirmed" in [line["event"] for line in read_logs()]
+
+
+async def test_file_name_and_page_come_from_postgresql(world: World, owner: UUID) -> None:
+    document = await add_ready(world, owner, QUESTION)
+    [row] = await world.rows(document)
+    metadata = (await world.collection.get(ids=[str(row.id)]))["metadatas"][0]
+    await world.collection.update(
+        ids=[str(row.id)], metadatas=[metadata | {"filename": "wrong.pdf", "page": 99}]
+    )
+
+    [passage] = await service(world).search(owner, QUESTION)
+
+    assert (passage.filename, passage.page) == ("report.pdf", 1)
+
+
+async def test_search_is_not_available(world: World, owner: UUID) -> None:
+    await add_ready(world, owner, QUESTION)
+    world.chroma_url = HttpUrl("http://127.0.0.1:9")
+
+    with pytest.raises(SearchUnavailableError):
+        await service(world).search(owner, QUESTION)
+
+
+async def test_question_is_not_bought_above_the_limit(world: World, owner: UUID) -> None:
+    await add_ready(world, owner, QUESTION)
+    world.limit = await world.spent(owner)
+    requests = len(world.openai.requests)
+
+    with pytest.raises(DailyLimitError):
+        await service(world).search(owner, QUESTION)
+
+    assert len(world.openai.requests) == requests
+
+
+async def test_question_is_answered_from_a_document(world: World, owner: UUID) -> None:
+    """Everything together. Only OpenAI and the PDF program are fakes."""
+    document = await add_ready(world, owner, "Dogs need walks.", QUESTION)
+    openai = FakeOpenAI(StreamedAnswer("15 hours [1]", ".").response())
+    llm = LLMService(
+        openai.provider(),
+        LLMTracer(None, capture_content=False),
+        CostGuard(world.sessions, world.limit),
+    )
+    chat = ChatService(world.sessions, service(world), llm)
+
+    events = [event async for event in chat.answer(owner, QUESTION, None)]
+
+    assert events[:-1] == [ChatText(text="15 hours [1]"), ChatText(text=".")]
+    done = events[-1]
+    assert isinstance(done, ChatDone)
+    [source] = done.sources
+    assert (source.document_id, source.filename, source.page) == (document.id, "report.pdf", 2)
+    assert source.chunk_id in [row.id for row in await world.rows(document)]
+    assert QUESTION in str(openai.requests[0]["messages"])
+
+
+async def test_question_competes_with_a_document(world: World, owner: UUID) -> None:
+    """While a document has reserved the budget, the question has to wait."""
+    await add_ready(world, owner, QUESTION)
+    spent = await world.spent(owner)
+    world.pdf = [PdfChunk(page=1, text="Long", tokens=[1] * 500)]
+    document = await world.add_document(owner)
+    world.limit = spent + Decimal("0.00003")  # exactly three attempts with 500 tokens
+    world.openai.may_answer.clear()
+    while world.openai.arrived.locked() is False:
+        await world.openai.arrived.acquire()
+    upload = asyncio.create_task(world.run(document))
+    await world.openai.arrived.acquire()
+
+    with pytest.raises(DailyLimitError):
+        await service(world).search(owner, QUESTION)
+
+    world.openai.may_answer.set()
+    await upload
+    assert await world.spent(owner) == spent + Decimal("0.00001")
+    assert len(await service(world).search(owner, QUESTION)) == 2

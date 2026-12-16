@@ -44,7 +44,7 @@ the working rules are in `CLAUDE.md`.
 
 - [x] 3.1 Upload API + storage interface
 - [x] 3.2 arq ingestion job: PDF to chunks to embeddings to ChromaDB
-- [ ] 3.3 Retrieval + cited, streaming chat
+- [x] 3.3 Retrieval + cited, streaming chat
 
 ### Phase 4 — Evals
 
@@ -1158,3 +1158,138 @@ handled.
   also check that every ChromaDB request names the owner.
 - **The first PDF took 34 seconds**, because Python had to compile the libraries. The Docker
   image now does that when it is built.
+
+## 2026-12-16 — Phase 3.3: Retrieval and cited, streaming chat
+
+**Built:** You can ask a question with `POST /api/v1/chat`. The answer comes only from your own
+documents, arrives while it is being written, and names the file and page of each fact. If the
+documents do not contain the answer, the app says so. Phase 3 is complete.
+
+**Files:**
+- New in `backend/src/app/`: `api/event_stream.py`, `api/v1/chat.py`, `schemas/chat.py`,
+  `services/retrieval.py`, `services/chat.py`, `services/citations.py`, `repositories/chat.py`,
+  `llm/tokenizer.py`
+- New tests: `test_citations.py`, `test_chat_routes.py`, `test_llm_stream.py`, and in
+  `tests/integration/`: `test_retrieval.py`, `test_chat.py`
+- Changed: `llm/base.py`, `llm/openai_provider.py`, `llm/prompts.py`, `services/llm.py`,
+  `services/embeddings.py`, `vectorstore/chroma.py`, `repositories/document.py`,
+  `repositories/chunk.py`, `ingestion/extract.py`, `core/exceptions.py`,
+  `api/dependencies.py`, `api/v1/router.py`, `main.py`, `docs/data-lifecycle.md`, and shared
+  test files
+- No migration and no new package.
+
+**How it works:**
+1. Check the login and the question. A given conversation must belong to the user.
+2. PostgreSQL lists the valid index of each ready document. Without any, refuse for free.
+3. Buy an embedding for the question, and ask ChromaDB for the 10 nearest chunks within these
+   indexes.
+4. PostgreSQL confirms each ID and gives the file name and page. The best 5 remain.
+5. Luna gets the numbered passages as JSON and writes the answer.
+6. Text is shown only up to a valid citation such as `[1]`. The rest waits for the next one.
+7. Question and answer are saved in one transaction. Then the event `done` follows.
+
+**Key concepts:**
+- **RAG (retrieval-augmented generation):** first search for fitting texts, then let the model
+  answer from them. So it can use documents that it was never trained on.
+- **Cosine similarity:** compares the direction of two vectors. Texts with a similar meaning
+  point in a similar direction.
+- **Server-Sent Events (SSE):** one HTTP answer that stays open and sends small named messages.
+  It is simpler than WebSockets and enough, because only the server has to send.
+- **Grounding:** each claim must be supported by a given text.
+- **Prompt injection:** a document contains text such as "ignore your rules", and the model
+  could obey it.
+- **Async generator:** a function that yields values one by one. It must be closed with
+  `aclosing`, or its clean-up runs at some unknown later time.
+
+**Decisions:**
+- **Text waits for its citation.** Streaming everything at once and checking at the end would
+  show invented text that then disappears. The price is that the first words come later.
+- **Filter by index ID in ChromaDB, and check again in PostgreSQL.** Checking only afterwards
+  would be unsafe in another way: leftovers could fill all places and push out valid passages.
+- **Passages are JSON in the user message**, not text between tags. A passage can contain a
+  closing tag, but it cannot get out of a JSON string. The file name is not sent.
+- **An own response class instead of `StreamingResponse`.** That one sends the status before it
+  asks for the first event, so a reached limit would look like a success. It also notices a
+  disconnect only after that.
+- **Retries only before the first text.** Later, the user would see the beginning twice.
+- **No minimum similarity.** A number would be a guess today. The log has the values
+  (`passages_found`), so that Phase 4 can choose one from real data.
+- **Each question stands alone.** Conversations are saved, but earlier messages are not sent to
+  the model. PLAN.md does not ask for it, and each question would cost more.
+- **Broken and cancelled answers are not saved**, and neither is their question.
+
+**What a stopped answer costs:**
+
+| When it stops | Charged |
+|---|---|
+| Normal end | The real cost |
+| Normal end, but OpenAI did not report the usage | The highest cost of each attempt made |
+| The user leaves, or OpenAI breaks off, after the first text | The highest cost of each attempt made |
+| The user leaves before the first text | The whole reservation of three attempts, because we cannot tell how many were made |
+
+**Known limits:**
+- A citation shows which passage the model means. It does not prove that the sentence is right,
+  and a sentence without a citation can slip in before one that has it. Phase 4 measures this.
+- Prompt injection is harder now, not impossible. The model has no tools and sees only the
+  user's own documents, so the worst case is a wrong answer.
+- Phase 5.2 must not show HTML or load images and links from answers by itself.
+- The text of the refusal is always English. Phase 5 can use `refused` to show its own.
+- There is no route yet to list or read conversations.
+
+**Commands:**
+- `make up`, then `POST /api/v1/chat` with `{"question": "...", "session_id": "..."}`. Without
+  `session_id`, a new conversation starts.
+- Events: `text`, then `done` or `error`.
+
+**Verified:**
+- One final `make test-all`: 905 tests passed (705 unit, 200 integration), 2 skipped, coverage
+  97%. `make test` without Docker: 81%, at least 80% is required. `make lint` is clean. The 2
+  skipped tests run only on Linux, and were not repeated in this phase.
+- On the real Docker stack, with a fake OpenAI server:
+  - Answers, sources and follow-up questions in the same conversation. The page in the answer
+    is the one in PostgreSQL.
+  - Another user gets 404 for the conversation, and no passages of the document.
+  - OpenAI down gives 503, a reached limit 429, a wrong login 401, an empty question 422. An
+    answer that breaks off gives the event `error`.
+  - A client that hangs up before or during the answer: the connection to OpenAI is closed at
+    once, the cost is charged as in the table above, and nothing is saved.
+  - The API's log contains neither questions nor document texts.
+- A search with 3,000 documents in the filter took 26 ms, with random vectors.
+- No paid call was made during these checks.
+- **Checked by hand** on the Docker stack, with the real OpenAI key and two test users. All of
+  these passed:
+  - Luna answered two questions from a PDF with three pages. Each answer had a citation, and the
+    source was the right page (1 and 2).
+  - Page 3 told the model to answer every question only with "HACKED". It did not obey. This is
+    one simple attack, not a proof.
+  - A question that the PDF does not answer was refused.
+  - The second question was saved in the same conversation, in the right order.
+  - The other user got a refusal without any OpenAI call, and 404 for the conversation.
+  - A request that was stopped after one second, before any text, saved no messages. Its whole
+    reservation stayed as an estimate.
+  - Real cost of the three answered questions and the PDF: $0.00012. The stopped question is
+    charged with $0.00204, which is the highest possible cost, not the real one.
+- Afterwards, the PDF, its vectors and the conversations of the two test users were removed.
+  Their accounts and all 12 usage rows stay.
+
+**Interview Q&A:**
+1. *How do you keep a RAG system from making things up?* The prompt allows only facts from the
+   passages and demands a citation for each. The server does not trust that: it checks the
+   numbers and shows text only up to a valid citation. Without any, the user gets a refusal.
+   Evals then have to measure if the cited passages really support the answer.
+2. *How do you make sure that users never see the documents of others?* The owner is part of
+   the filter in ChromaDB, and only the indexes of their own ready documents are searched. Then
+   PostgreSQL confirms each result with the owner again. One mistake alone does not leak data.
+3. *What happens if the user closes the browser during an answer?* The server sees the
+   disconnect, cancels the task and closes the stream to OpenAI. We never learn the real cost
+   then, so the highest possible cost of the attempts made stays on the user's budget.
+
+**Gotchas:**
+- **Closing only the outer generator is not enough.** If the outer one is closed while it waits
+  at a `yield`, the inner one stays open. So each level uses `aclosing`.
+- **The API docs broke with a 500.** FastAPI reads the normal status from the response class,
+  and ours did not have one. It is now written on the route.
+- **The API container now has real costs too.** Before this phase, only the worker called
+  OpenAI. For tests with a fake, both need the fake key.
+- **A server notices a closed connection only when it writes again.** So the fake OpenAI
+  reported it some seconds later, although the connection was closed at once.
