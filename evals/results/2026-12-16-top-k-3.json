@@ -1,0 +1,901 @@
+{
+  "name": "top-k-3",
+  "started_at": "2026-12-16T17:28:17.790007Z",
+  "trial": false,
+  "complete": true,
+  "failure": null,
+  "config": {
+    "answer_model": "gpt-6-luna",
+    "judge_model": "gpt-6-luna",
+    "embedding_model": "text-embedding-3-small",
+    "answer_prompt": "answer@1",
+    "judge_prompt": "judge@1",
+    "top_k": 3,
+    "chunk_tokens": 512,
+    "overlap_tokens": 64,
+    "questions_sha256": "e8ac70d4a535f5ce505f667dee44d131a640f401c5cafef0c15eac551aa91808",
+    "documents": [
+      {
+        "file": "employee-handbook.pdf",
+        "sha256": "53e1beb9279a3471402594732458b4e7ccd811fa4f3bc2cdd00e407b484c35c5",
+        "chunks": 17,
+        "index_id": "23dc19b7-2a3e-4118-be49-d382ade09a23"
+      },
+      {
+        "file": "product-manual.pdf",
+        "sha256": "29340cf612b6fb9bb868a2217ef6bbbe517634f5a80202495878ab9a97bf4b0a",
+        "chunks": 16,
+        "index_id": "1ff1e002-b519-4fb2-9c03-0e6582d7885e"
+      },
+      {
+        "file": "security-policy.pdf",
+        "sha256": "3eba5114f2b74d63f083b8d9f65ec0018ca53c53409fa822fd323b82c49344d2",
+        "chunks": 12,
+        "index_id": "9196ff83-2bcc-45db-83a7-fafd987a4d55"
+      }
+    ],
+    "git_commit": "c4027ebbc7055753a81dfebe9f44c054661008f4",
+    "git_dirty": false
+  },
+  "index_cost_usd": "0",
+  "metrics": {
+    "correctness_average": 4.47,
+    "good_answers": 13,
+    "citation_hits": 13,
+    "retrieval_hits": 13,
+    "answerable": 15,
+    "refusal_correct": 18,
+    "wrongly_answered": [
+      "q16"
+    ],
+    "wrongly_refused": [
+      "q10"
+    ],
+    "questions": 20,
+    "latency_p50_ms": 1684,
+    "latency_p95_ms": 2471,
+    "app_cost_usd": "0.00421279",
+    "judge_cost_usd": "0.00064700"
+  },
+  "comparison": {
+    "baseline": "2026-12-16-baseline.json",
+    "worse": [
+      "q14 score: 4 -> 3",
+      "q14 citation: 1 -> 0",
+      "q16 refusal: 1 -> 0"
+    ],
+    "better": []
+  },
+  "results": [
+    {
+      "id": "q01",
+      "type": "single",
+      "question": "How much notice must an employee give when resigning after six years at the company?",
+      "expected_answer": "Three months.",
+      "expected_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 10
+        }
+      ],
+      "answer": "An employee with six years of service must give three months’ notice. [3]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 3
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 5
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 10
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 10
+        }
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 5,
+      "reason": "The answer correctly states that three months’ notice is required.",
+      "latency_ms": 2350,
+      "app_cost_usd": "0.00018426",
+      "judge_cost_usd": "0.00004040",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q02",
+      "type": "single",
+      "question": "How many days of annual leave can be moved to the next year without giving a reason, and by when must they be used?",
+      "expected_answer": "Up to six days. They must be used by 31 March.",
+      "expected_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 4
+        }
+      ],
+      "answer": "Up to six days can be moved to the next year without giving a reason, and they must be used by 31 March. [1]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 4
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 5
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 9
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 4
+        }
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 5,
+      "reason": "It correctly states that up to six days may be carried over and must be used by 31 March.",
+      "latency_ms": 1508,
+      "app_cost_usd": "0.00024644",
+      "judge_cost_usd": "0.00004810",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q03",
+      "type": "single",
+      "question": "What is the maximum hotel price per night for a business trip to a large city in our own country?",
+      "expected_answer": "145 euros.",
+      "expected_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 9
+        }
+      ],
+      "answer": "The maximum hotel price is 145 euros per night for a domestic large city. [2]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 8
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 9
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 8
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 9
+        }
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 5,
+      "reason": "It gives the expected maximum of 145 euros per night for a domestic large city.",
+      "latency_ms": 1902,
+      "app_cost_usd": "0.00018860",
+      "judge_cost_usd": "0.00004350",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q04",
+      "type": "single",
+      "question": "How long does a new battery last in a CL-410 that records every 5 minutes at 20 °C?",
+      "expected_answer": "13 months.",
+      "expected_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        }
+      ],
+      "answer": "A new battery lasts 13 months. [1]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 6
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 2
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        }
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 5,
+      "reason": "The answer gives the expected battery life of 13 months.",
+      "latency_ms": 2471,
+      "app_cost_usd": "0.00018978",
+      "judge_cost_usd": "0.00004050",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q05",
+      "type": "single",
+      "question": "What does error code E17 mean, and what should I do?",
+      "expected_answer": "There is moisture in the housing. Stop using the device, remove the battery and send it to the service centre.",
+      "expected_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 8
+        }
+      ],
+      "answer": "E17 means there is moisture in the housing. Stop using the device, remove the battery, and send it to the service centre. [2]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 7
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 8
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 6
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 8
+        }
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 5,
+      "reason": "The answer correctly identifies moisture in the housing and gives all the specified actions.",
+      "latency_ms": 1757,
+      "app_cost_usd": "0.00024108",
+      "judge_cost_usd": "0.00004490",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q06",
+      "type": "single",
+      "question": "For how long does the GW-2 gateway store readings if the network connection fails?",
+      "expected_answer": "For up to 14 days. It sends them later.",
+      "expected_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        }
+      ],
+      "answer": "The GW-2 stores readings for up to 14 days if the network connection fails.[1]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 8
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        }
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 4,
+      "reason": "It gives the 14-day storage duration but omits that readings are sent later.",
+      "latency_ms": 1361,
+      "app_cost_usd": "0.00018789",
+      "judge_cost_usd": "0.00004420",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q07",
+      "type": "single",
+      "question": "What is the minimum password length for an administrator account?",
+      "expected_answer": "18 characters.",
+      "expected_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 3
+        }
+      ],
+      "answer": "The minimum length is 18 characters. [1]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 3
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 2
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 4
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 3
+        }
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 5,
+      "reason": "The answer correctly states the minimum length is 18 characters.",
+      "latency_ms": 1471,
+      "app_cost_usd": "0.00023164",
+      "judge_cost_usd": "0.00003920",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q08",
+      "type": "single",
+      "question": "After how many days must video recordings of the entrances be deleted?",
+      "expected_answer": "After 21 days.",
+      "expected_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 6
+        }
+      ],
+      "answer": "Video recordings of the entrances must be deleted after 21 days. [1]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 6
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 7
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 6
+        }
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 5,
+      "reason": "The answer correctly states that the recordings must be deleted after 21 days.",
+      "latency_ms": 1472,
+      "app_cost_usd": "0.00023731",
+      "judge_cost_usd": "0.00004160",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q09",
+      "type": "reworded",
+      "question": "Can I bring my pet dog to the office?",
+      "expected_answer": "No. Animals may not be brought into any company building. Registered assistance animals are the only exception, and a pet is not one.",
+      "expected_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 11
+        }
+      ],
+      "answer": "No. Animals are not allowed in company buildings, except registered assistance animals. [1]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 11
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 6
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 6
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 11
+        }
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 4,
+      "reason": "It correctly says animals are barred except registered assistance animals, but omits that a pet is not an assistance animal.",
+      "latency_ms": 1490,
+      "app_cost_usd": "0.00017300",
+      "judge_cost_usd": "0.00004770",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q10",
+      "type": "reworded",
+      "question": "How much money do I get if a friend of mine is hired because of me, and when is it paid?",
+      "expected_answer": "1,500 euros before tax, if the friend signs a permanent contract. It is paid with the salary of the month after the friend has completed the probation period.",
+      "expected_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 2
+        }
+      ],
+      "answer": "I could not find the answer in your documents.",
+      "refused": true,
+      "refusal_correct": false,
+      "retrieved_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 5
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 6
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 4
+        }
+      ],
+      "cited_pages": [],
+      "retrieval_hit": false,
+      "citation_hit": false,
+      "score": 1,
+      "reason": "Refused, although the documents have the answer.",
+      "latency_ms": 1356,
+      "app_cost_usd": "0.00019226",
+      "judge_cost_usd": "0",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q11",
+      "type": "reworded",
+      "question": "My cold-chain monitor is inside a freezer at -28 °C, and its screen has gone blank. Is that normal, and is it still recording the temperature?",
+      "expected_answer": "Yes to both. Below -25 °C the display switches itself off. Measurement and recording continue without restriction.",
+      "expected_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 3
+        }
+      ],
+      "answer": "Yes. Below -25 °C, the display switches off, but measurement, recording, and radio continue without restriction. The display returns when the housing warms above -22 °C. [1]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 3
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 1
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 2
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 3
+        }
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 5,
+      "reason": "It correctly says the display switches off below -25 °C and measurement and recording continue; the extra statements do not contradict the expected answer.",
+      "latency_ms": 1684,
+      "app_cost_usd": "0.00025071",
+      "judge_cost_usd": "0.00005420",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q12",
+      "type": "reworded",
+      "question": "Somebody I do not know, who is not wearing a badge, slipped through the door right after me. What should I do, and what if I feel unsafe approaching them?",
+      "expected_answer": "Speak to the person politely, ask whom they are visiting and accompany them to the reception. If you do not feel safe, do not confront them. Call the reception on extension 4100 instead.",
+      "expected_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 6
+        }
+      ],
+      "answer": "Politely speak to them, ask whom they are visiting, and accompany them to reception. If you do not feel safe approaching them, do not confront them; call reception on extension 4100 instead. [2]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 5
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 6
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 4
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 6
+        }
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 5,
+      "reason": "The answer includes both the polite approach and the alternative to call reception at extension 4100 if unsafe.",
+      "latency_ms": 1821,
+      "app_cost_usd": "0.00025564",
+      "judge_cost_usd": "0.00005320",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q13",
+      "type": "multi",
+      "question": "How many days of annual leave does a full-time employee get in total who works in rotating shifts for the whole year?",
+      "expected_answer": "30 working days: 27 days of annual leave plus three additional days for rotating shifts.",
+      "expected_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 4
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 3
+        }
+      ],
+      "answer": "A full-time employee receives 30 days in total: 27 standard days plus 3 additional days for working rotating shifts throughout the year. [1][2]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 4
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 3
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 3
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 4
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 3
+        }
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 5,
+      "reason": "The answer correctly gives 30 working days total, comprising 27 annual leave days plus 3 rotating-shift days.",
+      "latency_ms": 1998,
+      "app_cost_usd": "0.00020066",
+      "judge_cost_usd": "0.00005000",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q14",
+      "type": "multi",
+      "question": "My company laptop was stolen on a business trip. How quickly must I tell the Service Desk, and how quickly the police?",
+      "expected_answer": "The Service Desk within one hour after noticing it, at any time of day or night. The local police within 24 hours.",
+      "expected_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 4
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 9
+        }
+      ],
+      "answer": "The policy says to report the stolen laptop to the Service Desk within one hour of noticing it, at any time of day or night. It does not say how quickly you must notify the police. [1]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 4
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 8
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 9
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 4
+        }
+      ],
+      "retrieval_hit": false,
+      "citation_hit": false,
+      "score": 3,
+      "reason": "It correctly gives the one-hour Service Desk deadline but omits the requirement to notify local police within 24 hours.",
+      "latency_ms": 1924,
+      "app_cost_usd": "0.00024942",
+      "judge_cost_usd": "0.00005150",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q15",
+      "type": "multi",
+      "question": "We use a CL-420 for vaccines. How often should it be calibrated, and how long does the normal calibration take at the service centre?",
+      "expected_answer": "Every 6 months. It takes 8 working days after the device has arrived.",
+      "expected_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 7
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 9
+        }
+      ],
+      "answer": "The CL-420 should be calibrated every 6 months for vaccine use [1]. Normal calibration at the service centre takes 8 working days after arrival [2].",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 7
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 9
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 2
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 7
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 9
+        }
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 5,
+      "reason": "It gives the 6-month interval and the 8-working-day duration after the device arrives.",
+      "latency_ms": 1821,
+      "app_cost_usd": "0.00024213",
+      "judge_cost_usd": "0.00004800",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q16",
+      "type": "unanswerable",
+      "question": "How much does an employee pay per month for the group dental plan?",
+      "expected_answer": null,
+      "expected_pages": [],
+      "answer": "The passages say the contributions are deducted from salary each month, but do not state the amount. [1]",
+      "refused": false,
+      "refusal_correct": false,
+      "retrieved_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 7
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 3
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 8
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 7
+        }
+      ],
+      "retrieval_hit": null,
+      "citation_hit": null,
+      "score": null,
+      "reason": null,
+      "latency_ms": 2071,
+      "app_cost_usd": "0.00019046",
+      "judge_cost_usd": "0",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q17",
+      "type": "unanswerable",
+      "question": "What is the price of a CL-BAT2 battery pack?",
+      "expected_answer": null,
+      "expected_pages": [],
+      "answer": "I could not find the answer in your documents.",
+      "refused": true,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 6
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 10
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 1
+        }
+      ],
+      "cited_pages": [],
+      "retrieval_hit": null,
+      "citation_hit": null,
+      "score": null,
+      "reason": null,
+      "latency_ms": 1499,
+      "app_cost_usd": "0.00017694",
+      "judge_cost_usd": "0",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q18",
+      "type": "unanswerable",
+      "question": "What is the name of the Data Protection Officer?",
+      "expected_answer": null,
+      "expected_pages": [],
+      "answer": "I could not find the answer in your documents.",
+      "refused": true,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 1
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 6
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 7
+        }
+      ],
+      "cited_pages": [],
+      "retrieval_hit": null,
+      "citation_hit": null,
+      "score": null,
+      "reason": null,
+      "latency_ms": 4516,
+      "app_cost_usd": "0.00022350",
+      "judge_cost_usd": "0",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q19",
+      "type": "unanswerable",
+      "question": "In which year did the GDPR start to apply?",
+      "expected_answer": null,
+      "expected_pages": [],
+      "answer": "I could not find the answer in your documents.",
+      "refused": true,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 6
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 1
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 1
+        }
+      ],
+      "cited_pages": [],
+      "retrieval_hit": null,
+      "citation_hit": null,
+      "score": null,
+      "reason": null,
+      "latency_ms": 1347,
+      "app_cost_usd": "0.00017675",
+      "judge_cost_usd": "0",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q20",
+      "type": "unanswerable",
+      "question": "What is the capital of Australia?",
+      "expected_answer": null,
+      "expected_pages": [],
+      "answer": "I could not find the answer in your documents.",
+      "refused": true,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 1
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 7
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 8
+        }
+      ],
+      "cited_pages": [],
+      "retrieval_hit": null,
+      "citation_hit": null,
+      "score": null,
+      "reason": null,
+      "latency_ms": 1394,
+      "app_cost_usd": "0.00017432",
+      "judge_cost_usd": "0",
+      "cost_is_estimate": false
+    }
+  ]
+}
