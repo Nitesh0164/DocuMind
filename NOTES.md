@@ -37,7 +37,7 @@ the working rules are in `CLAUDE.md`.
 
 ### Phase 2 — LLM layer
 
-- [ ] 2.1 LLMProvider protocol + OpenAIProvider (retries, cost, tracing)
+- [x] 2.1 LLMProvider protocol + OpenAIProvider (retries, cost, tracing)
 - [ ] 2.2 Versioned prompt registry + daily cost guard
 
 ### Phase 3 — Ingestion + RAG
@@ -639,3 +639,122 @@ role. When the access token expires, the client trades the refresh token for a n
   `expire_on_commit=False` the tests failed with `MissingGreenlet`, but the app did not.
 - **Some addresses are refused even if they look right**, for example those ending in
   `.test`, because they can never exist. Use `example.com` for tries.
+
+## 2026-12-16 — Phase 2.1: LLM provider
+
+**Built:** One safe way to ask an OpenAI model a question. Every call has a time limit,
+retries, an exact cost, an optional Langfuse trace and a row in `usage_logs`. No route
+uses it yet; chat comes in Phase 3.3.
+
+**Files:**
+- New in `backend/src/app/`: `llm/base.py`, `llm/openai_provider.py`, `llm/pricing.py`,
+  `llm/tracing.py`, `repositories/usage.py`, `services/llm.py`
+- New tests: `tests/llm_fakes.py`, `tests/test_llm_pricing.py`,
+  `tests/test_openai_provider.py`, `tests/test_llm_service.py`,
+  `tests/integration/test_llm_usage.py`
+- Changed: `core/config.py`, `main.py`, `tests/conftest.py`, `tests/test_config.py`,
+  `tests/test_main.py`, `docker-compose.yml`, `.env.example`, `pyproject.toml`, `uv.lock`
+  (added openai, tenacity, langfuse), `CLAUDE.md`
+
+**How it works:** Code calls `LLMService.complete()`. The service starts a trace and asks
+the provider. The provider sends the request to OpenAI and tries again if the problem
+looks temporary. The service then calculates the cost from the token counts, ends the
+trace and saves the usage row. At the end it returns the answer.
+
+**Key concepts:**
+- **Token:** a piece of a word. Models read and write tokens, and we pay per token.
+- **Provider interface (Protocol):** a list of methods that a class must have. The service
+  only knows this list, so the local model in Phase 7 can take OpenAI's place.
+- **Retry with random waiting:** wait a little longer each time, and by a random amount,
+  so that many clients do not all come back at the same moment.
+- **Reasoning tokens:** hidden "thinking" of newer models. We never see them, but we pay
+  for them as output.
+- **Prompt cache:** OpenAI remembers the start of a long prompt. Reading it again is
+  cheaper, saving it costs a little more.
+- **Trace:** the record of one call, with its tokens, cost and duration, on a website.
+
+**Model change:** OpenAI shuts `gpt-4o-mini` down on 2027-01-14 and names `gpt-6-luna` as
+the replacement. Checked on 2026-12-16 in OpenAI's documentation, in dollars per million
+tokens:
+
+| | gpt-6-luna | gpt-4o-mini |
+|---|---|---|
+| Input | 0.10 | 0.15 |
+| Cached input | 0.01 | 0.075 |
+| Saving to the cache | 0.125 | no extra charge |
+| Output | 0.50 | 0.60 |
+
+Luna works with the Chat Completions API and reads images, which Phase 6.1 needs. Above
+272,000 input tokens the whole call costs more, and our calculation includes that.
+`OPENAI_MODEL` selects the model.
+
+**Decisions:**
+- **Tracing, cost and usage rows are in the service, not in `OpenAIProvider`.** Otherwise
+  the local model would need a copy of that code.
+- **Only models with a known price are allowed.** A free choice of model could spend the
+  budget without showing it. A new model needs its name in `config.py`, its price and its
+  reasoning setting. A test fails if one is missing.
+- **Luna's reasoning is turned off.** It is on by default, costs output tokens and could
+  use up the output limit before any text appears. With Chat Completions, Luna can also
+  call functions only when reasoning is off, which matters for Phase 8. Phase 4 can
+  measure whether answers are good enough.
+- **Chat Completions, not the newer Responses API**, because local model servers commonly
+  support the same format.
+- **The usage row has its own transaction.** The money is spent even if the request fails
+  later. If saving fails, the user still gets the answer.
+- **Langfuse gets no prompt or answer text** unless `LANGFUSE_CAPTURE_CONTENT=true`,
+  because prompts will contain private documents.
+
+**Known limits:**
+- A failed call has no usage row, because OpenAI sends no token count. An attempt that
+  timed out may still be billed, so our total can be slightly too low.
+- Prices are in the code. If OpenAI changes them, `pricing.py` must be changed by hand.
+- `gpt-4o-mini-transcribe`, planned for Phase 6.2, is shut down on 2027-02-26. OpenAI
+  names `gpt-transcribe` as one replacement.
+- `PLAN.md` still names `gpt-4o-mini`. `CLAUDE.md` now names `gpt-6-luna`.
+
+**Commands:**
+- `make test` needs no Docker, no key and no money.
+- `make up`, then `make test-all`, also runs the two new database tests.
+- `OPENAI_API_KEY` in `.env` is now required. The API and the worker do not start
+  without it.
+
+**Verified:**
+- 165 unit and 50 integration tests pass. Coverage is 96% for `make test` and 99% for
+  `make test-all`. `make lint` reports nothing.
+- With the real test database, a usage row stays when the request around it is rolled
+  back. If the database refuses the row, the user still gets the answer.
+- 14 protections were removed on purpose, one at a time. A test failed each time.
+- The full stack starts with the new settings and health answers "ok". Docker Compose
+  stops if the key is missing.
+- The row counts of users and usage logs in the development database were the same before
+  and after the tests.
+- **One real call, made by hand through `LLMService`:** `gpt-6-luna` answered in 2848 ms
+  with 13 input and 5 output tokens, for $0.00000380. That matches the price list:
+  (13 × 0.10 + 5 × 0.50) / 1,000,000. The row in `usage_logs` and the Langfuse trace were
+  both there. Request ID: `manual-7ce0c971`.
+
+**Interview Q&A:**
+1. *Which errors do you retry?* Only those that can go away by themselves: timeouts, lost
+   connections, rate limits and server errors. A wrong key or a bad request fails the same
+   way every time. "No credit left" has the same status, 429, as a rate limit, so we also
+   look at the error code.
+2. *How do you test code that calls a paid API?* We replace the network, not the SDK. The
+   real OpenAI library builds the request and reads the reply, but a fake server answers.
+   So the tests also check the exact request we send.
+3. *How do you keep the costs under control?* Only models with a known price, a limit on
+   output tokens, at most three attempts, and one row per answered call. A daily limit
+   per user comes in Phase 2.2.
+
+**Gotchas:**
+- **The OpenAI SDK also retries by itself.** With our three attempts on top, one question
+  could become nine requests. We set its `max_retries` to 0.
+- **The SDK's timeout limits each pause, not the whole call.** `asyncio.timeout` limits
+  the whole attempt.
+- **`raise ... from error` also hides the original error in one flag** that my test looked
+  at, so the test passed without the protection. Removing the protection showed it.
+- **gpt-4o-mini does not support the `reasoning_effort` option**, so it is sent only to
+  Luna.
+- **Docker's engine did not answer at first**, so the database tests ran only after Docker
+  worked again.
+- **Langfuse now calls its address `base_url`.** Our setting is still `LANGFUSE_HOST`.

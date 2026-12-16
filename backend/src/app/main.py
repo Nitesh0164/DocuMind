@@ -1,5 +1,6 @@
 """Application factory and ASGI entry point."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -12,6 +13,9 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import RequestContextMiddleware
 from app.core.redis import create_redis
+from app.llm.openai_provider import OpenAIProvider, create_openai_client
+from app.llm.tracing import LLMTracer, create_langfuse_client
+from app.services.llm import LLMService
 
 API_V1_PREFIX = "/api/v1"
 
@@ -20,16 +24,25 @@ API_V1_PREFIX = "/api/v1"
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Code before `yield` runs at startup, code after it at shutdown.
 
-    Neither client connects yet, so the API starts even if a data store is down
+    No client connects yet, so the API starts even if a data store is down
     and /health can report it.
     """
     settings = get_settings()
     app.state.engine = create_engine(settings)
     app.state.session_factory = create_session_factory(app.state.engine)
     app.state.redis = create_redis(settings)
+    openai_client = create_openai_client(settings)
+    tracer = LLMTracer(
+        create_langfuse_client(settings), capture_content=settings.langfuse_capture_content
+    )
+    app.state.llm_service = LLMService(
+        OpenAIProvider(openai_client, settings.openai_model), tracer, app.state.session_factory
+    )
     try:
         yield
     finally:
+        await asyncio.to_thread(tracer.close)
+        await openai_client.close()
         await app.state.redis.aclose()
         await app.state.engine.dispose()
 

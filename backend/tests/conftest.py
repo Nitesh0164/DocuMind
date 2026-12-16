@@ -15,6 +15,11 @@ os.environ["DATABASE_URL"] = "postgresql+asyncpg://user:secret@postgres.test:543
 os.environ["REDIS_URL"] = "redis://redis.test:6379/0"
 os.environ["LOG_LEVEL"] = "INFO"
 os.environ["JWT_SECRET"] = "only-for-tests-" + "x" * 32
+os.environ["OPENAI_API_KEY"] = "sk-only-for-tests"
+os.environ["OPENAI_MODEL"] = "gpt-6-luna"
+os.environ["LANGFUSE_PUBLIC_KEY"] = ""  # no tracing
+os.environ["LANGFUSE_SECRET_KEY"] = ""
+os.environ["LANGFUSE_CAPTURE_CONTENT"] = "false"
 
 from app.core.logging import configure_logging  # noqa: E402
 

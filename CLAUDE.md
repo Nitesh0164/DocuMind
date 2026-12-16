@@ -70,7 +70,9 @@ GitHub Actions, Render.
 
 \## Cost rules (I have a $5 OpenAI budget)
 
-\- Use gpt-4o-mini and text-embedding-3-small only. Never switch to bigger models.
+\- Use gpt-6-luna (the default, set by OPENAI\_MODEL) and text-embedding-3-small only.
+&#x20; Never switch to bigger models. gpt-4o-mini still works, but OpenAI shuts it down on
+&#x20; 2027-01-14.
 
 \- Tests NEVER call real OpenAI: mock it. CI has no API key.
 

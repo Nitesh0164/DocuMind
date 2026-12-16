@@ -1,0 +1,115 @@
+"""Sends a record of each model call to Langfuse, a website for inspecting them.
+
+Tracing is an extra: if it fails, we log that, and the user still gets the answer.
+"""
+
+from collections.abc import Sequence
+from decimal import Decimal
+from uuid import UUID
+
+from langfuse import Langfuse, LangfuseGeneration, propagate_attributes
+from structlog.contextvars import get_contextvars
+
+from app.core.config import Settings
+from app.core.logging import get_logger
+from app.llm.base import ChatMessage, LLMProvider, LLMResult
+
+logger = get_logger(__name__)
+
+
+def create_langfuse_client(settings: Settings) -> Langfuse | None:
+    """Return None when no keys are set. Then nothing is ever sent."""
+    if settings.langfuse_public_key is None or settings.langfuse_secret_key is None:
+        return None
+    return Langfuse(
+        public_key=settings.langfuse_public_key,
+        secret_key=settings.langfuse_secret_key.get_secret_value(),
+        base_url=str(settings.langfuse_host).rstrip("/"),
+    )
+
+
+class LLMTrace:
+    """The record of one call. End it with finish() or fail(). Neither raises an error."""
+
+    def __init__(self, generation: LangfuseGeneration | None, *, capture_content: bool) -> None:
+        self._generation = generation
+        self._capture_content = capture_content
+
+    def finish(self, result: LLMResult, cost: Decimal) -> None:
+        if self._generation is None:
+            return
+        usage = result.usage
+        try:
+            self._generation.update(
+                output=result.text if self._capture_content else None,
+                metadata={"finish_reason": result.finish_reason},
+                # Langfuse adds these up, so each token may be in only one group.
+                usage_details={
+                    "input": usage.input_tokens - usage.cached_tokens - usage.cache_write_tokens,
+                    "input_cached_tokens": usage.cached_tokens,
+                    "input_cache_write_tokens": usage.cache_write_tokens,
+                    "output": usage.output_tokens,
+                },
+                cost_details={"total": float(cost)},  # only for display
+            )
+            self._generation.end()
+        except Exception as error:
+            logger.warning("llm_trace_failed", error_type=type(error).__name__)
+
+    def fail(self, reason: str) -> None:
+        if self._generation is None:
+            return
+        try:
+            self._generation.update(level="ERROR", status_message=reason)
+            self._generation.end()
+        except Exception as error:
+            logger.warning("llm_trace_failed", error_type=type(error).__name__)
+
+
+class LLMTracer:
+    """Records calls. A background thread of Langfuse sends them, so nobody waits."""
+
+    def __init__(self, client: Langfuse | None, *, capture_content: bool) -> None:
+        self._client = client
+        self._capture_content = capture_content
+
+    def start(
+        self,
+        provider: LLMProvider,
+        messages: Sequence[ChatMessage],
+        *,
+        operation: str,
+        user_id: UUID | None,
+        max_output_tokens: int,
+    ) -> LLMTrace:
+        if self._client is None:
+            return LLMTrace(None, capture_content=False)
+        try:
+            with propagate_attributes(
+                user_id=str(user_id) if user_id else None, trace_name=operation
+            ):
+                generation = self._client.start_observation(
+                    name=operation,
+                    as_type="generation",
+                    model=provider.model,
+                    model_parameters={"max_output_tokens": max_output_tokens},
+                    input=self._readable(messages) if self._capture_content else None,
+                    metadata={
+                        "provider": provider.name,
+                        # Finds the matching log lines.
+                        "request_id": get_contextvars().get("request_id"),
+                    },
+                )
+        except Exception as error:
+            logger.warning("llm_trace_failed", error_type=type(error).__name__)
+            return LLMTrace(None, capture_content=False)
+        return LLMTrace(generation, capture_content=self._capture_content)
+
+    @staticmethod
+    def _readable(messages: Sequence[ChatMessage]) -> list[dict[str, str]]:
+        return [{"role": message.role, "content": message.content} for message in messages]
+
+    def close(self) -> None:
+        """Send what is still waiting. This blocks, so call it in a thread."""
+        if self._client is not None:
+            self._client.shutdown()

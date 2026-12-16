@@ -2,16 +2,18 @@
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
 from pydantic import (
     AnyUrl,
     Field,
+    HttpUrl,
     PositiveInt,
     RedisDsn,
     SecretStr,
     UrlConstraints,
     field_validator,
+    model_validator,
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -26,6 +28,12 @@ AsyncPostgresUrl = Annotated[
 
 # The value in .env.example. Everyone can read it, so it must never sign real tokens.
 _EXAMPLE_JWT_SECRET = "change-me-to-a-long-random-string"  # noqa: S105
+
+_EXAMPLE_OPENAI_KEY = "sk-..."
+
+# The models we may use. Each one needs a price in app/llm/pricing.py, because the budget
+# is small and an unknown price would hide what we spend. Others are refused at startup.
+OpenAIModel = Literal["gpt-6-luna", "gpt-4o-mini"]
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
@@ -55,6 +63,17 @@ class Settings(BaseSettings):
     access_token_minutes: PositiveInt = 15
     refresh_token_days: PositiveInt = 7
 
+    openai_api_key: SecretStr
+    # OpenAI shuts gpt-4o-mini down on 2027-01-14 and names gpt-6-luna as its replacement.
+    openai_model: OpenAIModel = "gpt-6-luna"
+
+    # Optional. Without both keys nothing is sent to Langfuse.
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_host: HttpUrl = HttpUrl("https://cloud.langfuse.com")
+    # Off by default: prompts contain text from the users' documents.
+    langfuse_capture_content: bool = False
+
     log_level: LogLevel = "INFO"
 
     @field_validator("jwt_secret")
@@ -63,6 +82,25 @@ class Settings(BaseSettings):
         if value.get_secret_value() == _EXAMPLE_JWT_SECRET:
             raise ValueError("JWT_SECRET is still the example value. See .env.example.")
         return value
+
+    @field_validator("openai_api_key")
+    @classmethod
+    def refuse_example_key(cls, value: SecretStr) -> SecretStr:
+        if value.get_secret_value() == _EXAMPLE_OPENAI_KEY:
+            raise ValueError("OPENAI_API_KEY is still the example value. See .env.example.")
+        return value
+
+    @field_validator("langfuse_public_key", "langfuse_secret_key", mode="before")
+    @classmethod
+    def treat_empty_as_missing(cls, value: object) -> object:
+        """Docker passes a variable that is not set as an empty one."""
+        return None if value == "" else value
+
+    @model_validator(mode="after")
+    def require_both_langfuse_keys(self) -> Self:
+        if (self.langfuse_public_key is None) != (self.langfuse_secret_key is None):
+            raise ValueError("Set both LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY, or neither.")
+        return self
 
 
 @lru_cache
