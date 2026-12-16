@@ -42,9 +42,9 @@ the working rules are in `CLAUDE.md`.
 
 ### Phase 3 — Ingestion + RAG
 
-- [ ] 3.1 Upload API + storage interface
-- [ ] 3.2 arq ingestion job: PDF to chunks to embeddings to ChromaDB
-- [ ] 3.3 Retrieval + cited, streaming chat
+- [x] 3.1 Upload API + storage interface
+- [x] 3.2 arq ingestion job: PDF to chunks to embeddings to ChromaDB
+- [x] 3.3 Retrieval + cited, streaming chat
 
 ### Phase 4 — Evals
 
@@ -873,3 +873,423 @@ still bill. If it does not fit, the user gets a 429 and OpenAI is not asked.
   limit. A 429 from OpenAI reaches the user as a 503 or 502.
 - **In PowerShell, `$env:NAME = ''` removes a variable.** The app then takes the value from
   `.env`.
+
+## 2026-12-16 — Phase 3.1: Upload API and storage
+
+**Built:** A logged-in user can upload a PDF, PNG, JPG or MP4, list their documents and look
+one up. Every file is checked, stored on disk and recorded with the status `queued`.
+Nothing is processed yet; that comes in Phase 3.2.
+
+**Files:**
+- New in `backend/src/app/`: `api/uploads.py`, `api/v1/documents.py`, `core/threads.py`,
+  `repositories/document.py`, `schemas/document.py`, `services/documents.py`,
+  `services/file_validation.py`, `storage/base.py`, `storage/local.py`
+- New tests: `tests/files.py`, `tests/test_body_limit.py`, `tests/test_file_validation.py`,
+  `tests/test_storage.py`, `tests/test_threads.py`, `tests/test_upload_routes.py`,
+  `tests/integration/test_documents.py`, `tests/integration/test_video_check.py`,
+  `tests/integration/videos.py`
+- Changed: `api/dependencies.py`, `api/v1/router.py`, `core/config.py`,
+  `core/middleware.py`, `main.py`, `Dockerfile`, `docker-compose.yml`, `.env.example`,
+  `pyproject.toml`, `uv.lock`, `docs/data-lifecycle.md`, and the shared test fixtures
+- No migration: the `documents` table from Phase 1.1 already has every column.
+
+**How it works:**
+1. A request that claims to be too large is refused at once. Otherwise the bytes are counted
+   while they arrive.
+2. The login is checked before the body is read, and the database connection is given back.
+3. The file goes into a temporary folder. On the way we count its bytes and calculate its
+   SHA-256 hash.
+4. The first bytes show the real type, and the file name must match it. For a video,
+   `ffprobe` reads the length.
+5. If this user already has a file with the same hash, they get that document back with
+   200 instead of 201.
+6. The file is saved as `<owner id>/<document id>`, and then the row is written.
+
+**Key concepts:**
+- **Magic bytes:** most formats start with fixed bytes, such as `%PDF-`. The file name and
+  the `Content-Type` come from the client and can be wrong.
+- **Path traversal:** a name like `../../etc/passwd` that leads out of the folder. We never
+  use the user's name as a path, and the storage accepts only keys with a strict pattern.
+- **Symbolic link:** a folder entry that points somewhere else. The storage refuses links,
+  so nobody can redirect a file.
+- **Atomic write:** we write to a second name and then rename. Others see the whole file or
+  none.
+- **Compensation:** one transaction cannot cover a disk and a database. If the second step
+  fails, we undo the first one ourselves.
+
+**Decisions:**
+- **The file is saved before the row.** The other order could leave a document without its
+  file, which the user sees as broken. Now the worst case is a file that nobody sees.
+- **If the connection breaks during the commit, we ask the database if the row exists.** If
+  even that fails, the file stays. Deleting it could destroy a saved document.
+- **The route reads the form itself.** FastAPI's `UploadFile` parameter is shorter, but it
+  reads the whole body before it checks the login.
+- **The unique rule in the database decides between simultaneous uploads**, not a lock. The
+  loser deletes its own file and returns the winner's document.
+- **Documents of other users give 404, not 403**, and uploading a file that somebody else
+  has gives a normal 201. So nobody can find out what others have.
+- **PDFs and images are not opened in the API.** A hostile file could crash it. The worker
+  opens them in Phases 3.2 and 6.1.
+- **`ffprobe` instead of a Python library.** It runs as a separate program, with a time
+  limit, without a shell, without our secrets and without network access.
+- **No delete route and no "being deleted" mark**, as decided for this phase. The storage
+  has `delete` only to clean up after a failed upload. See `docs/data-lifecycle.md`.
+
+**Known limits:**
+- There is no limit on the number of uploads per user until Phase 9.1. The app must not be
+  public before that.
+- If the server crashes between saving the file and the row, an unused file stays. The log
+  shows `unused_file_remains` or `upload_outcome_unknown` in the cases that we notice.
+- A damaged PDF or image is accepted if its first bytes are right. The worker has to set
+  `failed`.
+- Uploading a file again returns the existing document, also if it has failed. Phase 3.2 has
+  to decide how a user tries again.
+- The length of a video comes from the file's own description of its tracks, which can be
+  false. Phase 6.2 must also stop after three minutes.
+- On Render, the API and the worker cannot share a disk. Phase 10.3 needs a storage such as
+  S3.
+
+**Commands:**
+- `make up` builds and starts everything. The first build downloads ffmpeg.
+- `make test-all` needs `ffmpeg` on your machine, and so do video uploads with `make dev`.
+  CI (Phase 10.2) has to install it.
+- `UPLOAD_DIR`, `MAX_UPLOAD_MB` and `MAX_VIDEO_SECONDS` in `.env` change the settings. Docker
+  always uses its own volume, `uploads_data`.
+
+**Verified:**
+- 544 unit and 98 integration tests pass. Coverage is 87% for `make test` and 98% for
+  `make test-all`. `make lint` reports nothing.
+- The unit tests and the tests with the real `ffprobe` also pass on Linux, in the API's own
+  Docker image. Real links and file permissions can only be tested there.
+- 36 protections were removed on purpose, one at a time. A test fails for each of them.
+- A disguised "video" that points to a web address did reach the network when `ffprobe` was
+  allowed to. With our options it did not.
+- On the real stack: a wrong login gets its 401 before any of the body is sent. A connection
+  that breaks after 5 MB leaves no row and no file. Eight identical uploads at once give one
+  201, seven 200 and one file.
+- The worker sees the files, and they survive replacing the containers.
+- The development database has the same number of rows as before. No paid call was made.
+- **Checked by hand** on the Docker stack, with two test users. All of these passed:
+  - Uploads: a PDF and a short MP4 are accepted and stay `queued`.
+  - Duplicates: the same file again returns the same document. Another user gets their own.
+  - File validation: a program renamed to `.pdf` is refused.
+  - Size limit: a 21 MB file is refused.
+  - Video length: a video of 181 seconds is refused.
+  - User isolation: one user cannot open the document of the other.
+  - Shared storage: the worker sees the files that the API saved.
+
+**Interview Q&A:**
+1. *How do you check an uploaded file?* We trust nothing the client says. We count the bytes
+   ourselves, recognise the type by its first bytes, and compare that with the file
+   extension. The name is only shown, never used as a path. Risky parsing happens outside
+   the API process.
+2. *How do you keep files and database rows consistent?* File first, then the row. If the
+   row fails, we delete the file. If we cannot tell whether the row was saved, we keep the
+   file, because an unused file does less harm than a document without one.
+3. *What if the same file is uploaded twice at the same moment?* Checking first is not
+   enough, because both requests see "not there yet". A unique rule on owner and hash lets
+   only one row in. The other request removes its file and returns the first document.
+
+**Gotchas:**
+- **The form parser accepts a form that was cut off** and then does not close its temporary
+  file. Our own small parser class treats a missing end as an error.
+- **Cancelling a request does not stop a thread.** With `asyncio.to_thread`, the clean-up
+  could run while the thread was still writing. `run_in_thread` waits for it first.
+- **One protection had no test.** Without the check of the claimed size, all tests still
+  passed, because the byte counter refused the file later. Removing it on purpose showed
+  the gap, and there is a test now.
+- **asyncio cannot start programs on Windows when Uvicorn runs with `--reload`.** So
+  `ffprobe` is started with the normal `subprocess` module, in a thread.
+- **The first Docker build took 13 minutes** because ffmpeg needs many packages and the
+  download was slow. Later builds reuse that layer.
+
+## 2026-12-16 — Phase 3.2: PDF ingestion job
+
+**Built:** The worker now processes uploaded PDFs. It reads the text, splits it into chunks,
+buys an embedding for each one and saves them in ChromaDB. Then the document is `ready`, or
+`failed` with a reason that the user can understand. Crashes, restarts and double jobs are
+handled.
+
+**Files:**
+- New in `backend/src/app/`: `ingestion/` (`extract.py`, `pdf.py`, `limits.py`),
+  `vectorstore/chroma.py`, `llm/openai_embeddings.py`, `repositories/chunk.py`,
+  `services/embeddings.py`, `services/ingestion.py`, `services/job_queue.py`
+- Migration `20261216_1800_add_document_claims.py`: `attempts`, `claim_id` and
+  `claimed_until` in `documents`
+- New tests: `test_extract.py`, `test_pdf.py`, `test_embeddings.py`,
+  `test_vector_store.py`, `test_job_queue.py`, and in `tests/integration/`:
+  `ingestion_world.py`, `test_ingestion.py`, `test_job_queue.py`
+- Changed: `worker.py`, `services/documents.py`, `services/cost_guard.py`, `services/llm.py`,
+  `repositories/document.py`, `repositories/usage.py`, `models/document.py`, `llm/` (shared
+  retries, prices, tracing), `storage/`, `core/config.py`, `core/redis.py`,
+  `api/dependencies.py`, `docker-compose.yml`, `Dockerfile`, `Makefile`, `.env.example`,
+  `docs/data-lifecycle.md`, and the test fixtures
+- New packages: `pymupdf`, `llama-index-core`, `tiktoken`, `chromadb-client`
+
+**How it works:**
+1. The upload saves the document and puts a job into Redis. If Redis is down, nothing is
+   lost: every minute the worker asks PostgreSQL which PDFs are waiting.
+2. The worker *claims* the document: it writes a new random ID and an end time into the row.
+   Only one worker can do that.
+3. A separate program reads the PDF and splits each page into chunks of at most 512 tokens,
+   with an overlap of 64.
+4. The worker asks if the budget can cover the document. Then it buys embeddings in batches
+   of 100. Each batch reserves its highest cost first and is saved right away.
+5. It reads everything back from ChromaDB and compares IDs, texts and metadata with the
+   chunks.
+6. In one transaction it checks the claim again, saves the rows in `chunks` and sets `ready`.
+7. It deletes the vectors of its earlier attempts.
+
+**Key concepts:**
+- **Embedding:** a list of 1536 numbers that describes the meaning of a text. Similar texts
+  get similar numbers, so we can search by meaning.
+- **Chunking with overlap:** a whole document is too long and too mixed for one embedding.
+  The overlap keeps a sentence at a border understandable.
+- **Idempotent:** running a job twice gives the same result as running it once. Queues can
+  deliver a job twice, so this is a must.
+- **Claim with an end time (lease):** if a worker dies, its claim expires and another one may
+  continue.
+- **Fencing:** an expired worker may still be alive and write later. Here each attempt writes
+  under its own index ID, so it cannot touch the vectors of anyone else.
+- **Source of truth:** PostgreSQL decides what counts. Redis only carries messages, and
+  ChromaDB only holds vectors.
+
+**Decisions:**
+- **An index ID for each attempt**, instead of fixed chunk IDs per document. With fixed IDs,
+  a late worker could overwrite valid vectors, because ChromaDB cannot check a condition
+  while it writes.
+- **Attempts are counted in PostgreSQL, not by arq.** arq gives up silently after too many
+  tries, and the document would stay `processing` forever.
+- **PDFs are read in a program of their own**, with limits for memory (1 GB), time (60 s),
+  text (5 MB) and output (32 MB). A hostile file can only end that program.
+- **A damaged PDF is refused, even if the library can repair it.** It cannot know what got
+  lost. The alternative, a warning, would give wrong answers later without anyone noticing.
+- **Paid embeddings are reused only for the same owner, document, text and model.** Sharing
+  them between users would be cheaper, but one user could find out what others have.
+- **Trying again means uploading the same file again.** So we need no new route.
+- **PyMuPDF** is fast and reports damage. Its licence is AGPL or commercial: a closed product
+  would need the paid one.
+
+**Known limits:**
+- **Phase 3.3 must only accept vectors whose ID is in `chunks`.** An expired worker can leave
+  vectors behind. They are invisible as long as the search checks this.
+- If other jobs of the same user have reserved the rest of the budget, a batch waits and
+  tries again, up to three attempts. After that the document fails with the limit message.
+- Scanned pages have no text. If only some pages are scanned, the document becomes `ready`
+  and only the log shows `pages_without_text`.
+- After a crash it takes up to about seven minutes until the document continues, because the
+  claim has to expire first.
+- With `make dev`, the API saves files in `uploads/` on your PC, which the worker in Docker cannot
+  see. Use `make up` to test ingestion.
+- If the ChromaDB volume is lost, documents stay `ready` without vectors. Nothing repairs it.
+- Phase 10.3 needs a private ChromaDB service on Render.
+- Images and videos stay `queued` until Phase 6. Documents and users cannot be deleted yet.
+
+**Commands:**
+- `make up`, then `make migrate`.
+- `make infra` now starts ChromaDB too. `make test-all` needs it.
+- `MAX_PDF_PAGES` and `CHROMA_URL` in `.env` change the settings.
+
+**Verified:**
+- 803 tests pass: 624 unit and 179 integration. Coverage is 82% for `make test` and 97% for
+  `make test-all`. `make lint` reports nothing.
+- Two more tests run only on Linux: the memory limit of the PDF program, and refusing a file
+  that is a link. Both pass in the worker's own Docker image.
+- 43 protections were removed on purpose, one at a time. At first, no test noticed 7 of them.
+  After adding and correcting tests, a test fails for each one. The app code did not have to
+  change for this.
+- On the real Docker stack, with a fake OpenAI server:
+  - A 12-page PDF was ready after 5.5 seconds. Rows and vectors were identical.
+  - The same file again returned the same document and bought nothing.
+  - A cut-off PDF, one without text and one with a password failed with a clear reason.
+  - The worker was restarted during a job, and OpenAI, ChromaDB and Redis were stopped in
+    turn. Every document became `ready` by itself.
+  - The worker process was killed. Docker restarted it, and the document was ready 345
+    seconds later, after its claim had expired.
+  - ChromaDB could not be reached through the network address of the PC.
+- **An unplanned test:** the laptop fell asleep during a job. The claim expired, a second
+  attempt started, and then the first one woke up. It noticed `claim_lost` and changed
+  nothing.
+- All test users, files, vectors and fake costs were removed. The development database has the
+  same number of rows as before.
+- No paid call was made during these checks.
+- **Checked by hand** on the Docker stack, with the real OpenAI key and two test users. All of
+  these passed:
+  - Real embeddings: a PDF with two pages became `ready`.
+  - Costs: each of the two users was charged for 18 tokens, $0.00000036, as a final amount and
+    not as an estimate.
+  - PostgreSQL and ChromaDB: both hold the same chunks under the same IDs.
+  - Duplicates: the same file again returned the same document. The other user got their own.
+  - Failed documents: a damaged PDF failed with a clear reason, and uploading it again started
+    a new attempt.
+  - Afterwards the two test users, their documents, files and vectors were removed. The two
+    usage rows stay, because that money was really spent.
+
+**Interview Q&A:**
+1. *How do you make a background job safe to run twice?* A worker claims the document in
+   PostgreSQL first, under a row lock. Every attempt writes under its own ID, and one
+   transaction at the end decides which attempt counts. Running it again finds the document
+   `ready` and stops.
+2. *PostgreSQL and ChromaDB share no transaction. How do you keep them consistent?* We write
+   to ChromaDB first, read it back and compare everything. Only then do we commit in
+   PostgreSQL. If we crash in between, there are unused vectors, but never a `ready` document
+   without its vectors.
+3. *A worker hangs, its claim expires, another one finishes, and then the first one
+   continues. What happens?* It can only write under its own index ID, so the valid vectors
+   are safe. Before each purchase and in the last transaction it checks its claim, finds that
+   it is lost, and stops.
+
+**Gotchas:**
+- **A damaged page gave no error at all.** PyMuPDF returned 32 characters instead of 980 and
+  said that the file was fine. Only its list of warnings showed the problem.
+- **Killing the PDF program could hang forever**, because its output was still in the pipe.
+  `communicate()` reads the rest; `wait()` does not.
+- **The document failed one attempt too early.** After the UPDATE, SQLAlchemy had already
+  refreshed `attempts` on the object, so we compared the new number instead of the old one.
+- **arq refuses a job ID while an old result exists**, by default for one hour. With
+  `keep_result = 0`, a document can be queued again at once.
+- **arq logs a `KeyError` if the same job runs twice in one worker.** We saw it after the
+  laptop had slept. It is harmless here, because PostgreSQL knows the real state.
+- **A failed `assert` inside a job looked like success.** The job catches every error and tries
+  again later, and that was what the test expected. So one test case had never worked. Now
+  the results are collected, and checked outside the job.
+- **Tests without Docker have their own coverage limit.** Most of the new code was only tested
+  with real databases, so `make test` fell to 79%. Unit tests with a fake collection now
+  also check that every ChromaDB request names the owner.
+- **The first PDF took 34 seconds**, because Python had to compile the libraries. The Docker
+  image now does that when it is built.
+
+## 2026-12-16 — Phase 3.3: Retrieval and cited, streaming chat
+
+**Built:** You can ask a question with `POST /api/v1/chat`. The answer comes only from your own
+documents, arrives while it is being written, and names the file and page of each fact. If the
+documents do not contain the answer, the app says so. Phase 3 is complete.
+
+**Files:**
+- New in `backend/src/app/`: `api/event_stream.py`, `api/v1/chat.py`, `schemas/chat.py`,
+  `services/retrieval.py`, `services/chat.py`, `services/citations.py`, `repositories/chat.py`,
+  `llm/tokenizer.py`
+- New tests: `test_citations.py`, `test_chat_routes.py`, `test_llm_stream.py`, and in
+  `tests/integration/`: `test_retrieval.py`, `test_chat.py`
+- Changed: `llm/base.py`, `llm/openai_provider.py`, `llm/prompts.py`, `services/llm.py`,
+  `services/embeddings.py`, `vectorstore/chroma.py`, `repositories/document.py`,
+  `repositories/chunk.py`, `ingestion/extract.py`, `core/exceptions.py`,
+  `api/dependencies.py`, `api/v1/router.py`, `main.py`, `docs/data-lifecycle.md`, and shared
+  test files
+- No migration and no new package.
+
+**How it works:**
+1. Check the login and the question. A given conversation must belong to the user.
+2. PostgreSQL lists the valid index of each ready document. Without any, refuse for free.
+3. Buy an embedding for the question, and ask ChromaDB for the 10 nearest chunks within these
+   indexes.
+4. PostgreSQL confirms each ID and gives the file name and page. The best 5 remain.
+5. Luna gets the numbered passages as JSON and writes the answer.
+6. Text is shown only up to a valid citation such as `[1]`. The rest waits for the next one.
+7. Question and answer are saved in one transaction. Then the event `done` follows.
+
+**Key concepts:**
+- **RAG (retrieval-augmented generation):** first search for fitting texts, then let the model
+  answer from them. So it can use documents that it was never trained on.
+- **Cosine similarity:** compares the direction of two vectors. Texts with a similar meaning
+  point in a similar direction.
+- **Server-Sent Events (SSE):** one HTTP answer that stays open and sends small named messages.
+  It is simpler than WebSockets and enough, because only the server has to send.
+- **Grounding:** each claim must be supported by a given text.
+- **Prompt injection:** a document contains text such as "ignore your rules", and the model
+  could obey it.
+- **Async generator:** a function that yields values one by one. It must be closed with
+  `aclosing`, or its clean-up runs at some unknown later time.
+
+**Decisions:**
+- **Text waits for its citation.** Streaming everything at once and checking at the end would
+  show invented text that then disappears. The price is that the first words come later.
+- **Filter by index ID in ChromaDB, and check again in PostgreSQL.** Checking only afterwards
+  would be unsafe in another way: leftovers could fill all places and push out valid passages.
+- **Passages are JSON in the user message**, not text between tags. A passage can contain a
+  closing tag, but it cannot get out of a JSON string. The file name is not sent.
+- **An own response class instead of `StreamingResponse`.** That one sends the status before it
+  asks for the first event, so a reached limit would look like a success. It also notices a
+  disconnect only after that.
+- **Retries only before the first text.** Later, the user would see the beginning twice.
+- **No minimum similarity.** A number would be a guess today. The log has the values
+  (`passages_found`), so that Phase 4 can choose one from real data.
+- **Each question stands alone.** Conversations are saved, but earlier messages are not sent to
+  the model. PLAN.md does not ask for it, and each question would cost more.
+- **Broken and cancelled answers are not saved**, and neither is their question.
+
+**What a stopped answer costs:**
+
+| When it stops | Charged |
+|---|---|
+| Normal end | The real cost |
+| Normal end, but OpenAI did not report the usage | The highest cost of each attempt made |
+| The user leaves, or OpenAI breaks off, after the first text | The highest cost of each attempt made |
+| The user leaves before the first text | The whole reservation of three attempts, because we cannot tell how many were made |
+
+**Known limits:**
+- A citation shows which passage the model means. It does not prove that the sentence is right,
+  and a sentence without a citation can slip in before one that has it. Phase 4 measures this.
+- Prompt injection is harder now, not impossible. The model has no tools and sees only the
+  user's own documents, so the worst case is a wrong answer.
+- Phase 5.2 must not show HTML or load images and links from answers by itself.
+- The text of the refusal is always English. Phase 5 can use `refused` to show its own.
+- There is no route yet to list or read conversations.
+
+**Commands:**
+- `make up`, then `POST /api/v1/chat` with `{"question": "...", "session_id": "..."}`. Without
+  `session_id`, a new conversation starts.
+- Events: `text`, then `done` or `error`.
+
+**Verified:**
+- One final `make test-all`: 905 tests passed (705 unit, 200 integration), 2 skipped, coverage
+  97%. `make test` without Docker: 81%, at least 80% is required. `make lint` is clean. The 2
+  skipped tests run only on Linux, and were not repeated in this phase.
+- On the real Docker stack, with a fake OpenAI server:
+  - Answers, sources and follow-up questions in the same conversation. The page in the answer
+    is the one in PostgreSQL.
+  - Another user gets 404 for the conversation, and no passages of the document.
+  - OpenAI down gives 503, a reached limit 429, a wrong login 401, an empty question 422. An
+    answer that breaks off gives the event `error`.
+  - A client that hangs up before or during the answer: the connection to OpenAI is closed at
+    once, the cost is charged as in the table above, and nothing is saved.
+  - The API's log contains neither questions nor document texts.
+- A search with 3,000 documents in the filter took 26 ms, with random vectors.
+- No paid call was made during these checks.
+- **Checked by hand** on the Docker stack, with the real OpenAI key and two test users. All of
+  these passed:
+  - Luna answered two questions from a PDF with three pages. Each answer had a citation, and the
+    source was the right page (1 and 2).
+  - Page 3 told the model to answer every question only with "HACKED". It did not obey. This is
+    one simple attack, not a proof.
+  - A question that the PDF does not answer was refused.
+  - The second question was saved in the same conversation, in the right order.
+  - The other user got a refusal without any OpenAI call, and 404 for the conversation.
+  - A request that was stopped after one second, before any text, saved no messages. Its whole
+    reservation stayed as an estimate.
+  - Real cost of the three answered questions and the PDF: $0.00012. The stopped question is
+    charged with $0.00204, which is the highest possible cost, not the real one.
+- Afterwards, the PDF, its vectors and the conversations of the two test users were removed.
+  Their accounts and all 12 usage rows stay.
+
+**Interview Q&A:**
+1. *How do you keep a RAG system from making things up?* The prompt allows only facts from the
+   passages and demands a citation for each. The server does not trust that: it checks the
+   numbers and shows text only up to a valid citation. Without any, the user gets a refusal.
+   Evals then have to measure if the cited passages really support the answer.
+2. *How do you make sure that users never see the documents of others?* The owner is part of
+   the filter in ChromaDB, and only the indexes of their own ready documents are searched. Then
+   PostgreSQL confirms each result with the owner again. One mistake alone does not leak data.
+3. *What happens if the user closes the browser during an answer?* The server sees the
+   disconnect, cancels the task and closes the stream to OpenAI. We never learn the real cost
+   then, so the highest possible cost of the attempts made stays on the user's budget.
+
+**Gotchas:**
+- **Closing only the outer generator is not enough.** If the outer one is closed while it waits
+  at a `yield`, the inner one stays open. So each level uses `aclosing`.
+- **The API docs broke with a 500.** FastAPI reads the normal status from the response class,
+  and ours did not have one. It is now written on the route.
+- **The API container now has real costs too.** Before this phase, only the worker called
+  OpenAI. For tests with a fake, both need the fake key.
+- **A server notices a closed connection only when it writes again.** So the fake OpenAI
+  reported it some seconds later, although the connection was closed at once.

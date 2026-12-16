@@ -3,7 +3,7 @@
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import UsageLog, User
@@ -23,12 +23,14 @@ class UsageRepository:
             select(User.id).where(User.id == user_id).with_for_update(key_share=True)
         )
 
-    async def cost_today(self, user_id: UUID) -> Decimal:
-        """Add up the user's costs since midnight UTC, estimates included."""
+    async def cost_today(self, user_id: UUID, *, with_estimates: bool = True) -> Decimal:
+        """Add up the user's costs since midnight UTC."""
         midnight = func.date_trunc("day", func.now(), "UTC")
         total = await self._session.scalar(
             select(func.sum(UsageLog.cost_usd)).where(
-                UsageLog.user_id == user_id, UsageLog.created_at >= midnight
+                UsageLog.user_id == user_id,
+                UsageLog.created_at >= midnight,
+                true() if with_estimates else UsageLog.is_estimate.is_(False),
             )
         )
         return total or Decimal(0)

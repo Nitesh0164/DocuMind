@@ -1,0 +1,220 @@
+"""Uploading documents and looking them up.
+
+A document is a file in the storage and a row in the database. No transaction covers both,
+so the file is saved first. If something fails in between, a file without a row can remain,
+which nobody sees. A row without its file would be a broken document.
+"""
+
+import asyncio
+import hashlib
+from collections.abc import Sequence
+from dataclasses import dataclass
+from http import HTTPStatus
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import BinaryIO
+from uuid import UUID, uuid4
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.config import Settings
+from app.core.exceptions import AppError
+from app.core.logging import get_logger
+from app.core.threads import run_in_thread
+from app.models import ContentType, Document, DocumentStatus
+from app.repositories.document import DocumentRepository, DuplicateDocumentError
+from app.services.file_validation import HEAD_BYTES, check_format, check_video, clean_filename
+from app.services.job_queue import JobQueue
+from app.storage.base import Storage, StorageError
+
+logger = get_logger(__name__)
+
+MAX_LISTED = 100  # Phase 9.1 adds pages
+_COPY_BYTES = 1024 * 1024
+
+
+class DocumentNotFoundError(AppError):
+    """Also used for documents of other users, so nobody learns that they exist."""
+
+    status_code = HTTPStatus.NOT_FOUND
+    code = "document_not_found"
+
+
+class FileTooLargeError(AppError):
+    status_code = HTTPStatus.REQUEST_ENTITY_TOO_LARGE
+    code = "file_too_large"
+
+
+class EmptyFileError(AppError):
+    status_code = HTTPStatus.UNPROCESSABLE_ENTITY
+    code = "empty_file"
+
+
+@dataclass(frozen=True)
+class _ReceivedFile:
+    path: Path
+    size: int
+    sha256: str
+    head: bytes
+
+
+def _receive(source: BinaryIO, path: Path, max_bytes: int) -> _ReceivedFile:
+    """Copy the upload to `path`. Counts the bytes and calculates the hash on the way."""
+    size = 0
+    digest = hashlib.sha256()
+    head = b""
+    with path.open("xb") as target:
+        while block := source.read(_COPY_BYTES):
+            size += len(block)
+            if size > max_bytes:
+                raise FileTooLargeError(f"The file is larger than {max_bytes // 1024**2} MB")
+            head = head or block[:HEAD_BYTES]
+            digest.update(block)
+            target.write(block)
+    if size == 0:
+        raise EmptyFileError("The file is empty")
+    return _ReceivedFile(path, size, digest.hexdigest(), head)
+
+
+class DocumentService:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        storage: Storage,
+        queue: JobQueue,
+        settings: Settings,
+    ) -> None:
+        # Not one session for the whole request: an upload takes long, and it would keep a
+        # database connection all the time.
+        self._session_factory = session_factory
+        self._storage = storage
+        self._queue = queue
+        self._max_bytes = settings.max_upload_bytes
+        self._max_video_seconds = settings.max_video_seconds
+
+    async def get(self, owner_id: UUID, document_id: UUID) -> Document:
+        async with self._session_factory() as session:
+            document = await DocumentRepository(session).get(owner_id, document_id)
+        if document is None:
+            raise DocumentNotFoundError("Document not found")
+        return document
+
+    async def list_newest(self, owner_id: UUID) -> Sequence[Document]:
+        async with self._session_factory() as session:
+            return await DocumentRepository(session).list_newest(owner_id, MAX_LISTED)
+
+    async def upload(
+        self, owner_id: UUID, raw_filename: str, source: BinaryIO
+    ) -> tuple[Document, bool]:
+        """Check and save a file, and have it processed.
+
+        Returns the document, and False if it already existed. If that one has failed, it is
+        processed again.
+        """
+        filename = clean_filename(raw_filename)
+        # Removed at the end of the block, also after an error or a cancellation.
+        with TemporaryDirectory(prefix="documind-") as folder:
+            file = await run_in_thread(_receive, source, Path(folder, "upload"), self._max_bytes)
+            content_type = check_format(file.head, filename).type
+            if content_type is ContentType.VIDEO:
+                await run_in_thread(check_video, file.path, self._max_video_seconds)
+
+            existing = await self._find_by_hash(owner_id, file.sha256)
+            if existing is not None:
+                return await self._restart_if_failed(existing, file.path), False
+
+            document_id = uuid4()
+            document = Document(
+                id=document_id,
+                owner_id=owner_id,
+                filename=filename,
+                type=content_type,
+                size_bytes=file.size,
+                file_hash=file.sha256,
+                # Made by us alone. The user's file name is not part of it.
+                storage_key=f"{owner_id}/{document_id}",
+                status=DocumentStatus.QUEUED,
+            )
+            await self._save_file(document, file.path)
+        saved, is_new = await self._save_row(document)
+        if is_new:
+            await self._start_processing(saved)
+        return saved, is_new
+
+    async def _start_processing(self, document: Document) -> None:
+        if document.type is ContentType.PDF:  # the others follow in Phase 6
+            await self._queue.ingest(document.owner_id, document.id)
+
+    async def _restart_if_failed(self, document: Document, path: Path) -> Document:
+        if document.status is not DocumentStatus.FAILED:
+            return document
+        # Without this, a document whose file got lost could never be repaired.
+        if not await self._storage.exists(document.storage_key):
+            await self._storage.save(document.storage_key, path)
+        async with self._session_factory() as session:
+            restarted = await DocumentRepository(session).restart_failed(
+                document.owner_id, document.id
+            )
+            await session.commit()
+        if restarted:
+            logger.info("document_restarted", document_id=str(document.id))
+            await self._start_processing(document)
+        return await self.get(document.owner_id, document.id)
+
+    async def _find_by_hash(self, owner_id: UUID, file_hash: str) -> Document | None:
+        async with self._session_factory() as session:
+            return await DocumentRepository(session).get_by_hash(owner_id, file_hash)
+
+    async def _save_file(self, document: Document, path: Path) -> None:
+        try:
+            await self._storage.save(document.storage_key, path)
+        except asyncio.CancelledError:
+            # The storage may have finished just before it noticed.
+            await self._remove_file(document)
+            raise
+
+    async def _save_row(self, document: Document) -> tuple[Document, bool]:
+        try:
+            async with self._session_factory() as session:
+                await DocumentRepository(session).add(document)
+                await session.commit()
+        except DuplicateDocumentError:
+            # The same file was uploaded twice at the same moment, and the other was faster.
+            await self._remove_file(document)
+            existing = await self._find_by_hash(document.owner_id, document.file_hash)
+            if existing is None:
+                raise
+            return existing, False
+        except BaseException:
+            # If the connection broke during the commit, the row may exist all the same.
+            if not await self._may_have_been_saved(document):
+                await self._remove_file(document)
+            raise
+        logger.info(
+            "document_uploaded",
+            document_id=str(document.id),
+            user_id=str(document.owner_id),
+            type=document.type,
+            size_bytes=document.size_bytes,
+        )
+        return document, True
+
+    async def _may_have_been_saved(self, document: Document) -> bool:
+        """When in doubt, say yes: an unused file is better than a broken document."""
+        try:
+            async with self._session_factory() as session:  # rolls back at the end
+                return await DocumentRepository(session).was_saved(document)
+        except Exception as error:
+            logger.error(
+                "upload_outcome_unknown",
+                storage_key=document.storage_key,
+                error_type=type(error).__name__,
+            )
+            return True
+
+    async def _remove_file(self, document: Document) -> None:
+        """Never raises, so that the original error is the one that gets reported."""
+        try:
+            await self._storage.delete(document.storage_key)
+        except StorageError:
+            logger.error("unused_file_remains", storage_key=document.storage_key)

@@ -22,6 +22,14 @@ x-backend: &backend
     LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
     LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
     LANGFUSE_CAPTURE_CONTENT: ${LANGFUSE_CAPTURE_CONTENT:-false}
+    UPLOAD_DIR: /app/uploads
+    MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-20}
+    MAX_VIDEO_SECONDS: ${MAX_VIDEO_SECONDS:-180}
+    MAX_PDF_PAGES: ${MAX_PDF_PAGES:-500}
+    CHROMA_URL: http://chroma:8000
+  volumes:
+    # Shared: the API saves uploaded files here, and the worker will read them.
+    - uploads_data:/app/uploads
 
 services:
   postgres:
@@ -58,6 +66,28 @@ services:
       - redis_data:/data
     healthcheck:
       test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  chroma:
+    # Keep the version equal to chromadb-client in backend/pyproject.toml.
+    image: chromadb/chroma:1.5.9
+    ports:
+      # ChromaDB has no login, so only this machine may reach it. Never remove 127.0.0.1.
+      - "127.0.0.1:8001:8000"
+    volumes:
+      - chroma_data:/data
+    healthcheck:
+      # The image has no curl. Bash can open a connection by itself.
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/8000
+          && printf 'GET /api/v2/heartbeat HTTP/1.0\r\n\r\n' >&3
+          && head -1 <&3 | grep -q 200
       interval: 5s
       timeout: 5s
       retries: 10
@@ -100,7 +130,11 @@ services:
     # arq exits when it loses Redis and relies on being started again.
     restart: on-failure
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
+        condition: service_healthy
+      chroma:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "arq", "--check", "app.worker.WorkerSettings"]
@@ -155,3 +189,5 @@ services:
 volumes:
   postgres_data:
   redis_data:
+  uploads_data:
+  chroma_data:

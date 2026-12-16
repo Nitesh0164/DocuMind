@@ -6,19 +6,27 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.api.uploads import FORM_OVERHEAD_BYTES
 from app.api.v1.router import router as v1_router
 from app.core.config import get_settings
 from app.core.database import create_engine, create_session_factory
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
-from app.core.middleware import RequestContextMiddleware
+from app.core.middleware import BodySizeLimitMiddleware, RequestContextMiddleware
 from app.core.redis import create_redis
+from app.llm.openai_embeddings import EMBEDDING_MODEL, OpenAIEmbeddings
 from app.llm.openai_provider import OpenAIProvider, create_openai_client
 from app.llm.tracing import LLMTracer, create_langfuse_client
+from app.services.chat import ChatService
 from app.services.cost_guard import CostGuard
+from app.services.embeddings import EmbeddingService
 from app.services.llm import LLMService
+from app.services.retrieval import RetrievalService
+from app.storage.local import LocalStorage
+from app.vectorstore.chroma import ChromaStore, collection_name
 
 API_V1_PREFIX = "/api/v1"
+MAX_BODY_BYTES = 1024 * 1024  # for everything except uploads
 
 
 @asynccontextmanager
@@ -32,14 +40,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.engine = create_engine(settings)
     app.state.session_factory = create_session_factory(app.state.engine)
     app.state.redis = create_redis(settings)
+    app.state.storage = LocalStorage(settings.upload_dir)
     openai_client = create_openai_client(settings)
     tracer = LLMTracer(
         create_langfuse_client(settings), capture_content=settings.langfuse_capture_content
     )
-    app.state.llm_service = LLMService(
-        OpenAIProvider(openai_client, settings.openai_model),
-        tracer,
-        CostGuard(app.state.session_factory, settings.daily_cost_limit_usd),
+    # One budget for everything a user does: questions, answers and documents.
+    guard = CostGuard(app.state.session_factory, settings.daily_cost_limit_usd)
+    app.state.chat_service = ChatService(
+        app.state.session_factory,
+        RetrievalService(
+            app.state.session_factory,
+            EmbeddingService(OpenAIEmbeddings(openai_client), tracer, guard),
+            ChromaStore(settings.chroma_url, collection_name(EMBEDDING_MODEL)),
+        ),
+        LLMService(OpenAIProvider(openai_client, settings.openai_model), tracer, guard),
     )
     try:
         yield
@@ -65,6 +80,14 @@ def create_app() -> FastAPI:
         redoc_url=None,
         lifespan=lifespan,
     )
+    app.add_middleware(
+        BodySizeLimitMiddleware,
+        default_limit=MAX_BODY_BYTES,
+        limits_by_path={
+            f"{API_V1_PREFIX}/documents": get_settings().max_upload_bytes + FORM_OVERHEAD_BYTES
+        },
+    )
+    # Added last, so it wraps the one above: its errors need a request_id as well.
     app.add_middleware(RequestContextMiddleware)
     register_exception_handlers(app)
     app.include_router(v1_router, prefix=API_V1_PREFIX)

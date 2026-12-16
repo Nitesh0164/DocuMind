@@ -5,14 +5,15 @@ Tracing is an extra: if it fails, we log that, and the user still gets the answe
 
 from collections.abc import Sequence
 from decimal import Decimal
+from typing import Any, Literal
 from uuid import UUID
 
-from langfuse import Langfuse, LangfuseGeneration, propagate_attributes
+from langfuse import Langfuse, LangfuseEmbedding, LangfuseGeneration, propagate_attributes
 from structlog.contextvars import get_contextvars
 
 from app.core.config import Settings
 from app.core.logging import get_logger
-from app.llm.base import ChatMessage, LLMProvider, LLMResult
+from app.llm.base import ChatMessage, EmbeddingResult, LLMProvider, LLMResult, PaidModel
 
 logger = get_logger(__name__)
 
@@ -31,36 +32,41 @@ def create_langfuse_client(settings: Settings) -> Langfuse | None:
 class LLMTrace:
     """The record of one call. End it with finish() or fail(). Neither raises an error."""
 
-    def __init__(self, generation: LangfuseGeneration | None, *, capture_content: bool) -> None:
+    def __init__(
+        self, generation: LangfuseGeneration | LangfuseEmbedding | None, *, capture_content: bool
+    ) -> None:
         self._generation = generation
         self._capture_content = capture_content
 
     def finish(self, result: LLMResult, cost: Decimal) -> None:
-        if self._generation is None:
-            return
         usage = result.usage
-        try:
-            self._generation.update(
-                output=result.text if self._capture_content else None,
-                metadata={"finish_reason": result.finish_reason},
-                # Langfuse adds these up, so each token may be in only one group.
-                usage_details={
-                    "input": usage.input_tokens - usage.cached_tokens - usage.cache_write_tokens,
-                    "input_cached_tokens": usage.cached_tokens,
-                    "input_cache_write_tokens": usage.cache_write_tokens,
-                    "output": usage.output_tokens,
-                },
-                cost_details={"total": float(cost)},  # only for display
-            )
-            self._generation.end()
-        except Exception as error:
-            logger.warning("llm_trace_failed", error_type=type(error).__name__)
+        self._end(
+            output=result.text if self._capture_content else None,
+            metadata={"finish_reason": result.finish_reason},
+            # Langfuse adds these up, so each token may be in only one group.
+            usage_details={
+                "input": usage.input_tokens - usage.cached_tokens - usage.cache_write_tokens,
+                "input_cached_tokens": usage.cached_tokens,
+                "input_cache_write_tokens": usage.cache_write_tokens,
+                "output": usage.output_tokens,
+            },
+            cost_details={"total": float(cost)},  # only for display
+        )
+
+    def finish_embedding(self, result: EmbeddingResult, cost: Decimal) -> None:
+        self._end(
+            usage_details={"input": result.usage.input_tokens},
+            cost_details={"total": float(cost)},
+        )
 
     def fail(self, reason: str) -> None:
+        self._end(level="ERROR", status_message=reason)
+
+    def _end(self, **details: Any) -> None:  # noqa: ANN401
         if self._generation is None:
             return
         try:
-            self._generation.update(level="ERROR", status_message=reason)
+            self._generation.update(**details)
             self._generation.end()
         except Exception as error:
             logger.warning("llm_trace_failed", error_type=type(error).__name__)
@@ -83,6 +89,38 @@ class LLMTracer:
         prompt_label: str | None,
         max_output_tokens: int,
     ) -> LLMTrace:
+        return self._start(
+            provider,
+            operation=operation,
+            user_id=user_id,
+            kind="generation",
+            metadata={"prompt": prompt_label},
+            model_parameters={"max_output_tokens": max_output_tokens},
+            input=self._readable(messages) if self._capture_content else None,
+        )
+
+    def start_embedding(
+        self, provider: PaidModel, *, texts: int, operation: str, user_id: UUID | None
+    ) -> LLMTrace:
+        """Records only how many texts there are, never their content."""
+        return self._start(
+            provider,
+            operation=operation,
+            user_id=user_id,
+            kind="embedding",
+            metadata={"texts": texts},
+        )
+
+    def _start(
+        self,
+        provider: PaidModel,
+        *,
+        operation: str,
+        user_id: UUID | None,
+        kind: Literal["generation", "embedding"],
+        metadata: dict[str, Any],
+        **details: Any,  # noqa: ANN401
+    ) -> LLMTrace:
         if self._client is None:
             return LLMTrace(None, capture_content=False)
         try:
@@ -91,13 +129,12 @@ class LLMTracer:
             ):
                 generation = self._client.start_observation(
                     name=operation,
-                    as_type="generation",
+                    as_type=kind,
                     model=provider.model,
-                    model_parameters={"max_output_tokens": max_output_tokens},
-                    input=self._readable(messages) if self._capture_content else None,
-                    metadata={
+                    **details,
+                    metadata=metadata
+                    | {
                         "provider": provider.name,
-                        "prompt": prompt_label,
                         # Finds the matching log lines.
                         "request_id": get_contextvars().get("request_id"),
                     },

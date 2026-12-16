@@ -3,21 +3,35 @@
 The test database is dropped and rebuilt on every run, so two checks come first:
 1. The address must be exactly documind_test on 127.0.0.1:5433.
 2. The server must report the name that only docker-compose.yml gives it.
-Everything a single test writes is undone when that test ends.
+Everything a single test writes is undone or deleted when that test ends.
 """
 
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
+import chromadb
 import pytest
 import pytest_asyncio
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import URL, Connection, make_url, text
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy import URL, Connection, delete, make_url, text
+from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.pool import NullPool
+
+from app.core.database import create_session_factory
+from app.models import UsageLog, User
+
+Sessions = async_sessionmaker[AsyncSession]
 
 # The Docker services as seen from the developer's machine. Not "localhost": Windows
 # tries IPv6 first and needs 2 s to give up, but arq waits only 1 s per attempt.
@@ -126,3 +140,30 @@ async def db_session(db_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
     """A database session for one test. Repository tests should ask for this."""
     async with rolled_back_session(db_engine) as session:
         yield session
+
+
+@pytest.fixture
+async def engine(test_database_url: URL) -> AsyncIterator[AsyncEngine]:
+    """A pool like the app's, for tests that really commit. Deletes everything at the end."""
+    engine = create_async_engine(test_database_url)
+    yield engine
+    async with engine.begin() as connection:
+        await connection.execute(delete(UsageLog))
+        await connection.execute(delete(User))
+    await engine.dispose()
+
+
+@pytest.fixture
+def sessions(engine: AsyncEngine) -> Sessions:
+    return create_session_factory(engine)
+
+
+@pytest.fixture
+async def collection() -> AsyncIterator[Any]:
+    """A collection for one test only. The app's own is never touched."""
+    client = await chromadb.AsyncHttpClient(host="127.0.0.1", port=8001)
+    name = f"test-{uuid4()}"
+    yield await client.get_or_create_collection(
+        name, embedding_function=None, configuration={"hnsw": {"space": "cosine"}}
+    )
+    await client.delete_collection(name)

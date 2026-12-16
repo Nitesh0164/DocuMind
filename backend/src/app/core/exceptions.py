@@ -43,14 +43,19 @@ class PermissionDeniedError(AppError):
     code = "permission_denied"
 
 
+def build_error(code: str, message: str) -> ErrorResponse:
+    """The request_id was stored by RequestContextMiddleware."""
+    return ErrorResponse(
+        code=code, message=message, request_id=str(get_contextvars().get("request_id", ""))
+    )
+
+
 def build_error_response(
     status_code: int, code: str, message: str, headers: Mapping[str, str] | None = None
 ) -> JSONResponse:
-    """Build the JSON error. The request_id was stored by RequestContextMiddleware."""
-    body = ErrorResponse(
-        code=code, message=message, request_id=str(get_contextvars().get("request_id", ""))
+    return JSONResponse(
+        build_error(code, message).model_dump(), status_code=status_code, headers=headers
     )
-    return JSONResponse(body.model_dump(), status_code=status_code, headers=headers)
 
 
 def register_exception_handlers(app: FastAPI) -> None:

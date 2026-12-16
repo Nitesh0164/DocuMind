@@ -1,0 +1,331 @@
+"""Processes a PDF: text -> chunks -> vectors in ChromaDB -> "ready" in PostgreSQL.
+
+A worker can crash or be stopped at any moment, and two can get the same document. So:
+
+1. Claim the document in PostgreSQL. Everything below is done under the ID of this claim.
+2. Read the file and split it into chunks.
+3. Buy vectors for the texts that no earlier attempt has saved, batch by batch. Each batch
+   is saved at once, so another attempt does not pay for it again.
+4. Copy the vectors that already exist into our own index.
+5. Compare our index in ChromaDB with the chunks, one by one.
+6. In one transaction: check the claim again, save the chunk rows, set "ready".
+7. Delete the indexes of earlier attempts.
+
+Until step 6 nobody can see the result, and after it nothing can change it.
+"""
+
+import asyncio
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from datetime import timedelta
+from itertools import islice
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TypeVar
+from uuid import UUID, uuid4
+
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.logging import get_logger
+from app.ingestion.limits import PdfLimits
+from app.ingestion.pdf import PdfChunk, UnreadablePdfError, extract_chunks
+from app.llm.base import LLMError, LLMUnavailableError
+from app.models import Chunk, ContentType, Document, DocumentStatus
+from app.repositories.chunk import ChunkRepository
+from app.repositories.document import DocumentRepository
+from app.services.cost_guard import DailyLimitError, TooExpensiveError
+from app.services.embeddings import EmbeddingService
+from app.services.job_queue import JobQueue
+from app.storage.base import Storage, StoredFileMissingError
+from app.vectorstore.chroma import ChromaStore, ChunkText, Index
+
+logger = get_logger(__name__)
+
+T = TypeVar("T")
+
+MAX_ATTEMPTS = 3
+# How long to wait after the first and the second failed attempt.
+RETRY_DELAYS = (timedelta(seconds=30), timedelta(minutes=2))
+# The claim lasts longer than the job, so a running job normally never loses it.
+JOB_DURATION = timedelta(minutes=5)
+CLAIM_DURATION = timedelta(minutes=6)
+BATCH_SIZE = 100  # chunks per request to OpenAI and ChromaDB
+MAX_REQUEUED = 100
+
+_LIMIT_REACHED = (
+    "Your daily limit does not cover this document. Upload it again after 00:00 UTC. "
+    "What is already done will not be charged again."
+)
+_TOO_LARGE_FOR_LIMIT = "The document is too large for your daily limit. Split it into parts."
+_NOT_AVAILABLE = "The document could not be processed. Upload it again to start a new attempt."
+_FILE_MISSING = "The stored file is missing. Upload it again."
+
+
+class RetryLaterError(Exception):
+    """The attempt failed, and the document waits for the next one."""
+
+    def __init__(self, delay: timedelta) -> None:
+        super().__init__()
+        self.delay = delay
+
+
+class _ClaimLostError(Exception):
+    """Another worker has taken over, so this one must stop without changing anything."""
+
+
+@dataclass(frozen=True)
+class _Claim:
+    id: UUID
+    owner_id: UUID
+    document_id: UUID
+    attempt: int
+
+
+def _batches(items: Sequence[T]) -> Iterator[list[T]]:
+    iterator = iter(items)
+    while batch := list(islice(iterator, BATCH_SIZE)):
+        yield batch
+
+
+class IngestionService:
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        storage: Storage,
+        embeddings: EmbeddingService,
+        vectors: ChromaStore,
+        limits: PdfLimits,
+    ) -> None:
+        self._session_factory = session_factory
+        self._storage = storage
+        self._embeddings = embeddings
+        self._vectors = vectors
+        self._limits = limits
+
+    async def requeue_waiting(self, queue: JobQueue) -> None:
+        """Queue every PDF that waits or was abandoned. Those already queued stay as they are."""
+        async with self._session_factory() as session:
+            waiting = await DocumentRepository(session).list_waiting(MAX_REQUEUED)
+        for owner_id, document_id in waiting:
+            await queue.ingest(owner_id, document_id)
+
+    async def ingest(self, owner_id: UUID, document_id: UUID) -> None:
+        """Process a document if it needs it. Raises RetryLaterError if it should run again."""
+        claimed = await self._claim(owner_id, document_id)
+        if claimed is None:
+            return
+        document, claim = claimed
+        try:
+            async with asyncio.timeout(JOB_DURATION.total_seconds()):
+                await self._process(document, claim)
+        except asyncio.CancelledError:
+            # The worker is shutting down. That is not the document's fault.
+            await asyncio.shield(
+                self._end(claim, DocumentStatus.QUEUED, message=None, attempt_counts=False)
+            )
+            raise
+        except _ClaimLostError:
+            logger.warning("claim_lost", claim_id=str(claim.id))
+        except UnreadablePdfError as error:
+            await self._fail(claim, str(error))
+        except StoredFileMissingError:
+            logger.error("stored_file_missing")
+            await self._fail(claim, _FILE_MISSING)
+        except TooExpensiveError as error:
+            await self._fail(
+                claim, _LIMIT_REACHED if error.possible_tomorrow else _TOO_LARGE_FOR_LIMIT
+            )
+        except DailyLimitError:
+            # It should fit, but other calls have reserved a part of the budget right now.
+            await self._retry_or_fail(claim, _LIMIT_REACHED)
+        except LLMError as error:
+            if isinstance(error, LLMUnavailableError):
+                await self._retry_or_fail(claim, _NOT_AVAILABLE)
+            else:  # for example a wrong key: the next attempt would fail as well
+                await self._fail(claim, _NOT_AVAILABLE)
+        except Exception as error:
+            logger.exception("ingestion_attempt_failed", error_type=type(error).__name__)
+            await self._retry_or_fail(claim, _NOT_AVAILABLE)
+
+    # --- The claim ---
+
+    async def _claim(self, owner_id: UUID, document_id: UUID) -> tuple[Document, _Claim] | None:
+        async with self._session_factory() as session:
+            repository = DocumentRepository(session)
+            row = await repository.lock(owner_id, document_id)
+            if row is None:
+                logger.warning("document_to_ingest_not_found")
+                return None
+            document, is_busy = row
+            if (
+                document.type is not ContentType.PDF
+                or document.status in (DocumentStatus.READY, DocumentStatus.FAILED)
+                or is_busy
+            ):
+                logger.info("ingestion_skipped", status=document.status)
+                return None
+            claim = _Claim(uuid4(), owner_id, document_id, document.attempts + 1)
+            await repository.claim(owner_id, document_id, claim.id, CLAIM_DURATION)
+            if claim.attempt > MAX_ATTEMPTS:
+                # The worker crashed each time, so no attempt could report its failure.
+                await repository.end_claim(
+                    owner_id,
+                    document_id,
+                    claim.id,
+                    DocumentStatus.FAILED,
+                    error_message=_NOT_AVAILABLE,
+                    attempt_counts=False,
+                )
+                await session.commit()
+                logger.error("ingestion_failed", reason="too many crashes")
+                return None
+            await session.commit()
+        logger.info("ingestion_started", attempt=claim.attempt, claim_id=str(claim.id))
+        return document, claim
+
+    async def _check_claim(self, claim: _Claim) -> None:
+        async with self._session_factory() as session:
+            if not await DocumentRepository(session).is_claimed(
+                claim.owner_id, claim.document_id, claim.id
+            ):
+                raise _ClaimLostError
+
+    async def _end(
+        self, claim: _Claim, status: DocumentStatus, *, message: str | None, attempt_counts: bool
+    ) -> bool:
+        """Give the document back. If even that fails, the claim expires by itself."""
+        try:
+            async with self._session_factory() as session:
+                changed = await DocumentRepository(session).end_claim(
+                    claim.owner_id,
+                    claim.document_id,
+                    claim.id,
+                    status,
+                    error_message=message,
+                    attempt_counts=attempt_counts,
+                )
+                await session.commit()
+        except Exception as error:
+            logger.error("claim_not_ended", error_type=type(error).__name__)
+            return False
+        return changed
+
+    async def _fail(self, claim: _Claim, message: str) -> None:
+        if await self._end(claim, DocumentStatus.FAILED, message=message, attempt_counts=True):
+            logger.warning("ingestion_failed", reason=message, attempt=claim.attempt)
+
+    async def _retry_or_fail(self, claim: _Claim, message: str) -> None:
+        if claim.attempt >= MAX_ATTEMPTS:
+            await self._fail(claim, message)
+        elif await self._end(claim, DocumentStatus.QUEUED, message=None, attempt_counts=True):
+            raise RetryLaterError(RETRY_DELAYS[claim.attempt - 1])
+
+    # --- The work ---
+
+    async def _process(self, document: Document, claim: _Claim) -> None:
+        with TemporaryDirectory(prefix="documind-") as folder:
+            path = Path(folder, "document.pdf")
+            await self._storage.load(document.storage_key, path)
+            pdf_chunks = await extract_chunks(path, self._limits)
+
+        index = Index(
+            id=claim.id,
+            owner_id=claim.owner_id,
+            document_id=claim.document_id,
+            filename=document.filename,
+            type=document.type.value,
+            embedding_model=self._embeddings.model,
+        )
+        chunks = [
+            ChunkText(position, chunk.page, chunk.text) for position, chunk in enumerate(pdf_chunks)
+        ]
+        old_indexes = await self._fill_index(index, claim, chunks, pdf_chunks)
+        if not await self._vectors.is_complete(index, chunks):
+            raise RuntimeError("The index in ChromaDB differs from the chunks")
+        await self._finish(index, claim, chunks, pdf_chunks)
+        await self._remove_old_indexes(claim, old_indexes)
+
+    async def _fill_index(
+        self,
+        index: Index,
+        claim: _Claim,
+        chunks: Sequence[ChunkText],
+        pdf_chunks: Sequence[PdfChunk],
+    ) -> frozenset[UUID]:
+        """Save all chunks with their vectors. Returns the indexes of earlier attempts."""
+        existing = await self._vectors.find_existing(
+            claim.owner_id, claim.document_id, index.embedding_model
+        )
+        # The vector to use for each text. Equal texts, such as repeated pages, share one.
+        sources = dict(existing.by_text_hash)
+        to_buy: list[ChunkText] = []
+        to_copy: list[ChunkText] = []
+        for chunk in chunks:
+            if chunk.text_hash in sources:
+                to_copy.append(chunk)
+            else:
+                sources[chunk.text_hash] = index.chunk_id(chunk.position)
+                to_buy.append(chunk)
+
+        def tokens_of(chunk: ChunkText) -> list[int]:
+            return pdf_chunks[chunk.position].tokens
+
+        if to_buy:
+            await self._embeddings.check_budget(
+                claim.owner_id, sum(len(tokens_of(chunk)) for chunk in to_buy)
+            )
+        for batch in _batches(to_buy):
+            await self._check_claim(claim)  # a worker that was replaced must not spend money
+            vectors = await self._embeddings.embed(
+                [tokens_of(chunk) for chunk in batch], user_id=claim.owner_id
+            )
+            await self._vectors.save(index, batch, vectors)
+        # Copied last: if buying fails again and again, the copies do not pile up.
+        for batch in _batches(to_copy):
+            await self._check_claim(claim)
+            wanted = {sources[chunk.text_hash] for chunk in batch}
+            found = await self._vectors.load_vectors(claim.owner_id, claim.document_id, wanted)
+            await self._vectors.save(
+                index, batch, [found[sources[chunk.text_hash]] for chunk in batch]
+            )
+        logger.info("index_filled", bought=len(to_buy), copied=len(to_copy))
+        return existing.index_ids
+
+    async def _finish(
+        self,
+        index: Index,
+        claim: _Claim,
+        chunks: Sequence[ChunkText],
+        pdf_chunks: Sequence[PdfChunk],
+    ) -> None:
+        async with self._session_factory() as session:
+            # First, because it locks the row: from here on nobody can take over.
+            if not await DocumentRepository(session).end_claim(
+                claim.owner_id, claim.document_id, claim.id, DocumentStatus.READY
+            ):
+                raise _ClaimLostError
+            await ChunkRepository(session).replace_all(
+                claim.document_id,
+                [
+                    Chunk(
+                        id=index.chunk_id(chunk.position),
+                        document_id=claim.document_id,
+                        position=chunk.position,
+                        type=ContentType.PDF,
+                        page=chunk.page,
+                        token_count=len(pdf_chunks[chunk.position].tokens),
+                    )
+                    for chunk in chunks
+                ],
+            )
+            await session.commit()
+        logger.info("ingestion_finished", chunks=len(chunks), attempt=claim.attempt)
+
+    async def _remove_old_indexes(self, claim: _Claim, old_indexes: frozenset[UUID]) -> None:
+        """The document is ready, so a problem here is only worth a line in the log."""
+        try:
+            await self._vectors.delete_indexes(
+                claim.owner_id, claim.document_id, old_indexes - {claim.id}
+            )
+        except Exception as error:
+            logger.warning("old_indexes_remain", error_type=type(error).__name__)

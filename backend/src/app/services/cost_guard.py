@@ -22,7 +22,7 @@ from structlog.contextvars import get_contextvars
 
 from app.core.exceptions import AppError
 from app.core.logging import get_logger
-from app.llm.base import LLMProvider
+from app.llm.base import LLMError, PaidModel
 from app.llm.pricing import Charge
 from app.models import UsageLog
 from app.repositories.usage import UsageRepository
@@ -45,6 +45,14 @@ class DailyLimitError(AppError):
         self.headers = {"Retry-After": str(seconds_until_tomorrow(datetime.now(UTC)))}
 
 
+class TooExpensiveError(Exception):
+    """The work costs more than the user may still spend. Nothing was reserved or spent."""
+
+    def __init__(self, *, possible_tomorrow: bool) -> None:
+        super().__init__()
+        self.possible_tomorrow = possible_tomorrow
+
+
 class CostGuard:
     def __init__(
         self, session_factory: async_sessionmaker[AsyncSession], daily_limit: Decimal
@@ -53,7 +61,7 @@ class CostGuard:
         self._daily_limit = daily_limit
 
     async def reserve(
-        self, provider: LLMProvider, highest: Charge, *, operation: str, user_id: UUID | None
+        self, provider: PaidModel, highest: Charge, *, operation: str, user_id: UUID | None
     ) -> UUID:
         """Save the highest possible cost, or raise DailyLimitError.
 
@@ -89,6 +97,39 @@ class CostGuard:
             await repository.add(usage)
             await session.commit()
         return usage.id
+
+    async def check_total(self, user_id: UUID, cost: Decimal) -> None:
+        """Raise TooExpensiveError if work with several calls cannot fit into today's budget.
+
+        This only avoids starting in vain. It reserves nothing, so each call must still use
+        reserve(). Amounts that are reserved by other calls are ignored here, because most
+        of that money comes back within seconds.
+        """
+        if cost > self._daily_limit:
+            raise TooExpensiveError(possible_tomorrow=False)
+        async with self._session_factory() as session:
+            spent = await UsageRepository(session).cost_today(user_id, with_estimates=False)
+        if spent + cost > self._daily_limit:
+            raise TooExpensiveError(possible_tomorrow=True)
+
+    async def settle_failed(
+        self, reservation: UUID, error: BaseException, highest: Charge, latency_ms: int
+    ) -> None:
+        """Keep the highest cost of every attempt that may be billed, although all failed.
+
+        `highest` is for one attempt. After an unknown error or a cancellation we do not
+        know what was billed, so the whole reservation stays.
+        """
+        if isinstance(error, LLMError):
+            if error.uncertain_attempts == 0:
+                await self.release(reservation)
+            else:
+                await self.settle(
+                    reservation,
+                    highest.times(error.uncertain_attempts),
+                    latency_ms,
+                    is_estimate=True,
+                )
 
     async def settle(
         self, reservation: UUID, charge: Charge, latency_ms: int, *, is_estimate: bool

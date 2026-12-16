@@ -9,10 +9,20 @@ ENV UV_PYTHON_DOWNLOADS=never \
     PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH"
 
-# Run as a normal user. It owns /app so Compose Watch can update files there.
-RUN useradd --create-home app && mkdir /app && chown app:app /app
+# ffprobe, which is part of ffmpeg, checks uploaded videos.
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+# Run as a normal user. It owns /app so Compose Watch can update files there. A new Docker
+# volume takes over the owner of the folder it is mounted on, hence /app/uploads.
+RUN useradd --create-home app && mkdir -p /app/uploads && chown -R app:app /app
 USER app
 WORKDIR /app
+
+# Compile packages now. The program that reads PDFs starts anew for each file and must not
+# lose time with that.
+ENV UV_COMPILE_BYTECODE=1
 
 # Dependencies first: Docker reuses this slow layer until the lockfile changes.
 COPY --chown=app:app pyproject.toml uv.lock README.md ./

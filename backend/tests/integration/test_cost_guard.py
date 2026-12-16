@@ -1,7 +1,6 @@
 """The daily limit and usage rows with the real test database. OpenAI is a fake."""
 
 import asyncio
-from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from itertools import islice
@@ -10,17 +9,11 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import URL, delete, select, text
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import (
-    AsyncEngine,
-    AsyncSession,
-    async_sessionmaker,
-    create_async_engine,
-)
+from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
-from app.core.database import create_session_factory
 from app.llm.base import ChatMessage, LLMError
 from app.llm.pricing import PRICES, charge_for, highest_usage
 from app.llm.tracing import LLMTracer
@@ -30,7 +23,7 @@ from app.repositories.usage import UsageRepository
 from app.services.cost_guard import CostGuard, DailyLimitError
 from app.services.llm import LLMService
 from tests.conftest import ReadLogs
-from tests.integration.conftest import migrate
+from tests.integration.conftest import Sessions, migrate
 from tests.llm_fakes import ANSWER, FakeOpenAI, answer, error
 
 pytestmark = pytest.mark.integration
@@ -41,24 +34,6 @@ RESERVED = HIGHEST.times(3)  # one call can take three attempts
 SMALL_USAGE = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 SMALL_COST = Decimal("0.0000035")
 PLENTY = Decimal(1)
-
-Sessions = async_sessionmaker[AsyncSession]
-
-
-@pytest.fixture
-async def engine(test_database_url: URL) -> AsyncIterator[AsyncEngine]:
-    """A pool like the app's. These tests really commit, so they clean up afterwards."""
-    engine = create_async_engine(test_database_url)
-    yield engine
-    async with engine.begin() as connection:
-        await connection.execute(delete(UsageLog))
-        await connection.execute(delete(User))
-    await engine.dispose()
-
-
-@pytest.fixture
-def sessions(engine: AsyncEngine) -> Sessions:
-    return create_session_factory(engine)
 
 
 @pytest.fixture

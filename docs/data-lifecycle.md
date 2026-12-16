@@ -1,6 +1,8 @@
 # Data lifecycle: what must be cleaned up when something is deleted
 
-**Status: a requirement for later phases. Nothing here is built yet.**
+**Status: a requirement for later phases. Nobody can delete a document or user yet.** Two
+small parts exist: the `delete` method of the storage, used when an upload fails (Phase 3.1),
+and the owner and document ID on every vector (Phase 3.2).
 
 One document is stored in three places. PostgreSQL can only clean up the first.
 
@@ -51,7 +53,8 @@ One document is stored in three places. PostgreSQL can only clean up the first.
 totals remain correct.
 
 **Good to know:** deleting only a *document* keeps the citations in old answers
-(`messages.sources`), which can include its file name. They go when the chat or the user
+(`messages.sources`): file name, page and IDs, but no text of the passage. The answer itself
+can still repeat what the document said. They go when the chat or the user
 is deleted.
 
 ## Safety net
@@ -64,15 +67,18 @@ still be running.
 
 | Phase | Work |
 |---|---|
-| 3.1 | `delete` in the storage interface, and a way to mark a document as being deleted. A new `status` value needs a migration, because the database allows only the current four |
-| 3.2 | `doc_id` and `owner_id` on every vector, the document clean-up job, and the check in the ingestion job |
-| 3.3 | Search ignores vectors whose document is missing or being deleted |
+| 3.1 | Done: `delete` in the storage interface |
+| Not decided | A way to mark a document as being deleted, and the delete routes. Postponed on 2026-12-16. Needs a migration: a new column, or a new `status` value, because the database allows only the current four |
+| 3.2 | Done: `doc_id` and `owner_id` on every vector. The ingestion job stops if its document is gone, and it removes the vectors of its own earlier attempts |
+| Not decided | The document clean-up job. Not built in 3.2, as decided on 2026-12-16. It must also delete vectors of unfinished attempts, so it has to filter by `doc_id` and `owner_id`, not by the IDs in `chunks` |
+| 3.3 | Done: search accepts only vectors whose ID is in `chunks` and whose document is `ready`. This also excludes unfinished and replaced attempts. Once documents can be marked as being deleted, `list_ready_indexes` and `find_ready` must leave them out |
 | 6.1, 6.2 | Thumbnails, video frames and audio belong to the document and go with it |
 | 9.1 | Remove cached answers of deleted users and documents |
 | 9.2 | User deletion, and the safety-net job |
 
-**Not in PLAN.md yet:** no phase lists deleting documents or users. This has to be added
-to the plan, at the latest before Phase 3.1.
+**Not in PLAN.md yet:** no phase lists deleting documents or users. It was
+decided on 2026-12-16 to leave the plan as it is for now. It has to be settled before the
+app has real users.
 
 ## Tests these phases need
 
