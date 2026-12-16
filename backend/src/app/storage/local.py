@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from app.core.logging import get_logger
 from app.core.threads import run_in_thread
-from app.storage.base import StorageError
+from app.storage.base import StorageError, StoredFileMissingError
 
 logger = get_logger(__name__)
 
@@ -22,6 +22,12 @@ class LocalStorage:
 
     async def save(self, key: str, source: Path) -> None:
         await run_in_thread(self._save, key, source)
+
+    async def load(self, key: str, target: Path) -> None:
+        await run_in_thread(self._load, key, target)
+
+    async def exists(self, key: str) -> bool:
+        return await run_in_thread(lambda: self._locate(key).is_file())
 
     async def delete(self, key: str) -> None:
         await run_in_thread(self._delete, key)
@@ -69,6 +75,18 @@ class LocalStorage:
         except BaseException:
             partial.unlink(missing_ok=True)
             raise
+
+    def _load(self, key: str, target: Path) -> None:
+        try:
+            path = self._locate(key)
+            if path.is_symlink():  # we never create links
+                raise StorageError
+            shutil.copyfile(path, target)
+        except FileNotFoundError:
+            raise StoredFileMissingError from None
+        except OSError as error:
+            logger.error("storage_failed", storage_key=key, error_type=type(error).__name__)
+            raise StorageError from None
 
     def _delete(self, key: str) -> None:
         try:

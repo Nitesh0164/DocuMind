@@ -43,7 +43,7 @@ the working rules are in `CLAUDE.md`.
 ### Phase 3 — Ingestion + RAG
 
 - [x] 3.1 Upload API + storage interface
-- [ ] 3.2 arq ingestion job: PDF to chunks to embeddings to ChromaDB
+- [x] 3.2 arq ingestion job: PDF to chunks to embeddings to ChromaDB
 - [ ] 3.3 Retrieval + cited, streaming chat
 
 ### Phase 4 — Evals
@@ -1002,3 +1002,159 @@ Nothing is processed yet; that comes in Phase 3.2.
   `ffprobe` is started with the normal `subprocess` module, in a thread.
 - **The first Docker build took 13 minutes** because ffmpeg needs many packages and the
   download was slow. Later builds reuse that layer.
+
+## 2026-12-16 — Phase 3.2: PDF ingestion job
+
+**Built:** The worker now processes uploaded PDFs. It reads the text, splits it into chunks,
+buys an embedding for each one and saves them in ChromaDB. Then the document is `ready`, or
+`failed` with a reason that the user can understand. Crashes, restarts and double jobs are
+handled.
+
+**Files:**
+- New in `backend/src/app/`: `ingestion/` (`extract.py`, `pdf.py`, `limits.py`),
+  `vectorstore/chroma.py`, `llm/openai_embeddings.py`, `repositories/chunk.py`,
+  `services/embeddings.py`, `services/ingestion.py`, `services/job_queue.py`
+- Migration `20261216_1800_add_document_claims.py`: `attempts`, `claim_id` and
+  `claimed_until` in `documents`
+- New tests: `test_extract.py`, `test_pdf.py`, `test_embeddings.py`,
+  `test_vector_store.py`, `test_job_queue.py`, and in `tests/integration/`:
+  `ingestion_world.py`, `test_ingestion.py`, `test_job_queue.py`
+- Changed: `worker.py`, `services/documents.py`, `services/cost_guard.py`, `services/llm.py`,
+  `repositories/document.py`, `repositories/usage.py`, `models/document.py`, `llm/` (shared
+  retries, prices, tracing), `storage/`, `core/config.py`, `core/redis.py`,
+  `api/dependencies.py`, `docker-compose.yml`, `Dockerfile`, `Makefile`, `.env.example`,
+  `docs/data-lifecycle.md`, and the test fixtures
+- New packages: `pymupdf`, `llama-index-core`, `tiktoken`, `chromadb-client`
+
+**How it works:**
+1. The upload saves the document and puts a job into Redis. If Redis is down, nothing is
+   lost: every minute the worker asks PostgreSQL which PDFs are waiting.
+2. The worker *claims* the document: it writes a new random ID and an end time into the row.
+   Only one worker can do that.
+3. A separate program reads the PDF and splits each page into chunks of at most 512 tokens,
+   with an overlap of 64.
+4. The worker asks if the budget can cover the document. Then it buys embeddings in batches
+   of 100. Each batch reserves its highest cost first and is saved right away.
+5. It reads everything back from ChromaDB and compares IDs, texts and metadata with the
+   chunks.
+6. In one transaction it checks the claim again, saves the rows in `chunks` and sets `ready`.
+7. It deletes the vectors of its earlier attempts.
+
+**Key concepts:**
+- **Embedding:** a list of 1536 numbers that describes the meaning of a text. Similar texts
+  get similar numbers, so we can search by meaning.
+- **Chunking with overlap:** a whole document is too long and too mixed for one embedding.
+  The overlap keeps a sentence at a border understandable.
+- **Idempotent:** running a job twice gives the same result as running it once. Queues can
+  deliver a job twice, so this is a must.
+- **Claim with an end time (lease):** if a worker dies, its claim expires and another one may
+  continue.
+- **Fencing:** an expired worker may still be alive and write later. Here each attempt writes
+  under its own index ID, so it cannot touch the vectors of anyone else.
+- **Source of truth:** PostgreSQL decides what counts. Redis only carries messages, and
+  ChromaDB only holds vectors.
+
+**Decisions:**
+- **An index ID for each attempt**, instead of fixed chunk IDs per document. With fixed IDs,
+  a late worker could overwrite valid vectors, because ChromaDB cannot check a condition
+  while it writes.
+- **Attempts are counted in PostgreSQL, not by arq.** arq gives up silently after too many
+  tries, and the document would stay `processing` forever.
+- **PDFs are read in a program of their own**, with limits for memory (1 GB), time (60 s),
+  text (5 MB) and output (32 MB). A hostile file can only end that program.
+- **A damaged PDF is refused, even if the library can repair it.** It cannot know what got
+  lost. The alternative, a warning, would give wrong answers later without anyone noticing.
+- **Paid embeddings are reused only for the same owner, document, text and model.** Sharing
+  them between users would be cheaper, but one user could find out what others have.
+- **Trying again means uploading the same file again.** So we need no new route.
+- **PyMuPDF** is fast and reports damage. Its licence is AGPL or commercial: a closed product
+  would need the paid one.
+
+**Known limits:**
+- **Phase 3.3 must only accept vectors whose ID is in `chunks`.** An expired worker can leave
+  vectors behind. They are invisible as long as the search checks this.
+- If other jobs of the same user have reserved the rest of the budget, a batch waits and
+  tries again, up to three attempts. After that the document fails with the limit message.
+- Scanned pages have no text. If only some pages are scanned, the document becomes `ready`
+  and only the log shows `pages_without_text`.
+- After a crash it takes up to about seven minutes until the document continues, because the
+  claim has to expire first.
+- With `make dev`, the API saves files in `uploads/` on your PC, which the worker in Docker cannot
+  see. Use `make up` to test ingestion.
+- If the ChromaDB volume is lost, documents stay `ready` without vectors. Nothing repairs it.
+- Phase 10.3 needs a private ChromaDB service on Render.
+- Images and videos stay `queued` until Phase 6. Documents and users cannot be deleted yet.
+
+**Commands:**
+- `make up`, then `make migrate`.
+- `make infra` now starts ChromaDB too. `make test-all` needs it.
+- `MAX_PDF_PAGES` and `CHROMA_URL` in `.env` change the settings.
+
+**Verified:**
+- 803 tests pass: 624 unit and 179 integration. Coverage is 82% for `make test` and 97% for
+  `make test-all`. `make lint` reports nothing.
+- Two more tests run only on Linux: the memory limit of the PDF program, and refusing a file
+  that is a link. Both pass in the worker's own Docker image.
+- 43 protections were removed on purpose, one at a time. At first, no test noticed 7 of them.
+  After adding and correcting tests, a test fails for each one. The app code did not have to
+  change for this.
+- On the real Docker stack, with a fake OpenAI server:
+  - A 12-page PDF was ready after 5.5 seconds. Rows and vectors were identical.
+  - The same file again returned the same document and bought nothing.
+  - A cut-off PDF, one without text and one with a password failed with a clear reason.
+  - The worker was restarted during a job, and OpenAI, ChromaDB and Redis were stopped in
+    turn. Every document became `ready` by itself.
+  - The worker process was killed. Docker restarted it, and the document was ready 345
+    seconds later, after its claim had expired.
+  - ChromaDB could not be reached through the network address of the PC.
+- **An unplanned test:** the laptop fell asleep during a job. The claim expired, a second
+  attempt started, and then the first one woke up. It noticed `claim_lost` and changed
+  nothing.
+- All test users, files, vectors and fake costs were removed. The development database has the
+  same number of rows as before.
+- No paid call was made during these checks.
+- **Checked by hand** on the Docker stack, with the real OpenAI key and two test users. All of
+  these passed:
+  - Real embeddings: a PDF with two pages became `ready`.
+  - Costs: each of the two users was charged for 18 tokens, $0.00000036, as a final amount and
+    not as an estimate.
+  - PostgreSQL and ChromaDB: both hold the same chunks under the same IDs.
+  - Duplicates: the same file again returned the same document. The other user got their own.
+  - Failed documents: a damaged PDF failed with a clear reason, and uploading it again started
+    a new attempt.
+  - Afterwards the two test users, their documents, files and vectors were removed. The two
+    usage rows stay, because that money was really spent.
+
+**Interview Q&A:**
+1. *How do you make a background job safe to run twice?* A worker claims the document in
+   PostgreSQL first, under a row lock. Every attempt writes under its own ID, and one
+   transaction at the end decides which attempt counts. Running it again finds the document
+   `ready` and stops.
+2. *PostgreSQL and ChromaDB share no transaction. How do you keep them consistent?* We write
+   to ChromaDB first, read it back and compare everything. Only then do we commit in
+   PostgreSQL. If we crash in between, there are unused vectors, but never a `ready` document
+   without its vectors.
+3. *A worker hangs, its claim expires, another one finishes, and then the first one
+   continues. What happens?* It can only write under its own index ID, so the valid vectors
+   are safe. Before each purchase and in the last transaction it checks its claim, finds that
+   it is lost, and stops.
+
+**Gotchas:**
+- **A damaged page gave no error at all.** PyMuPDF returned 32 characters instead of 980 and
+  said that the file was fine. Only its list of warnings showed the problem.
+- **Killing the PDF program could hang forever**, because its output was still in the pipe.
+  `communicate()` reads the rest; `wait()` does not.
+- **The document failed one attempt too early.** After the UPDATE, SQLAlchemy had already
+  refreshed `attempts` on the object, so we compared the new number instead of the old one.
+- **arq refuses a job ID while an old result exists**, by default for one hour. With
+  `keep_result = 0`, a document can be queued again at once.
+- **arq logs a `KeyError` if the same job runs twice in one worker.** We saw it after the
+  laptop had slept. It is harmless here, because PostgreSQL knows the real state.
+- **A failed `assert` inside a job looked like success.** The job catches every error and tries
+  again later, and that was what the test expected. So one test case had never worked. Now
+  the results are collected, and checked outside the job.
+- **Tests without Docker have their own coverage limit.** Most of the new code was only tested
+  with real databases, so `make test` fell to 79%. Unit tests with a fake collection now
+  also check that every ChromaDB request names the owner.
+- **The first PDF took 34 seconds**, because Python had to compile the libraries. The Docker
+  image now does that when it is built.

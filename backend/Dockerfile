@@ -20,6 +20,10 @@ RUN useradd --create-home app && mkdir -p /app/uploads && chown -R app:app /app
 USER app
 WORKDIR /app
 
+# Compile packages now. The program that reads PDFs starts anew for each file and must not
+# lose time with that.
+ENV UV_COMPILE_BYTECODE=1
+
 # Dependencies first: Docker reuses this slow layer until the lockfile changes.
 COPY --chown=app:app pyproject.toml uv.lock README.md ./
 RUN uv sync --locked --no-dev --no-install-project --no-cache

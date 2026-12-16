@@ -16,6 +16,7 @@ from app.repositories.user import UserRepository
 from app.services.auth import AuthService
 from app.services.documents import DocumentService
 from app.services.health import HealthService
+from app.services.job_queue import JobQueue
 
 # request.app.state is filled once, in the lifespan in app/main.py.
 
@@ -37,7 +38,9 @@ def get_auth_service(session: Annotated[AsyncSession, Depends(get_session)]) -> 
 
 def get_document_service(request: Request) -> DocumentService:
     state = request.app.state
-    return DocumentService(state.session_factory, state.storage, get_settings())
+    return DocumentService(
+        state.session_factory, state.storage, JobQueue(state.redis), get_settings()
+    )
 
 
 HealthServiceDep = Annotated[HealthService, Depends(get_health_service)]

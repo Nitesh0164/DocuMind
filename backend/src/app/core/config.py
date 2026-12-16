@@ -35,6 +35,7 @@ _EXAMPLE_OPENAI_KEY = "sk-..."
 # The models we may use. Each one needs a price in app/llm/pricing.py, because the budget
 # is small and an unknown price would hide what we spend. Others are refused at startup.
 OpenAIModel = Literal["gpt-6-luna", "gpt-4o-mini"]
+OpenAIEmbeddingModel = Literal["text-embedding-3-small"]
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
@@ -82,6 +83,10 @@ class Settings(BaseSettings):
     upload_dir: Path = Path("uploads")
     max_upload_mb: PositiveInt = 20
     max_video_seconds: PositiveInt = 180
+    max_pdf_pages: PositiveInt = 500
+
+    # The vector database. It has no login, so it must never be reachable from outside.
+    chroma_url: HttpUrl = HttpUrl("http://127.0.0.1:8001")
 
     log_level: LogLevel = "INFO"
 

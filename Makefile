@@ -18,7 +18,7 @@ help:
 	@echo make lint     - run linters, format check, type checks and frontend build
 	@echo make migrate  - apply database migrations
 	@echo make migration name=add_something - draft a migration from model changes
-	@echo make infra    - start only Postgres and Redis, for use with make dev
+	@echo make infra    - start only Postgres, Redis and ChromaDB, for use with make dev
 	@echo make up       - build and start the full Docker stack
 	@echo make watch    - start the full stack and copy code changes into it
 	@echo make down     - stop the Docker stack and keep its data
@@ -70,7 +70,7 @@ migration:
 
 # --wait returns only when the containers are healthy, or fails if one is not.
 infra:
-	docker compose up --detach --wait postgres redis
+	docker compose up --detach --wait postgres redis chroma
 
 up:
 	docker compose up --build --detach --wait

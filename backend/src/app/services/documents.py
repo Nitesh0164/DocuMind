@@ -24,6 +24,7 @@ from app.core.threads import run_in_thread
 from app.models import ContentType, Document, DocumentStatus
 from app.repositories.document import DocumentRepository, DuplicateDocumentError
 from app.services.file_validation import HEAD_BYTES, check_format, check_video, clean_filename
+from app.services.job_queue import JobQueue
 from app.storage.base import Storage, StorageError
 
 logger = get_logger(__name__)
@@ -80,12 +81,14 @@ class DocumentService:
         self,
         session_factory: async_sessionmaker[AsyncSession],
         storage: Storage,
+        queue: JobQueue,
         settings: Settings,
     ) -> None:
         # Not one session for the whole request: an upload takes long, and it would keep a
         # database connection all the time.
         self._session_factory = session_factory
         self._storage = storage
+        self._queue = queue
         self._max_bytes = settings.max_upload_bytes
         self._max_video_seconds = settings.max_video_seconds
 
@@ -103,7 +106,11 @@ class DocumentService:
     async def upload(
         self, owner_id: UUID, raw_filename: str, source: BinaryIO
     ) -> tuple[Document, bool]:
-        """Check and save a file. Returns the document, and False if it already existed."""
+        """Check and save a file, and have it processed.
+
+        Returns the document, and False if it already existed. If that one has failed, it is
+        processed again.
+        """
         filename = clean_filename(raw_filename)
         # Removed at the end of the block, also after an error or a cancellation.
         with TemporaryDirectory(prefix="documind-") as folder:
@@ -114,7 +121,7 @@ class DocumentService:
 
             existing = await self._find_by_hash(owner_id, file.sha256)
             if existing is not None:
-                return existing, False
+                return await self._restart_if_failed(existing, file.path), False
 
             document_id = uuid4()
             document = Document(
@@ -129,7 +136,30 @@ class DocumentService:
                 status=DocumentStatus.QUEUED,
             )
             await self._save_file(document, file.path)
-        return await self._save_row(document)
+        saved, is_new = await self._save_row(document)
+        if is_new:
+            await self._start_processing(saved)
+        return saved, is_new
+
+    async def _start_processing(self, document: Document) -> None:
+        if document.type is ContentType.PDF:  # the others follow in Phase 6
+            await self._queue.ingest(document.owner_id, document.id)
+
+    async def _restart_if_failed(self, document: Document, path: Path) -> Document:
+        if document.status is not DocumentStatus.FAILED:
+            return document
+        # Without this, a document whose file got lost could never be repaired.
+        if not await self._storage.exists(document.storage_key):
+            await self._storage.save(document.storage_key, path)
+        async with self._session_factory() as session:
+            restarted = await DocumentRepository(session).restart_failed(
+                document.owner_id, document.id
+            )
+            await session.commit()
+        if restarted:
+            logger.info("document_restarted", document_id=str(document.id))
+            await self._start_processing(document)
+        return await self.get(document.owner_id, document.id)
 
     async def _find_by_hash(self, owner_id: UUID, file_hash: str) -> Document | None:
         async with self._session_factory() as session:

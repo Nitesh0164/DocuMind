@@ -1,0 +1,226 @@
+"""The only code that talks to ChromaDB.
+
+ChromaDB does not know our users. So every method needs the owner's ID, and adds it to the
+filter or to the saved data itself.
+
+ChromaDB also cannot check a condition while it writes, so a worker whose claim has expired
+could overwrite newer data. Therefore each attempt writes under an index ID of its own, which
+is the ID of its claim. PostgreSQL decides which index counts: documents.claim_id.
+"""
+
+import asyncio
+import hashlib
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Literal
+from uuid import UUID, uuid5
+
+import chromadb
+import httpx
+from chromadb.api import AsyncClientAPI
+from chromadb.api.models.AsyncCollection import AsyncCollection
+from chromadb.api.types import Where
+from chromadb.config import Settings as ChromaSettings
+from chromadb.errors import ChromaError
+from pydantic import HttpUrl
+
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
+
+_TIMEOUT_SECONDS = 30  # ChromaDB's own client would wait forever
+
+
+class VectorStoreError(Exception):
+    """ChromaDB could not be reached, or gave an answer that we did not expect."""
+
+
+@dataclass(frozen=True)
+class Index:
+    """All vectors that one attempt writes for one document."""
+
+    id: UUID
+    owner_id: UUID
+    document_id: UUID
+    filename: str
+    type: str
+    embedding_model: str
+
+    def chunk_id(self, position: int) -> UUID:
+        """Always the same for a position, so writing twice changes nothing."""
+        return uuid5(self.id, str(position))
+
+
+@dataclass(frozen=True)
+class ChunkText:
+    position: int  # 0, 1, 2... within the document
+    page: int
+    text: str = field(repr=False)
+
+    @property
+    def text_hash(self) -> str:
+        return hashlib.sha256(self.text.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class ExistingVectors:
+    """What earlier attempts have saved for a document."""
+
+    by_text_hash: dict[str, UUID]  # vectors of the wanted model
+    index_ids: frozenset[UUID]  # of any model
+
+
+def collection_name(model: str) -> str:
+    """One collection per model: vectors of different models cannot be compared."""
+    return f"chunks-{model}"
+
+
+def _metadata(index: Index, chunk: ChunkText) -> dict[str, str | int]:
+    return {
+        "owner_id": str(index.owner_id),
+        "doc_id": str(index.document_id),
+        "index_id": str(index.id),
+        "filename": index.filename,
+        "type": index.type,
+        "page": chunk.page,
+        "position": chunk.position,
+        "text_hash": chunk.text_hash,
+        "embedding_model": index.embedding_model,
+    }
+
+
+def _belongs_to(owner_id: UUID, document_id: UUID) -> list[Where]:
+    return [{"owner_id": str(owner_id)}, {"doc_id": str(document_id)}]
+
+
+class ChromaStore:
+    def __init__(self, url: HttpUrl, name: str) -> None:
+        self._url = url
+        self._name = name
+        self._client: AsyncClientAPI | None = None
+        self._collection: AsyncCollection | None = None
+        self._lock = asyncio.Lock()
+
+    @asynccontextmanager
+    async def _connected(self) -> AsyncIterator[AsyncCollection]:
+        """Limit the time, and turn all errors into one. Their messages can quote documents."""
+        try:
+            async with asyncio.timeout(_TIMEOUT_SECONDS):
+                yield await self._get_collection()
+        except (ChromaError, httpx.HTTPError, OSError, TimeoutError, ValueError) as error:
+            self._collection = None  # look it up again next time, in case it is gone
+            logger.warning("vector_store_failed", error_type=type(error).__name__)
+            raise VectorStoreError from None
+
+    async def _get_collection(self) -> AsyncCollection:
+        """Connect on first use, so the worker can start before ChromaDB."""
+        async with self._lock:
+            if self._client is None:
+                self._client = await chromadb.AsyncHttpClient(
+                    host=self._url.host or "",
+                    port=self._url.port or 8000,
+                    ssl=self._url.scheme == "https",
+                    settings=ChromaSettings(anonymized_telemetry=False),
+                )
+            if self._collection is None:
+                self._collection = await self._client.get_or_create_collection(
+                    self._name,
+                    embedding_function=None,  # we bring our own vectors
+                    configuration={"hnsw": {"space": "cosine"}},
+                )
+            return self._collection
+
+    async def find_existing(self, owner_id: UUID, document_id: UUID, model: str) -> ExistingVectors:
+        async with self._connected() as collection:
+            found = await collection.get(
+                where={"$and": _belongs_to(owner_id, document_id)}, include=["metadatas"]
+            )
+        by_text_hash: dict[str, UUID] = {}
+        index_ids = set()
+        for vector_id, metadata in zip(found["ids"], found["metadatas"] or [], strict=True):
+            index_ids.add(UUID(str(metadata["index_id"])))
+            if metadata["embedding_model"] == model:
+                by_text_hash[str(metadata["text_hash"])] = UUID(vector_id)
+        return ExistingVectors(by_text_hash, frozenset(index_ids))
+
+    async def load_vectors(
+        self, owner_id: UUID, document_id: UUID, ids: Collection[UUID]
+    ) -> dict[UUID, list[float]]:
+        async with self._connected() as collection:
+            found = await collection.get(
+                ids=[str(vector_id) for vector_id in ids],
+                where={"$and": _belongs_to(owner_id, document_id)},
+                include=["embeddings"],
+            )
+        embeddings = found["embeddings"]
+        vectors = {
+            UUID(vector_id): [float(number) for number in embedding]
+            for vector_id, embedding in zip(
+                found["ids"], embeddings if embeddings is not None else [], strict=True
+            )
+        }
+        if vectors.keys() != set(ids):
+            logger.warning("vectors_missing", expected=len(ids), found=len(vectors))
+            raise VectorStoreError
+        return vectors
+
+    async def save(
+        self, index: Index, chunks: Sequence[ChunkText], vectors: Sequence[Sequence[float]]
+    ) -> None:
+        embeddings: list[Sequence[float] | Sequence[int]] = list(vectors)
+        async with self._connected() as collection:
+            await collection.upsert(
+                ids=[str(index.chunk_id(chunk.position)) for chunk in chunks],
+                embeddings=embeddings,
+                documents=[chunk.text for chunk in chunks],
+                metadatas=[_metadata(index, chunk) for chunk in chunks],
+            )
+
+    async def is_complete(self, index: Index, chunks: Sequence[ChunkText]) -> bool:
+        """Does the index hold exactly these chunks: same IDs, texts and metadata?"""
+        async with self._connected() as collection:
+            found = await collection.get(
+                where={
+                    "$and": [
+                        *_belongs_to(index.owner_id, index.document_id),
+                        {"index_id": str(index.id)},
+                    ]
+                },
+                include=["metadatas", "documents"],
+            )
+        actual: dict[str, tuple[str, Mapping[str, object]]] = {
+            vector_id: (text, dict(metadata))
+            for vector_id, text, metadata in zip(
+                found["ids"], found["documents"] or [], found["metadatas"] or [], strict=True
+            )
+        }
+        expected = {
+            str(index.chunk_id(chunk.position)): (chunk.text, _metadata(index, chunk))
+            for chunk in chunks
+        }
+        if actual != expected:
+            logger.warning("index_incomplete", expected=len(expected), found=len(actual))
+        return actual == expected
+
+    async def delete_indexes(
+        self, owner_id: UUID, document_id: UUID, index_ids: Collection[UUID]
+    ) -> None:
+        """Delete exactly these indexes of a document, never "all except mine".
+
+        An index that a newer attempt has created in the meantime is not in the list, so it
+        is safe.
+        """
+        if not index_ids:
+            return
+        ids: list[str | int | float | bool] = [str(index_id) for index_id in index_ids]
+        listed: dict[Literal["$in", "$nin"], list[str | int | float | bool]] = {"$in": ids}
+        async with self._connected() as collection:
+            await collection.delete(
+                where={
+                    "$and": [
+                        *_belongs_to(owner_id, document_id),
+                        {"index_id": listed},
+                    ]
+                }
+            )

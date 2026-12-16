@@ -1,6 +1,7 @@
 """A fake OpenAI server. The real SDK runs, but nothing leaves this machine."""
 
 import asyncio
+import hashlib
 import json
 from collections.abc import Callable
 from typing import Any
@@ -10,6 +11,7 @@ from openai import AsyncOpenAI
 from tenacity import wait_none
 
 from app.core.config import OpenAIModel
+from app.llm.openai_embeddings import DIMENSIONS, OpenAIEmbeddings
 from app.llm.openai_provider import OpenAIProvider
 
 API_KEY = "sk-fake-key-1234"
@@ -77,3 +79,51 @@ class FakeOpenAI:
 
     def provider(self, model: OpenAIModel = "gpt-6-luna") -> OpenAIProvider:
         return OpenAIProvider(self.client, model, wait=wait_none())
+
+
+def fake_vector(tokens: list[int]) -> list[float]:
+    """Equal texts get equal vectors, different ones almost always different."""
+    digest = hashlib.sha256(json.dumps(tokens).encode()).digest()
+    vector = [0.0] * DIMENSIONS
+    for place in range(8):
+        vector[int.from_bytes(digest[place * 2 : place * 2 + 2], "big") % DIMENSIONS] = 0.5
+    return vector
+
+
+class FakeEmbeddings(FakeOpenAI):
+    """Answers every request for embeddings. Put problems into `problems` to fail first."""
+
+    def __init__(self, *problems: Reply) -> None:
+        super().__init__()
+        self.problems = list(problems)
+        self.bought: list[list[int]] = []  # every text that was answered
+
+    async def _handle(self, request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        self.requests.append(body)
+        self.arrived.release()
+        await self.may_answer.wait()
+        if self.problems:
+            problem = self.problems.pop(0)
+            if isinstance(problem, Exception):
+                raise problem
+            return problem
+        texts: list[list[int]] = body["input"]
+        self.bought += texts
+        return httpx2.Response(200, json=embedding_answer(texts))
+
+    def embeddings(self) -> OpenAIEmbeddings:
+        return OpenAIEmbeddings(self.client, wait=wait_none())
+
+
+def embedding_answer(texts: list[list[int]]) -> dict[str, Any]:
+    tokens = sum(len(text) for text in texts)
+    return {
+        "object": "list",
+        "model": "text-embedding-3-small",
+        "data": [
+            {"object": "embedding", "index": index, "embedding": fake_vector(text)}
+            for index, text in enumerate(texts)
+        ],
+        "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+    }

@@ -1,6 +1,8 @@
 """Small files for upload tests."""
 
 import os
+from collections.abc import Sequence
+from importlib import import_module
 from pathlib import Path
 
 PDF = b"%PDF-1.7\n%small test file\n%%EOF\n"
@@ -22,3 +24,13 @@ def link_folder(link: Path, target: Path) -> None:
 
 def all_files(folder: Path) -> list[Path]:
     return [path for path in folder.rglob("*") if path.is_file()]
+
+
+def make_pdf(pages: Sequence[str], **options: object) -> bytes:
+    """A real PDF with one text per page."""
+    pymupdf = import_module("pymupdf")  # it has no types
+    with pymupdf.open() as document:
+        for text in pages:
+            document.new_page().insert_textbox((50, 50, 550, 800), text, fontsize=8)
+        content: bytes = document.tobytes(deflate=True, **options)
+    return content

@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
-from app.core.config import OpenAIModel
+from app.core.config import OpenAIEmbeddingModel, OpenAIModel
 from app.llm.base import ChatMessage, Price, TokenUsage
 
 _MILLION = 1_000_000
@@ -35,6 +35,18 @@ PRICES: dict[OpenAIModel, Price] = {
         cached_input=Decimal("0.075"),
         cache_write=Decimal("0.15"),  # no extra charge for this model
         output=Decimal("0.60"),
+    ),
+}
+
+
+_EMBEDDING_INPUT = Decimal("0.02")
+EMBEDDING_PRICES: dict[OpenAIEmbeddingModel, Price] = {
+    # Only input is paid, and there is no cache.
+    "text-embedding-3-small": Price(
+        input=_EMBEDDING_INPUT,
+        cached_input=_EMBEDDING_INPUT,
+        cache_write=_EMBEDDING_INPUT,
+        output=Decimal(0),
     ),
 }
 

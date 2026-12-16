@@ -47,8 +47,17 @@ class LLMResult:
     uncertain_attempts: int = 0
 
 
-class LLMProvider(Protocol):
-    """A model we can ask. OpenAI now, the local model in Phase 7."""
+@dataclass(frozen=True)
+class EmbeddingResult:
+    """One vector per text, in the same order. Similar texts have similar vectors."""
+
+    vectors: list[list[float]] = field(repr=False)
+    usage: TokenUsage
+    uncertain_attempts: int = 0  # as in LLMResult
+
+
+class PaidModel(Protocol):
+    """What the cost guard needs to know about a model."""
 
     @property
     def name(self) -> str: ...
@@ -61,13 +70,25 @@ class LLMProvider(Protocol):
 
     @property
     def max_attempts(self) -> int:
-        """How often one complete() may ask the model, and so be billed."""
+        """How often one call may ask the model, and so be billed."""
         ...
+
+
+class LLMProvider(PaidModel, Protocol):
+    """A model we can ask. OpenAI now, the local model in Phase 7."""
 
     async def complete(
         self, messages: Sequence[ChatMessage], *, max_output_tokens: int
     ) -> LLMResult:
         """Return the model's answer, or raise an LLMError."""
+        ...
+
+
+class EmbeddingProvider(PaidModel, Protocol):
+    """A model that turns text into vectors."""
+
+    async def embed(self, texts: Sequence[Sequence[int]]) -> EmbeddingResult:
+        """Each text is a list of token numbers. Raises an LLMError."""
         ...
 
 

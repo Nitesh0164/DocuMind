@@ -1,5 +1,6 @@
 """Tests for application settings."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,8 @@ def test_missing_value_is_rejected(monkeypatch: pytest.MonkeyPatch, name: str) -
         ("DAILY_COST_LIMIT_USD", "0"),
         ("MAX_UPLOAD_MB", "0"),
         ("MAX_VIDEO_SECONDS", "-1"),
+        ("MAX_PDF_PAGES", "0"),
+        ("CHROMA_URL", "chroma:8000"),
         ("DAILY_COST_LIMIT_USD", "NaN"),
     ],
 )
@@ -125,3 +128,13 @@ def test_relative_upload_folder_starts_at_the_repository_root(
 
     monkeypatch.setenv("UPLOAD_DIR", str(tmp_path))
     assert Settings(_env_file=None).upload_dir == tmp_path
+
+
+def test_docker_opens_every_port_only_to_this_machine() -> None:
+    """ChromaDB and Redis have no login. Without 127.0.0.1, others in the network get in."""
+    compose = (ENV_EXAMPLE.parent / "docker-compose.yml").read_text(encoding="utf-8")
+    ports = re.findall(r'^\s+- "([^"]*:\d+)"\s*$', compose, flags=re.MULTILINE)
+
+    assert len(ports) == compose.count("ports:") == 5
+    assert all(port.startswith("127.0.0.1:") for port in ports)
+    assert "network_mode" not in compose

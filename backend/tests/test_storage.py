@@ -9,7 +9,7 @@ from typing import BinaryIO
 
 import pytest
 
-from app.storage.base import Storage, StorageError
+from app.storage.base import Storage, StorageError, StoredFileMissingError
 from app.storage.local import LocalStorage
 from tests.conftest import ReadLogs
 from tests.files import all_files, link_folder
@@ -63,6 +63,42 @@ async def test_file_is_saved_unchanged_and_deleted(
     await storage.delete(KEY)
     await storage.delete(KEY)  # already gone is fine
     assert all_files(root) == []
+
+
+async def test_file_can_be_loaded(storage: Storage, source: Path, tmp_path: Path) -> None:
+    await storage.save(KEY, source)
+    target = tmp_path / "copy"
+
+    await storage.load(KEY, target)
+
+    assert all_files(tmp_path / "uploads") != []
+    assert target.read_bytes() == CONTENT
+    assert await storage.exists(KEY)
+
+
+async def test_missing_file_is_reported(storage: Storage, tmp_path: Path) -> None:
+    assert not await storage.exists(KEY)
+    with pytest.raises(StoredFileMissingError):
+        await storage.load(KEY, tmp_path / "copy")
+
+
+async def test_linked_folder_is_not_read(
+    storage: Storage, root: Path, outside: Path, tmp_path: Path
+) -> None:
+    link_folder(make_folder(root) / "owner", outside)
+
+    with pytest.raises(StorageError):
+        await storage.load(KEY, tmp_path / "copy")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows needs special rights for file links")
+async def test_linked_file_is_not_read(
+    storage: Storage, root: Path, outside: Path, tmp_path: Path
+) -> None:
+    (make_folder(root / "owner") / "document").symlink_to(outside / "document")
+
+    with pytest.raises(StorageError):
+        await storage.load(KEY, tmp_path / "copy")
 
 
 @pytest.mark.parametrize(

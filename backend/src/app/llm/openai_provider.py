@@ -1,8 +1,9 @@
-"""Talks to OpenAI. It knows nothing about users, costs or the database."""
+"""Asks OpenAI's chat models. It knows nothing about users, costs or the database."""
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from http import HTTPStatus
+from typing import TypeVar
 
 from openai import (
     APIConnectionError,
@@ -39,7 +40,7 @@ from app.llm.pricing import PRICES
 MAX_ATTEMPTS = 3
 ATTEMPT_TIMEOUT_SECONDS = 30.0
 # Random, so that many waiting requests do not all come back at the same moment.
-_DEFAULT_WAIT = wait_random_exponential(multiplier=1, max=8)
+DEFAULT_WAIT = wait_random_exponential(multiplier=1, max=8)
 
 # Luna "thinks" before it answers unless told not to, and those hidden tokens are paid.
 # gpt-4o-mini cannot do this and refuses the option, so there it is left out.
@@ -49,6 +50,8 @@ _REASONING: dict[OpenAIModel, ReasoningEffort | Omit] = {
 }
 
 logger = get_logger(__name__)
+
+T = TypeVar("T")
 
 
 def create_openai_client(settings: Settings) -> AsyncOpenAI:
@@ -93,6 +96,51 @@ def _describe(error: BaseException | None) -> dict[str, object]:
 def _log_retry(state: RetryCallState) -> None:
     error = state.outcome.exception() if state.outcome else None
     logger.warning("llm_call_retried", attempt=state.attempt_number, **_describe(error))
+
+
+async def ask_with_retries(
+    ask_once: Callable[[], Awaitable[T]], *, model: str, attempt_timeout: float, wait: wait_base
+) -> tuple[T, int]:
+    """Return the answer, and how many attempts failed but may still be billed.
+
+    Raises LLMError with that number if no attempt worked. This is the only place that
+    repeats a paid request, so the cost guard can rely on MAX_ATTEMPTS.
+    """
+    retrying = AsyncRetrying(
+        retry=retry_if_exception(is_retryable),
+        stop=stop_after_attempt(MAX_ATTEMPTS),
+        wait=wait,
+        before_sleep=_log_retry,
+        reraise=True,  # the original error, not tenacity's own
+    )
+    uncertain_attempts = 0
+
+    async def attempt() -> T:
+        nonlocal uncertain_attempts
+        try:
+            # The SDK's own timeout only limits each pause between bytes. This one limits
+            # the whole attempt.
+            async with asyncio.timeout(attempt_timeout):
+                return await ask_once()
+        except Exception as error:
+            if _may_be_billed(error):
+                uncertain_attempts += 1
+            raise
+
+    try:
+        return await retrying(attempt), uncertain_attempts
+    except (OpenAIError, TimeoutError) as error:
+        logger.error("llm_call_failed", model=model, **_describe(error))
+        # "from None" drops the original error, whose text can contain private details.
+        if is_retryable(error):
+            raise LLMUnavailableError(
+                "The AI model is not reachable right now. Please try again later.",
+                uncertain_attempts=uncertain_attempts,
+            ) from None
+        raise LLMError(
+            "The AI model could not answer. Please try again later.",
+            uncertain_attempts=uncertain_attempts,
+        ) from None
 
 
 def _to_openai(message: ChatMessage) -> ChatCompletionMessageParam:
@@ -140,7 +188,7 @@ class OpenAIProvider:
         model: OpenAIModel,
         *,
         attempt_timeout: float = ATTEMPT_TIMEOUT_SECONDS,
-        wait: wait_base = _DEFAULT_WAIT,
+        wait: wait_base = DEFAULT_WAIT,
     ) -> None:
         self._client = client
         self._model: OpenAIModel = model
@@ -162,49 +210,20 @@ class OpenAIProvider:
     async def complete(
         self, messages: Sequence[ChatMessage], *, max_output_tokens: int
     ) -> LLMResult:
-        retrying = AsyncRetrying(
-            retry=retry_if_exception(is_retryable),
-            stop=stop_after_attempt(MAX_ATTEMPTS),
+        completion, uncertain_attempts = await ask_with_retries(
+            lambda: self._ask_once(messages, max_output_tokens),
+            model=self._model,
+            attempt_timeout=self._attempt_timeout,
             wait=self._wait,
-            before_sleep=_log_retry,
-            reraise=True,  # the original error, not tenacity's own
         )
-        uncertain_attempts = 0
-
-        async def attempt() -> ChatCompletion:
-            nonlocal uncertain_attempts
-            try:
-                return await self._ask_once(messages, max_output_tokens)
-            except Exception as error:
-                if _may_be_billed(error):
-                    uncertain_attempts += 1
-                raise
-
-        try:
-            completion: ChatCompletion = await retrying(attempt)
-        except (OpenAIError, TimeoutError) as error:
-            logger.error("llm_call_failed", model=self._model, **_describe(error))
-            # "from None" drops the original error, whose text can contain private details.
-            if is_retryable(error):
-                raise LLMUnavailableError(
-                    "The AI model is not reachable right now. Please try again later.",
-                    uncertain_attempts=uncertain_attempts,
-                ) from None
-            raise LLMError(
-                "The AI model could not answer. Please try again later.",
-                uncertain_attempts=uncertain_attempts,
-            ) from None
         return _to_result(completion, uncertain_attempts)
 
     async def _ask_once(
         self, messages: Sequence[ChatMessage], max_output_tokens: int
     ) -> ChatCompletion:
-        # The SDK's own timeout only limits each pause between bytes. This one limits the
-        # whole attempt.
-        async with asyncio.timeout(self._attempt_timeout):
-            return await self._client.chat.completions.create(
-                model=self._model,
-                messages=[_to_openai(message) for message in messages],
-                max_completion_tokens=max_output_tokens,
-                reasoning_effort=_REASONING[self._model],
-            )
+        return await self._client.chat.completions.create(
+            model=self._model,
+            messages=[_to_openai(message) for message in messages],
+            max_completion_tokens=max_output_tokens,
+            reasoning_effort=_REASONING[self._model],
+        )

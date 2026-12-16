@@ -25,6 +25,7 @@ from app.repositories.document import DocumentRepository
 from app.services import documents
 from app.services.documents import DocumentService
 from app.services.file_validation import check_video
+from app.services.job_queue import JobQueue
 from app.storage.base import StorageError
 from app.storage.local import LocalStorage
 from tests.conftest import ReadLogs
@@ -58,10 +59,25 @@ def storage(upload_dir: Path) -> LocalStorage:
     return LocalStorage(upload_dir)
 
 
+class FakeQueue(JobQueue):
+    """Remembers which documents were queued. test_job_queue.py uses the real Redis."""
+
+    def __init__(self) -> None:
+        self.queued: list[UUID] = []
+
+    async def ingest(self, owner_id: UUID, document_id: UUID) -> None:
+        self.queued.append(document_id)
+
+
 @pytest.fixture
-def service(sessions: Sessions, storage: LocalStorage) -> DocumentService:
+def queue() -> FakeQueue:
+    return FakeQueue()
+
+
+@pytest.fixture
+def service(sessions: Sessions, storage: LocalStorage, queue: JobQueue) -> DocumentService:
     settings = get_settings().model_copy(update={"max_upload_mb": 1})
-    return DocumentService(sessions, storage, settings)
+    return DocumentService(sessions, storage, queue, settings)
 
 
 @pytest.fixture
@@ -181,6 +197,85 @@ async def test_same_file_again_returns_the_first_document(
     assert second.json() == first.json()
     assert len(all_files(upload_dir)) == 1
     assert all_files(temp_dir) == []
+
+
+# --- Processing ---
+
+
+async def test_only_new_pdfs_are_queued(
+    client: AsyncClient, alice: Headers, queue: FakeQueue
+) -> None:
+    pdf = (await upload(client, alice)).json()["id"]
+    await upload(client, alice)  # the same again
+    await upload(client, alice, PNG, "a.png")  # waits for Phase 6
+
+    assert queue.queued == [UUID(pdf)]
+
+
+async def set_failed(sessions: Sessions) -> None:
+    async with sessions() as session:
+        await session.execute(
+            update(Document).values(status="failed", attempts=3, error_message="Too bad")
+        )
+        await session.commit()
+
+
+async def test_uploading_a_failed_document_again_restarts_it(
+    client: AsyncClient, alice: Headers, sessions: Sessions, queue: FakeQueue, upload_dir: Path
+) -> None:
+    document_id = (await upload(client, alice)).json()["id"]
+    await set_failed(sessions)
+    shown = (await client.get(f"{URL}/{document_id}", headers=alice)).json()
+    assert (shown["status"], shown["error_message"]) == ("failed", "Too bad")
+
+    again = await upload(client, alice, name="new name.pdf")
+
+    assert again.status_code == 200
+    assert again.json()["id"] == document_id
+    assert (again.json()["status"], again.json()["error_message"]) == ("queued", None)
+    assert queue.queued == [UUID(document_id)] * 2
+    (row,) = await read_rows(sessions)
+    assert row.attempts == 0
+    assert len(all_files(upload_dir)) == 1
+
+
+async def test_failed_document_of_another_user_is_not_restarted(
+    client: AsyncClient, alice: Headers, bob: Headers, sessions: Sessions, queue: FakeQueue
+) -> None:
+    mine = (await upload(client, alice)).json()["id"]
+    await set_failed(sessions)
+
+    other = await upload(client, bob)
+
+    assert other.status_code == 201
+    assert (await client.get(f"{URL}/{mine}", headers=alice)).json()["status"] == "failed"
+    assert queue.queued == [UUID(mine), UUID(other.json()["id"])]
+
+
+async def test_restart_at_the_same_moment_is_queued_once(
+    client: AsyncClient, alice: Headers, sessions: Sessions, queue: FakeQueue
+) -> None:
+    await upload(client, alice)
+    await set_failed(sessions)
+    queue.queued.clear()
+
+    responses = await asyncio.gather(*[upload(client, alice) for _ in range(5)])
+
+    assert {response.status_code for response in responses} == {200}
+    assert len(queue.queued) == 1
+
+
+async def test_lost_file_is_stored_again(
+    client: AsyncClient, alice: Headers, sessions: Sessions, upload_dir: Path
+) -> None:
+    await upload(client, alice)
+    (stored,) = all_files(upload_dir)
+    stored.unlink()
+    await set_failed(sessions)
+
+    await upload(client, alice)
+
+    assert stored.read_bytes() == PDF
 
 
 # --- Users are kept apart ---

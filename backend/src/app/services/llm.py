@@ -8,7 +8,6 @@ from app.core.logging import get_logger
 from app.llm.base import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     ChatMessage,
-    LLMError,
     LLMProvider,
     LLMResult,
 )
@@ -20,7 +19,7 @@ from app.services.cost_guard import CostGuard
 logger = get_logger(__name__)
 
 
-def _milliseconds_since(started_at: float) -> int:
+def milliseconds_since(started_at: float) -> int:
     return round((time.perf_counter() - started_at) * 1000)  # includes retries
 
 
@@ -66,19 +65,11 @@ class LLMService:
             result = await self._provider.complete(messages, max_output_tokens=max_output_tokens)
         except BaseException as error:  # also when the user leaves and the call is cancelled
             trace.fail(type(error).__name__)
-            # After any other error we do not know what was billed: the reservation stays.
-            if isinstance(error, LLMError):
-                if error.uncertain_attempts == 0:
-                    await self._guard.release(reservation)
-                else:
-                    await self._guard.settle(
-                        reservation,
-                        highest.times(error.uncertain_attempts),
-                        _milliseconds_since(started_at),
-                        is_estimate=True,
-                    )
+            await self._guard.settle_failed(
+                reservation, error, highest, milliseconds_since(started_at)
+            )
             raise
-        latency_ms = _milliseconds_since(started_at)
+        latency_ms = milliseconds_since(started_at)
         answered = charge_for(price, result.usage)
         trace.finish(result, answered.cost)
 

@@ -17,12 +17,22 @@ class StorageError(AppError):
         super().__init__("Files cannot be stored right now. Please try again later.")
 
 
+class StoredFileMissingError(Exception):
+    """There is no file under this key."""
+
+
 class Storage(Protocol):
-    """Keeps files under a key, such as "owner/document". Phase 3.2 adds reading."""
+    """Keeps files under a key, such as "owner/document"."""
 
     async def save(self, key: str, source: Path) -> None:
         """Copy a local file into the storage: completely, or not at all."""
         ...
+
+    async def load(self, key: str, target: Path) -> None:
+        """Copy a file out of the storage. Raises StoredFileMissingError if there is none."""
+        ...
+
+    async def exists(self, key: str) -> bool: ...
 
     async def delete(self, key: str) -> None:
         """Remove a file. It is fine if there is none."""

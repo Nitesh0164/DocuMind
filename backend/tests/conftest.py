@@ -19,6 +19,7 @@ os.environ["JWT_SECRET"] = "only-for-tests-" + "x" * 32
 os.environ["OPENAI_API_KEY"] = "sk-only-for-tests"
 os.environ["OPENAI_MODEL"] = "gpt-6-luna"
 os.environ["UPLOAD_DIR"] = os.path.join(tempfile.gettempdir(), "documind-tests-never-used")
+os.environ["CHROMA_URL"] = "http://chroma.test:8000"
 os.environ["LANGFUSE_PUBLIC_KEY"] = ""  # no tracing
 os.environ["LANGFUSE_SECRET_KEY"] = ""
 os.environ["LANGFUSE_CAPTURE_CONTENT"] = "false"
