@@ -1,0 +1,105 @@
+import { useLayoutEffect, useRef, type FormEvent, type KeyboardEvent } from 'react'
+import { PaperclipIcon, SendIcon, StopIcon } from '@/components/icons'
+import { Button } from '@/components/ui/button'
+import { useUploads } from '@/features/documents/upload-context'
+import { useMediaQuery } from '@/lib/useMediaQuery'
+import { useChat } from './chat-context.ts'
+import { canBeAsked, countExcess, MAX_QUESTION_LENGTH } from './question.ts'
+
+/** The input at the bottom. */
+export function Composer({ chatId, isCurrent }: { chatId: string | null; isCurrent: boolean }) {
+  const { current, draft, setDraft, ask, stop, isAnswering } = useChat()
+  /** An answer is being written in another chat. */
+  const mustWait = isAnswering && !isCurrent
+  const { openFilePicker } = useUploads()
+  const input = useRef<HTMLTextAreaElement>(null)
+  const excess = countExcess(draft)
+  const hasRoom = useMediaQuery('(min-width: 1024px)') // for the long placeholder
+
+  // Grows with the text. The maximum height is in the CSS below.
+  useLayoutEffect(() => {
+    const element = input.current
+    if (!element) return
+    element.style.height = 'auto'
+    element.style.height = `${element.scrollHeight}px`
+  }, [draft])
+
+  function handleSubmit(event: FormEvent): void {
+    event.preventDefault()
+    ask(chatId)
+  }
+
+  function handleKeyDown(event: KeyboardEvent): void {
+    // While somebody writes Japanese or Chinese, Enter only confirms a word.
+    if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
+    event.preventDefault()
+    ask(chatId)
+  }
+
+  return (
+    <form onSubmit={handleSubmit}>
+      <div className="bg-card has-[textarea:focus-visible]:outline-foreground flex items-end gap-1 rounded-2xl border py-2 pr-2 pl-2.5 has-[textarea:focus-visible]:outline-2 sm:gap-3">
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="Upload PDF files"
+          title="Upload PDF files"
+          onClick={openFilePicker}
+          className="text-muted-foreground my-0.5"
+        >
+          <PaperclipIcon />
+        </Button>
+        <textarea
+          ref={input}
+          rows={1}
+          // After "New Chat". Not on the first visit, where phones would open the keyboard.
+          autoFocus={current.isNew && current.key !== 'new-0'}
+          aria-label="Ask a question"
+          aria-invalid={excess > 0}
+          aria-describedby="question-hint"
+          placeholder={hasRoom ? 'Ask a question about your documents…' : 'Ask a question…'}
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={handleKeyDown}
+          className="placeholder:text-muted-foreground max-h-40 min-w-0 flex-1 resize-none self-center bg-transparent py-2 text-base outline-none"
+        />
+        {isAnswering && isCurrent ? (
+          // The keys make them two buttons. So the focus cannot slip from "Send" to "Stop".
+          <Button
+            key="stop"
+            size="medium"
+            aria-label="Stop the answer"
+            title="Stop the answer"
+            onClick={stop}
+            className="w-14 px-0"
+          >
+            <StopIcon />
+          </Button>
+        ) : (
+          <Button
+            key="send"
+            type="submit"
+            size="medium"
+            aria-label="Send"
+            aria-disabled={mustWait || !canBeAsked(draft)}
+            className="w-14 px-0 aria-disabled:opacity-100"
+          >
+            <SendIcon />
+          </Button>
+        )}
+      </div>
+      <p id="question-hint" className="text-muted-foreground mt-2 text-center text-[13px]">
+        {excess > 0 ? (
+          <span className="text-destructive font-medium">
+            The question is too long: {MAX_QUESTION_LENGTH + excess} of {MAX_QUESTION_LENGTH}{' '}
+            characters.
+          </span>
+        ) : mustWait ? (
+          'Wait until the answer in your other chat is complete.'
+        ) : (
+          'Each answer ignores your earlier questions.'
+        )}
+      </p>
+    </form>
+  )
+}

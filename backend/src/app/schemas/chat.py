@@ -1,9 +1,18 @@
 """The shape of questions, and of the events of a streamed answer."""
 
+from datetime import datetime
+from decimal import Decimal
 from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, StringConstraints
+
+from app.models import MessageRole
+
+# As text, because a JSON number can lose digits. Without "f", a small one is "3.1E-7".
+ExactDecimal = Annotated[
+    Decimal, PlainSerializer(lambda value: f"{value:f}", return_type=str, when_used="json")
+]
 
 
 class ChatRequest(BaseModel):
@@ -44,3 +53,36 @@ class ChatDone(BaseModel):
     message_id: UUID
     refused: bool  # true if the documents do not contain the answer
     sources: list[ChatSource]
+    # What we recorded for this answer, including the search. None if it cannot be read.
+    cost_usd: ExactDecimal | None = None
+    cost_is_estimate: bool = False  # true if OpenAI did not tell us every part of it
+
+
+class ChatSessionResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    title: str
+    created_at: datetime
+    updated_at: datetime  # when the last question was answered
+
+
+class ChatSessionListResponse(BaseModel):
+    items: list[ChatSessionResponse]
+    next_cursor: str | None  # for the next, older page. None on the last one
+
+
+class MessageResponse(BaseModel):
+    id: UUID
+    role: MessageRole
+    content: str
+    sources: list[ChatSource]
+    refused: bool
+    created_at: datetime
+
+
+class ChatHistoryResponse(ChatSessionResponse):
+    """A conversation with one page of its messages, the oldest of them first."""
+
+    messages: list[MessageResponse]
+    next_cursor: str | None  # for earlier messages. None if there are none

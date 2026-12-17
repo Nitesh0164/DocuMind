@@ -1,0 +1,325 @@
+import { screen, waitFor, within } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { logOut, startSession } from '@/api/session'
+import type { ChatDone } from '@/api/types'
+import { openApp, tokensFor, workingBackend } from '@/test/app'
+import { apiError, fakeApi, json, type FakeRequest } from '@/test/fakeApi'
+
+const DONE: ChatDone = {
+  session_id: 'session-1',
+  message_id: 'message-1',
+  refused: false,
+  sources: [
+    { number: 1, document_id: 'd1', chunk_id: 'c1', filename: 'handbook.pdf', page: 3 },
+    { number: 2, document_id: 'd2', chunk_id: 'c2', filename: 'policy.pdf', page: null },
+  ],
+  cost_usd: '0.00031200',
+  cost_is_estimate: false,
+}
+
+/** An answer that the test sends piece by piece. */
+function openAnswer() {
+  let controller!: ReadableStreamDefaultController<Uint8Array>
+  const body = new ReadableStream<Uint8Array>({ start: (given) => void (controller = given) })
+  const send = (name: string, data: unknown) =>
+    controller.enqueue(
+      new TextEncoder().encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`),
+    )
+  return {
+    response: new Response(body, { status: 200 }),
+    write: (text: string) => send('text', { text }),
+    finish: (changes: Partial<ChatDone> = {}) => {
+      send('done', { ...DONE, ...changes })
+      controller.close()
+    },
+    fail: (code: string, message: string) => {
+      send('error', { code, message, request_id: 'request-1' })
+      controller.close()
+    },
+    cut: () => controller.close(),
+    break: () => controller.error(new TypeError('network error')),
+  }
+}
+
+function answerWith(text: string, changes: Partial<ChatDone> = {}): Response {
+  const answer = openAnswer()
+  answer.write(text)
+  answer.finish(changes)
+  return answer.response
+}
+
+function backendWith(onChat: (request: FakeRequest) => Response | Promise<Response>) {
+  return fakeApi((sent) => (sent.path === '/chat' ? onChat(sent) : workingBackend(sent)))
+}
+
+const chatsIn = (requests: FakeRequest[]) => requests.filter(({ path }) => path === '/chat')
+const input = () => screen.findByRole('textbox', { name: 'Ask a question' })
+const conversation = () => screen.getByRole('region', { name: 'Conversation' })
+const COMPLETE = 'The answer is complete.'
+
+beforeEach(() => startSession(tokensFor('anna')))
+
+describe('an answer', () => {
+  it('appears while it is written, and ends with sources, time and cost', async () => {
+    const answer = openAnswer()
+    const requests = backendWith(() => answer.response)
+    const user = openApp('/')
+
+    await user.type(await input(), '  How many days?  {Enter}')
+    expect(await screen.findByText('Searching your documents…')).toBeVisible()
+    expect(await input()).toHaveValue('')
+    expect(chatsIn(requests)[0]?.body).toEqual({ question: 'How many days?', session_id: null })
+
+    answer.write('You get **30')
+    expect(await screen.findByText('You get **30')).toBeVisible()
+    expect(screen.getByText('Writing…')).toBeVisible()
+
+    answer.write(' days** [1].')
+    answer.finish()
+    await screen.findByText(COMPLETE)
+    expect(screen.getByText('30 days').tagName).toBe('STRONG')
+    expect(screen.getByText('$0.00031')).toBeVisible()
+    expect(screen.getByText(/^\d+\.\d s$/)).toBeVisible()
+    expect(screen.queryByText('Writing…')).not.toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('How many days?')
+  })
+
+  it('opens its source when a citation is clicked', async () => {
+    backendWith(() => answerWith('See [1], [2] and [7].'))
+    const user = openApp('/')
+    await user.type(await input(), 'Why?{Enter}')
+    await screen.findByText(COMPLETE)
+
+    const inText = within(screen.getByText(/^See/))
+    expect(inText.getByText('[7]').tagName).toBe('SPAN') // there is no source 7
+    await user.click(inText.getByRole('button', { name: 'Source 2: policy.pdf' }))
+
+    const panel = within(await screen.findByRole('dialog', { name: 'Sources & Citations' }))
+    const [first, second] = panel.getAllByRole('listitem')
+    expect(first).toHaveTextContent('1handbook.pdfPage 3')
+    expect(first).not.toHaveAttribute('aria-current')
+    expect(second).toHaveAttribute('aria-current', 'true')
+
+    await user.click(panel.getByRole('button', { name: 'Close the sources' }))
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('can be copied together with its sources', async () => {
+    backendWith(() => answerWith('30 days [1].'))
+    const user = openApp('/')
+    await user.type(await input(), 'Why?{Enter}')
+
+    await user.click(await screen.findByRole('button', { name: 'Copy the answer' }))
+
+    expect(await screen.findByText('Copied')).toBeVisible()
+    expect(await navigator.clipboard.readText()).toBe(
+      '30 days [1].\n\nSources:\n[1] handbook.pdf, page 3\n[2] policy.pdf',
+    )
+  })
+
+  it('never becomes HTML, a link or an image', async () => {
+    const attack =
+      '<img src=x onerror=alert(1)> ![](https://evil.example/a) [link](javascript:alert(1))'
+    backendWith(() => answerWith(attack, { sources: [] }))
+    const user = openApp('/')
+    await user.type(await input(), '<b>Why?</b>{Enter}')
+    await screen.findByText(COMPLETE)
+
+    expect(screen.getByText(attack)).toBeVisible()
+    expect(conversation().querySelector('img, a, b, script, iframe')).toBeNull()
+  })
+
+  it('says it if the documents do not contain the answer', async () => {
+    backendWith(() =>
+      answerWith('I could not find this in your documents.', {
+        refused: true,
+        sources: [],
+        cost_is_estimate: true,
+      }),
+    )
+    const user = openApp('/')
+    await user.type(await input(), 'Why?{Enter}')
+
+    expect(await screen.findByText(/^Try other words/)).toBeVisible()
+    expect(screen.getByText('≈ $0.00031')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Copy the answer' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('does not call an unknown cost free', async () => {
+    backendWith(() => answerWith('Yes.', { cost_usd: null }))
+    const user = openApp('/')
+    await user.type(await input(), 'Why?{Enter}')
+    expect(await screen.findByText('Cost not available')).toBeVisible()
+  })
+})
+
+describe('problems', () => {
+  it.each([
+    [429, 'daily_limit_reached', 'You have reached your daily limit'],
+    [429, 'too_many_requests', 'Too many requests'],
+    [503, 'llm_unavailable', 'The AI service is not available'],
+  ])('shows a refused question (%i %s), and asks it only once', async (status, code, message) => {
+    const requests = backendWith(() => apiError(status, code, message))
+    const user = openApp('/')
+
+    await user.type(await input(), 'Why?{Enter}')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(`${message}.`)
+    expect(await input()).toHaveValue('Why?') // ready for another try, by hand
+    expect(chatsIn(requests)).toHaveLength(1)
+  })
+
+  it('keeps the text of an answer that the server could not finish', async () => {
+    const answer = openAnswer()
+    const requests = backendWith(() => answer.response)
+    const user = openApp('/')
+    await user.type(await input(), 'Why?{Enter}')
+
+    answer.write('Because')
+    answer.fail('llm_unavailable', 'The AI service is not available')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The AI service is not available. The text above is incomplete and was not saved.',
+    )
+    expect(screen.getByText('Because')).toBeVisible()
+    expect(chatsIn(requests)).toHaveLength(1)
+  })
+
+  it.each(['cut', 'break'] as const)(
+    'does not take an answer for complete if the connection ends (%s)',
+    async (how) => {
+      const answer = openAnswer()
+      const requests = backendWith(() => answer.response)
+      const user = openApp('/')
+      await user.type(await input(), 'Why?{Enter}')
+      answer.write('Because')
+      await screen.findByText('Because')
+
+      answer[how]()
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        /connection was lost.*may have been saved and charged/,
+      )
+      expect(chatsIn(requests)).toHaveLength(1)
+    },
+  )
+
+  it('repeats a question only if an old login was refused, before any work', async () => {
+    let isOld = true
+    const requests = fakeApi((sent) => {
+      if (sent.path === '/auth/refresh') return json(200, tokensFor('anna'))
+      if (sent.path !== '/chat') return workingBackend(sent)
+      if (!isOld) return answerWith('Yes.')
+      isOld = false
+      return apiError(401, 'not_authenticated')
+    })
+    const user = openApp('/')
+    await user.type(await input(), 'Why?{Enter}')
+
+    expect(await screen.findByText(COMPLETE)).toBeInTheDocument()
+    expect(chatsIn(requests)).toHaveLength(2)
+  })
+})
+
+describe('the conversation', () => {
+  it('can be stopped, and then goes on', async () => {
+    const first = openAnswer()
+    const second = openAnswer()
+    const requests = backendWith(() =>
+      chatsIn(requests).length === 1 ? first.response : second.response,
+    )
+    const user = openApp('/')
+    await user.type(await input(), 'First?{Enter}')
+    first.write('Because')
+    await screen.findByText('Because')
+
+    await user.click(screen.getByRole('button', { name: 'Stop the answer' }))
+
+    expect(await screen.findByText(/^You stopped this answer/)).toBeVisible()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(await input()).toHaveValue('First?')
+
+    await user.keyboard('{Enter}') // nothing: the focus is not in the input
+    expect(chatsIn(requests)).toHaveLength(1)
+    await user.clear(await input())
+    await user.type(await input(), 'Second?{Enter}')
+    second.write('Yes.')
+    second.finish()
+    expect(await screen.findByText(COMPLETE)).toBeInTheDocument()
+    expect(within(conversation()).getAllByRole('listitem').length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('sends one question at a time, and continues on other pages', async () => {
+    const answer = openAnswer()
+    const requests = backendWith(() => answer.response)
+    const user = openApp('/')
+    await user.type(await input(), 'First?{Enter}')
+    await user.type(await input(), 'Next?{Enter}')
+    await user.click(screen.getByRole('button', { name: 'New Chat' }))
+    expect(chatsIn(requests)).toHaveLength(1)
+    expect(await input()).toHaveValue('Next?')
+
+    await user.click(screen.getByRole('link', { name: 'Documents' }))
+    answer.write('Yes.')
+    answer.finish()
+    await user.click(screen.getByRole('link', { name: 'Chat' }))
+
+    expect(await screen.findByText('Yes.')).toBeVisible()
+    expect(await input()).toHaveValue('Next?')
+  })
+
+  it('belongs to one session until "New Chat"', async () => {
+    const requests = backendWith(() => answerWith('Yes.'))
+    const user = openApp('/')
+    for (const question of ['One?', 'Two?']) {
+      await user.type(await input(), `${question}{Enter}`)
+      await waitFor(() =>
+        expect(screen.getAllByText('Yes.')).toHaveLength(question === 'One?' ? 1 : 2),
+      )
+      await screen.findByText(COMPLETE)
+    }
+
+    await user.click(screen.getByRole('button', { name: 'New Chat' }))
+    expect(screen.getByRole('heading', { level: 1, name: 'New Chat' })).toBeVisible()
+    expect(await input()).toHaveFocus()
+    await user.keyboard('Three?{Enter}')
+    await screen.findByText(COMPLETE)
+
+    expect(
+      chatsIn(requests).map(({ body }) => (body as { session_id: unknown }).session_id),
+    ).toEqual([null, 'session-1', null])
+  })
+
+  it('refuses empty and too long questions without asking the server', async () => {
+    const requests = backendWith(() => answerWith('Yes.'))
+    const user = openApp('/')
+    await user.type(await input(), '   {Enter}')
+    await user.clear(await input())
+    await user.click(await input())
+    await user.paste('👋'.repeat(2001))
+    await user.keyboard('{Enter}')
+
+    expect(await input()).toBeInvalid()
+    expect(await input()).toHaveAccessibleDescription(
+      'The question is too long: 2001 of 2000 characters.',
+    )
+    expect(chatsIn(requests)).toHaveLength(0)
+  })
+
+  it('is cancelled and forgotten after a logout', async () => {
+    const answer = openAnswer()
+    backendWith(() => answer.response)
+    const errors = vi.spyOn(console, 'error')
+    const user = openApp('/')
+    await user.type(await input(), 'Secret?{Enter}')
+
+    logOut()
+    await screen.findByRole('heading', { name: 'Welcome back' })
+    startSession(tokensFor('ben'))
+
+    expect(await screen.findByRole('heading', { level: 1, name: 'New Chat' })).toBeVisible()
+    expect(screen.queryByText('Secret?')).not.toBeInTheDocument()
+    expect(errors).not.toHaveBeenCalled()
+  })
+})

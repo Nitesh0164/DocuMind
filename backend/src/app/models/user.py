@@ -19,9 +19,12 @@ class User(IdMixin, TimestampMixin, Base):
         UniqueConstraint("email"),
         # Otherwise A@x.com and a@x.com could be two accounts.
         CheckConstraint("email = lower(email)", name="email_lowercase"),
+        CheckConstraint("full_name <> ''", name="full_name_not_empty"),
     )
 
     email: Mapped[str] = mapped_column(String(320))
+    # None for accounts from before we asked for it.
+    full_name: Mapped[str | None] = mapped_column(String(100))
     password_hash: Mapped[str] = mapped_column(String(255))  # never the password itself
     role: Mapped[UserRole] = mapped_column(
         enum_type(UserRole, "role"), default=UserRole.USER, server_default=UserRole.USER.value

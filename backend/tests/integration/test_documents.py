@@ -100,7 +100,8 @@ async def client(api: FastAPI) -> AsyncIterator[AsyncClient]:
 
 async def login(client: AsyncClient, email: str) -> Headers:
     account = {"email": email, "password": PASSWORD}
-    assert (await client.post("/api/v1/auth/register", json=account)).status_code == 201
+    new_account = account | {"full_name": "Anna Muster"}
+    assert (await client.post("/api/v1/auth/register", json=new_account)).status_code == 201
     tokens = (await client.post("/api/v1/auth/login", json=account)).json()
     return {"Authorization": f"Bearer {tokens['access_token']}"}
 

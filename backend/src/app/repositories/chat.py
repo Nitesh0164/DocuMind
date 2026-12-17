@@ -1,8 +1,10 @@
 """Reads and writes conversations. It never commits: that is the service's decision."""
 
+from collections.abc import Sequence
+from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import ChatSession, Message
@@ -19,6 +21,48 @@ class ChatRepository:
             )
         )
         return found is not None
+
+    async def get(self, user_id: UUID, session_id: UUID) -> ChatSession | None:
+        return await self._session.scalar(
+            select(ChatSession).where(ChatSession.user_id == user_id, ChatSession.id == session_id)
+        )
+
+    async def list_sessions(
+        self, user_id: UUID, limit: int, *, after: tuple[datetime, UUID] | None
+    ) -> Sequence[ChatSession]:
+        """The last used ones first. `after` is updated_at and ID of the last one known."""
+        query = select(ChatSession).where(ChatSession.user_id == user_id)
+        if after is not None:
+            # Compares the time, and the ID only if the times are equal.
+            query = query.where(tuple_(ChatSession.updated_at, ChatSession.id) < after)
+        newest_first = (ChatSession.updated_at.desc(), ChatSession.id.desc())
+        return (await self._session.scalars(query.order_by(*newest_first).limit(limit))).all()
+
+    async def find_sequence(self, user_id: UUID, session_id: UUID, message_id: UUID) -> int | None:
+        return await self._session.scalar(
+            select(Message.sequence)
+            .join(ChatSession, ChatSession.id == Message.session_id)
+            .where(
+                ChatSession.user_id == user_id,
+                ChatSession.id == session_id,
+                Message.id == message_id,
+            )
+        )
+
+    async def list_messages(
+        self, user_id: UUID, session_id: UUID, limit: int, *, before: int | None
+    ) -> Sequence[Message]:
+        """The newest first. `before` is the sequence of the earliest one known."""
+        query = (
+            select(Message)
+            .join(ChatSession, ChatSession.id == Message.session_id)
+            .where(ChatSession.user_id == user_id, ChatSession.id == session_id)
+        )
+        if before is not None:
+            query = query.where(Message.sequence < before)
+        return (
+            await self._session.scalars(query.order_by(Message.sequence.desc()).limit(limit))
+        ).all()
 
     async def lock(self, user_id: UUID, session_id: UUID) -> ChatSession | None:
         """Others who want to write to this conversation wait until our transaction ends."""

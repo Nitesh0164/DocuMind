@@ -33,4 +33,5 @@ class UsageLog(IdMixin, CreatedAtMixin, Base):
     # telling us its cost. Tokens and cost then include the highest values for it.
     is_estimate: Mapped[bool] = mapped_column(default=False, server_default=false())
     latency_ms: Mapped[int]
-    request_id: Mapped[str | None] = mapped_column(String(64))  # finds the matching logs
+    # Finds the matching logs. For chat answers it is their execution_id.
+    request_id: Mapped[str | None] = mapped_column(String(64))

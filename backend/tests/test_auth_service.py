@@ -14,6 +14,7 @@ from app.repositories.user import DuplicateEmailError
 from app.services.auth import AuthService, EmailTakenError, InvalidCredentialsError
 from tests.conftest import ReadLogs
 
+NAME = "Anna Muster"
 EMAIL = "a@example.com"
 PASSWORD = SecretStr("correct horse battery")
 
@@ -56,19 +57,19 @@ def service(database: FakeDatabase) -> AuthService:
 async def test_register_saves_a_normal_user_with_a_hash(
     service: AuthService, database: FakeDatabase
 ) -> None:
-    user = await service.register(EMAIL, PASSWORD)
+    user = await service.register(NAME, EMAIL, PASSWORD)
 
-    assert user.role is UserRole.USER
+    assert (user.full_name, user.role) == (NAME, UserRole.USER)
     assert await verify_password(PASSWORD, user.password_hash)
     assert database.users == [user]
     assert database.commits == 1
 
 
 async def test_taken_email_is_refused(service: AuthService, database: FakeDatabase) -> None:
-    await service.register(EMAIL, PASSWORD)
+    await service.register(NAME, EMAIL, PASSWORD)
 
     with pytest.raises(EmailTakenError):
-        await service.register(EMAIL, PASSWORD)
+        await service.register(NAME, EMAIL, PASSWORD)
     assert database.commits == 1
 
 
@@ -78,15 +79,15 @@ async def test_losing_a_race_for_an_email_gives_the_same_error(
     database.someone_was_faster = True
 
     with pytest.raises(EmailTakenError):
-        await service.register(EMAIL, PASSWORD)
+        await service.register(NAME, EMAIL, PASSWORD)
     assert database.commits == 0
 
 
 async def test_every_login_failure_gives_the_same_answer_after_the_same_work(
     service: AuthService, database: FakeDatabase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    await service.register(EMAIL, PASSWORD)
-    inactive = await service.register("inactive@example.com", PASSWORD)
+    await service.register(NAME, EMAIL, PASSWORD)
+    inactive = await service.register(NAME, "inactive@example.com", PASSWORD)
     inactive.is_active = False
 
     checked_hashes: list[str] = []
@@ -113,7 +114,7 @@ async def test_every_login_failure_gives_the_same_answer_after_the_same_work(
 
 
 async def test_login_returns_two_working_tokens(service: AuthService) -> None:
-    user = await service.register(EMAIL, PASSWORD)
+    user = await service.register(NAME, EMAIL, PASSWORD)
 
     tokens = await service.login(EMAIL, PASSWORD)
 
@@ -123,7 +124,7 @@ async def test_login_returns_two_working_tokens(service: AuthService) -> None:
 
 
 async def test_refresh_returns_a_new_access_token_only(service: AuthService) -> None:
-    user = await service.register(EMAIL, PASSWORD)
+    user = await service.register(NAME, EMAIL, PASSWORD)
     tokens = await service.login(EMAIL, PASSWORD)
 
     renewed = await service.refresh(tokens.refresh_token)
@@ -138,7 +139,7 @@ async def test_refresh_returns_a_new_access_token_only(service: AuthService) -> 
 async def test_valid_tokens_stop_working_when_the_account_does(
     service: AuthService, database: FakeDatabase, what_happened: str
 ) -> None:
-    user = await service.register(EMAIL, PASSWORD)
+    user = await service.register(NAME, EMAIL, PASSWORD)
     tokens = await service.login(EMAIL, PASSWORD)
 
     if what_happened == "deleted":
@@ -155,7 +156,7 @@ async def test_valid_tokens_stop_working_when_the_account_does(
 async def test_logs_name_the_user_by_id_and_hold_no_secrets(
     service: AuthService, read_logs: ReadLogs
 ) -> None:
-    user = await service.register(EMAIL, PASSWORD)
+    user = await service.register(NAME, EMAIL, PASSWORD)
     tokens = await service.login(EMAIL, PASSWORD)
     with pytest.raises(InvalidCredentialsError):
         await service.login("unknown@example.com", SecretStr("wrong password"))
@@ -167,6 +168,7 @@ async def test_logs_name_the_user_by_id_and_hold_no_secrets(
         ("login_failed", None),
     ]
     for secret in [
+        NAME,
         "@example.com",
         PASSWORD.get_secret_value(),
         "wrong password",

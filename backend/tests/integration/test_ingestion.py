@@ -826,13 +826,17 @@ async def test_documents_compete_for_the_budget_of_one_user(
     world.openai.problems = list(problems)
     world.openai.may_answer.clear()
 
-    everything = asyncio.gather(
-        *[world.run(document) for document in [*documents, foreign]], return_exceptions=True
-    )
-    for _ in range(3):  # two of this user and one of the other
+    runs = [asyncio.create_task(world.run(document)) for document in [*documents, foreign]]
+    everything = asyncio.gather(*runs, return_exceptions=True)
+    # OpenAI does not answer yet, so each document either waits there or was refused. Both
+    # count as arrived. A document that asks after the answers could really fit into the budget.
+    for run in runs:
+        run.add_done_callback(lambda _: world.openai.arrived.release())
+    for _ in runs:
         await world.openai.arrived.acquire()
-    await asyncio.sleep(0.5)
-    assert len(world.openai.requests) == 3  # the others never reached OpenAI
+    # Two of this user and one of the other. The others never reached OpenAI.
+    assert len(world.openai.requests) == 3
+    assert sum(run.done() for run in runs) == 8
     assert await world.spent(owner) == THOUSAND * 6
     world.openai.may_answer.set()
     highest = await highest_total(world, owner, everything)

@@ -2,9 +2,11 @@
 
 import argparse
 import json
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -25,6 +27,8 @@ from run_evals import (
 from sqlalchemy import make_url
 
 from app.llm.base import LLMUnavailableError
+from app.schemas.chat import ChatDone, ChatText
+from app.services.chat import ChatService
 from app.vectorstore.chroma import collection_name
 from tests.llm_fakes import FakeOpenAI
 from tests.llm_fakes import answer as openai_answer
@@ -225,6 +229,49 @@ async def test_refusal_needs_no_judge(question: Question, score: int | None) -> 
     verdict = await evaluator._grade(question, "", refused=True)
 
     assert (verdict.score if verdict else None) == score
+
+
+class FakeChat(ChatService):
+    """Answers with a refusal that cost something."""
+
+    def __init__(self, cost: Decimal | None) -> None:
+        self.cost = cost
+
+    async def answer(
+        self, user_id: UUID, question: str, session_id: UUID | None
+    ) -> AsyncGenerator[ChatText | ChatDone]:
+        yield ChatText(text="I do not know.")
+        yield ChatDone(
+            session_id=uuid4(), message_id=uuid4(), refused=True, sources=[], cost_usd=self.cost
+        )
+
+
+async def evaluate(cost: Decimal | None, monkeypatch: pytest.MonkeyPatch) -> QuestionResult:
+    async def costs_of_the_judge(*_: object) -> run_evals.Costs:
+        return run_evals.Costs(total=Decimal("0.00002"), is_estimate=True)
+
+    monkeypatch.setattr(run_evals, "read_costs", costs_of_the_judge)
+    evaluator = object.__new__(Evaluator)
+    evaluator.__dict__.update(
+        _chat=FakeChat(cost),
+        _retrieval=SimpleNamespace(found=[]),
+        _run_id="1",
+        _sessions=None,
+        _user_id=uuid4(),
+    )
+    return await evaluator.evaluate(UNKNOWN)
+
+
+async def test_chat_tells_its_own_cost(monkeypatch: pytest.MonkeyPatch) -> None:
+    result = await evaluate(Decimal("0.0003"), monkeypatch)
+
+    assert (result.app_cost_usd, result.judge_cost_usd) == (Decimal("0.0003"), Decimal("0.00002"))
+    assert result.cost_is_estimate
+
+
+async def test_unknown_cost_stops_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(StopError, match="cost"):
+        await evaluate(None, monkeypatch)
 
 
 # --- Which runs count ---

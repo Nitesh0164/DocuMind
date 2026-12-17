@@ -1,11 +1,65 @@
-/* Minimal base styles. Tailwind CSS replaces these in Phase 5. */
-body {
-  margin: 0;
-  font-family: system-ui, sans-serif;
+@import 'tailwindcss';
+/* The font of the design, served by us. So no visitor's address reaches Google. */
+@import '@fontsource-variable/inter';
+
+/* The colours of the approved design "Simple white". */
+:root {
+  --background: #ffffff;
+  --foreground: #111111;
+  --card: #ffffff;
+  --primary: #111111;
+  --primary-foreground: #ffffff;
+  --secondary: #f2f2f3;
+  --muted: #f6f6f7;
+  --muted-foreground: #5f6368;
+  --soft-foreground: #3c4043;
+  --border: #e6e6e8;
+  --panel: #ececee;
+  --success: #15803d;
+  --highlight: #fff1a8;
+
+  /* Two differences from the design. Its edge of form fields is hard to see (contrast 1.4:1,
+     but 3:1 is needed), and it shows no errors. Red text needs a contrast of 4.5:1. */
+  --input: #85888e;
+  --destructive: #b42318;
 }
 
-main {
-  max-width: 40rem;
-  margin: 4rem auto;
-  padding: 0 1rem;
+/* Turns each colour into classes: --color-border gives border-border, text-border, ... */
+@theme inline {
+  --font-sans: 'Inter Variable', system-ui, sans-serif;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-soft-foreground: var(--soft-foreground);
+  --color-border: var(--border);
+  --color-panel: var(--panel);
+  --color-success: var(--success);
+  --color-highlight: var(--highlight);
+  --color-input: var(--input);
+  --color-destructive: var(--destructive);
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply bg-background text-foreground font-sans;
+  }
+
+  button:not([aria-disabled='true']) {
+    cursor: pointer;
+  }
+
+  /* Everybody who uses the keyboard must see where they are. */
+  :focus-visible {
+    outline: 2px solid var(--foreground);
+    outline-offset: 2px;
+  }
 }

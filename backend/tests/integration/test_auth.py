@@ -20,6 +20,7 @@ pytestmark = pytest.mark.integration
 
 PASSWORD = "correct horse battery"  # noqa: S105
 ACCOUNT = {"email": "a@example.com", "password": PASSWORD}
+NEW_ACCOUNT = ACCOUNT | {"full_name": "Anna Muster"}
 
 
 def make_app() -> FastAPI:
@@ -53,15 +54,16 @@ async def client(db_session: AsyncSession) -> AsyncIterator[AsyncClient]:
 
 async def register_and_login(client: AsyncClient) -> tuple[dict[str, str], str]:
     """Return the headers of a logged-in user, and their refresh token."""
-    assert (await client.post("/api/v1/auth/register", json=ACCOUNT)).status_code == 201
+    assert (await client.post("/api/v1/auth/register", json=NEW_ACCOUNT)).status_code == 201
     tokens = (await client.post("/api/v1/auth/login", json=ACCOUNT)).json()
     return {"Authorization": f"Bearer {tokens['access_token']}"}, tokens["refresh_token"]
 
 
 async def test_full_path_from_registration_to_refresh(client: AsyncClient) -> None:
-    registered = await client.post("/api/v1/auth/register", json=ACCOUNT)
+    registered = await client.post("/api/v1/auth/register", json=NEW_ACCOUNT)
     assert registered.status_code == 201
-    assert registered.json().keys() == {"id", "email", "role", "created_at"}
+    assert registered.json().keys() == {"id", "email", "full_name", "role", "created_at"}
+    assert registered.json()["full_name"] == "Anna Muster"
     assert registered.json()["role"] == "user"
 
     login = await client.post("/api/v1/auth/login", json=ACCOUNT)
@@ -87,8 +89,23 @@ async def test_full_path_from_registration_to_refresh(client: AsyncClient) -> No
     assert await who_am_i(renewed.json()["access_token"]) == registered.json()
 
 
+async def test_account_without_a_name_still_works(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Accounts from before the column existed."""
+    await client.post("/api/v1/auth/register", json=NEW_ACCOUNT)
+    await db_session.execute(update(User).values(full_name=None))
+
+    login = await client.post("/api/v1/auth/login", json=ACCOUNT)
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    me = await client.get("/api/v1/auth/me", headers=headers)
+
+    assert (login.status_code, me.status_code) == (200, 200)
+    assert me.json()["full_name"] is None
+
+
 async def test_stored_password_is_a_hash(client: AsyncClient, db_session: AsyncSession) -> None:
-    await client.post("/api/v1/auth/register", json=ACCOUNT)
+    await client.post("/api/v1/auth/register", json=NEW_ACCOUNT)
 
     stored = await db_session.scalar(select(User.password_hash))
 
@@ -98,10 +115,10 @@ async def test_stored_password_is_a_hash(client: AsyncClient, db_session: AsyncS
 
 
 async def test_capital_letters_in_the_email_do_not_matter(client: AsyncClient) -> None:
-    await client.post("/api/v1/auth/register", json=ACCOUNT)
+    await client.post("/api/v1/auth/register", json=NEW_ACCOUNT)
     shouted = ACCOUNT | {"email": "A@EXAMPLE.COM"}
 
-    again = await client.post("/api/v1/auth/register", json=shouted)
+    again = await client.post("/api/v1/auth/register", json=NEW_ACCOUNT | shouted)
     login = await client.post("/api/v1/auth/login", json=shouted)
 
     assert again.status_code == 409
@@ -110,7 +127,7 @@ async def test_capital_letters_in_the_email_do_not_matter(client: AsyncClient) -
 
 
 async def test_login_does_not_reveal_which_emails_exist(client: AsyncClient) -> None:
-    await client.post("/api/v1/auth/register", json=ACCOUNT)
+    await client.post("/api/v1/auth/register", json=NEW_ACCOUNT)
 
     wrong = await client.post("/api/v1/auth/login", json=ACCOUNT | {"password": "wrong"})
     unknown = await client.post("/api/v1/auth/login", json=ACCOUNT | {"email": "b@example.com"})
@@ -193,7 +210,7 @@ async def test_simultaneous_registrations_create_one_account(
     try:
         async with make_client(app) as client:
             responses = await asyncio.gather(
-                *(client.post("/api/v1/auth/register", json=ACCOUNT) for _ in range(5))
+                *(client.post("/api/v1/auth/register", json=NEW_ACCOUNT) for _ in range(5))
             )
         async with factory() as session:
             accounts = await session.scalar(select(func.count()).select_from(User))
@@ -206,4 +223,5 @@ async def test_simultaneous_registrations_create_one_account(
     assert accounts == 1
     logs = str(read_logs())
     assert ACCOUNT["email"] not in logs
+    assert NEW_ACCOUNT["full_name"] not in logs
     assert "$argon2id$" not in logs

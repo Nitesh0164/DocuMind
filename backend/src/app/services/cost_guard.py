@@ -68,6 +68,7 @@ class CostGuard:
         Any other error also stops the call: what we cannot record, we do not buy.
         Calls without a user, such as evals, are recorded but not limited.
         """
+        context = get_contextvars()
         usage = UsageLog(
             user_id=user_id,
             operation=operation,
@@ -78,7 +79,9 @@ class CostGuard:
             cost_usd=highest.cost,
             is_estimate=True,
             latency_ms=0,
-            request_id=get_contextvars().get("request_id"),
+            # Callers may choose the request_id, so two requests can have the same one. The
+            # execution_id of a chat answer is always ours, and unique.
+            request_id=context.get("execution_id") or context.get("request_id"),
         )
         # Committed before the model is asked, so the lock lasts only milliseconds.
         async with self._session_factory() as session:

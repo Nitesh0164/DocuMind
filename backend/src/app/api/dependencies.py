@@ -15,6 +15,7 @@ from app.repositories.health import HealthRepository
 from app.repositories.user import UserRepository
 from app.services.auth import AuthService
 from app.services.chat import ChatService
+from app.services.chat_history import ChatHistoryService
 from app.services.documents import DocumentService
 from app.services.health import HealthService
 from app.services.job_queue import JobQueue
@@ -49,10 +50,15 @@ def get_chat_service(request: Request) -> ChatService:
     return service
 
 
+def get_chat_history_service(request: Request) -> ChatHistoryService:
+    return ChatHistoryService(request.app.state.session_factory)
+
+
 HealthServiceDep = Annotated[HealthService, Depends(get_health_service)]
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
 DocumentServiceDep = Annotated[DocumentService, Depends(get_document_service)]
 ChatServiceDep = Annotated[ChatService, Depends(get_chat_service)]
+ChatHistoryServiceDep = Annotated[ChatHistoryService, Depends(get_chat_history_service)]
 
 # Reads "Authorization: Bearer <token>" and adds the Authorize button to the API docs.
 # auto_error=False: we raise our own error, in our own shape.
