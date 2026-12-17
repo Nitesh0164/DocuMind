@@ -72,7 +72,7 @@ export function UploadArea() {
             {isDraggingFiles ? 'Drop your files now' : 'Choose files or drop them here'}
           </p>
           <p className="text-muted-foreground mt-1 text-sm">
-            PDF, PNG or JPG, up to {MAX_UPLOAD_MB} MB each
+            PDF, PNG, JPG or MP4, up to {MAX_UPLOAD_MB} MB each. Videos up to 3 minutes.
           </p>
         </div>
         <Button variant="outline" size="medium" onClick={openFilePicker}>

@@ -30,8 +30,28 @@ class ImageLimits:
     seconds: int = 30
 
 
-def limit_resources(limits: PdfLimits | ImageLimits) -> None:
-    """Ask the operating system to stop us. Windows cannot, but the worker runs on Linux."""
+@dataclass(frozen=True)
+class VideoLimits:
+    max_seconds: int
+    frame_seconds: int = 5  # one picture for each 5 seconds
+    window_seconds: int = 30  # what one passage covers, and so how exact a citation is
+    max_pixels: int = 36_000_000  # per picture: 8K, the largest size that cameras use
+    # The longest side of a picture for the AI model. There are up to seven per request, so
+    # they are smaller than single images.
+    max_side: int = 768
+    max_output_bytes: int = 64 * MEGABYTE
+    memory_bytes: int = 1024 * MEGABYTE  # for us, and the same again for ffmpeg
+    seconds: int = 120
+
+
+Limits = PdfLimits | ImageLimits | VideoLimits
+
+
+def limit_resources(limits: Limits) -> None:
+    """Ask the operating system to stop us. Windows cannot, but the worker runs on Linux.
+
+    Programs that we start, such as ffmpeg, get the same limits.
+    """
     if sys.platform != "win32":
         import resource
 

@@ -8,7 +8,7 @@ One document is stored in three places. PostgreSQL can only clean up the first.
 
 | Place | What it holds | Deleted by PostgreSQL? |
 |---|---|---|
-| PostgreSQL | `documents`, `chunks`, `media_texts` (descriptions of images), chats, messages | Yes, through `ON DELETE CASCADE` |
+| PostgreSQL | `documents`, `chunks`, `media_texts` (descriptions of images and videos, and what is said in videos), chats, messages | Yes, through `ON DELETE CASCADE` |
 | ChromaDB | Chunk texts and their vectors | **No** |
 | File storage (disk, later S3) | The uploaded file, and a thumbnail for images | **No** |
 
@@ -54,7 +54,7 @@ One document is stored in three places. PostgreSQL can only clean up the first.
 totals remain correct.
 
 **Good to know:** deleting only a *document* keeps the citations in old answers
-(`messages.sources`): file name, page and IDs, but no text of the passage. The answer itself
+(`messages.sources`): file name, page or time, and IDs, but no text of the passage. The answer itself
 can still repeat what the document said. They go when the chat or the user
 is deleted.
 
@@ -74,7 +74,7 @@ still be running.
 | Not decided | The document clean-up job. Not built in 3.2, as decided on 2026-12-16. It must also delete vectors of unfinished attempts, so it has to filter by `doc_id` and `owner_id`, not by the IDs in `chunks` |
 | 3.3 | Done: search accepts only vectors whose ID is in `chunks` and whose document is `ready`. This also excludes unfinished and replaced attempts. Once documents can be marked as being deleted, `list_ready_indexes` and `find_ready` must leave them out |
 | 6.1 | Done: the thumbnail has a key that follows from `storage_key`, so no extra column is needed to find it. The same text of an image is in two places, `media_texts` and ChromaDB |
-| 6.2 | Video frames and audio belong to the document and go with it |
+| 6.2 | Done: the pictures and the sound of a video are never saved as files, so there is nothing new to delete. Their texts are in `media_texts`, `chunks` and ChromaDB |
 | 9.1 | Remove cached answers of deleted users and documents |
 | 9.2 | User deletion, and the safety-net job |
 

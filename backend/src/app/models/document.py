@@ -28,10 +28,6 @@ class ContentType(StrEnum):
     VIDEO = "video"
 
 
-# What the worker can process. Videos follow in Phase 6.2, and wait until then.
-PROCESSED_TYPES = (ContentType.PDF, ContentType.IMAGE)
-
-
 class DocumentStatus(StrEnum):
     QUEUED = "queued"
     PROCESSING = "processing"
@@ -111,7 +107,8 @@ class Chunk(IdMixin, CreatedAtMixin, Base):
 
 
 class MediaText(IdMixin, CreatedAtMixin, Base):
-    """A text that an AI model has written about an image, and that we have paid for.
+    """A text that an AI model has written about an image or a part of a video, and that we
+    have paid for.
 
     It is saved the moment it arrives. If the worker crashes after that, the next attempt
     finds it here and does not buy it again.

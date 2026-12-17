@@ -39,7 +39,10 @@ class ChatSource(BaseModel):
     filename: str
     # Answers from before images existed were saved without a type. Those are all PDFs.
     type: ContentType = ContentType.PDF
-    page: int | None
+    page: int | None  # PDFs only
+    # Videos only. Answers from before videos existed were saved without them.
+    start_seconds: float | None = None
+    end_seconds: float | None = None
 
 
 class ChatText(BaseModel):

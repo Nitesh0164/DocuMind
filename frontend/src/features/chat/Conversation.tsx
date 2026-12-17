@@ -31,7 +31,7 @@ function Welcome() {
       </h2>
       <p className="text-muted-foreground max-w-md">
         {hasNone
-          ? 'A PDF, PNG or JPG. Then ask questions about it. The answers name their sources.'
+          ? 'A PDF, PNG, JPG or MP4. Then ask questions about it. The answers name their sources.'
           : 'Ask a question about your documents. The answers name their sources.'}
       </p>
       {hasNone && (

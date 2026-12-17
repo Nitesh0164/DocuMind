@@ -3,11 +3,12 @@
 import asyncio
 import json
 import os
+import signal
 import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from app.ingestion.limits import ImageLimits, PdfLimits
+from app.ingestion.limits import Limits
 
 _VARIABLES = ("PATH", "SYSTEMROOT", "LD_LIBRARY_PATH", "TEMP", "TMP")
 _READ_BYTES = 1024 * 1024
@@ -25,7 +26,15 @@ class TooMuchOutputError(Exception):
     """The program wrote more than it may, and was stopped."""
 
 
-async def run_program(module: str, path: Path, limits: PdfLimits | ImageLimits) -> bytes:
+def _kill(process: asyncio.subprocess.Process) -> None:
+    """End the program, and ffmpeg if it has started one."""
+    if sys.platform == "win32":
+        process.kill()  # ffmpeg ends by itself when nobody reads its output any more
+    else:
+        os.killpg(process.pid, signal.SIGKILL)
+
+
+async def run_program(module: str, path: Path, limits: Limits) -> bytes:
     """Return what the program printed, or nothing if it crashed."""
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -38,6 +47,7 @@ async def run_program(module: str, path: Path, limits: PdfLimits | ImageLimits) 
         # memory for every processor core.
         env={name: os.environ[name] for name in _VARIABLES if name in os.environ}
         | {"OPENBLAS_NUM_THREADS": "1"},
+        start_new_session=True,  # a group of its own, for _kill()
     )
     output = bytearray()
     try:
@@ -51,7 +61,7 @@ async def run_program(module: str, path: Path, limits: PdfLimits | ImageLimits) 
         raise ProgramTooSlowError from None
     finally:
         if process.returncode is None:  # also after a cancellation
-            process.kill()
+            _kill(process)
             # Not wait(): it would never return while unread output is in the pipe.
             await process.communicate()
     return bytes(output) if process.returncode == 0 else b""

@@ -4,7 +4,9 @@ import type { ChatSource } from '@/api/types'
 import { BookIcon, CloseIcon } from '@/components/icons'
 import { Button } from '@/components/ui/button'
 import { Thumbnail } from '@/features/documents/Thumbnail'
+import { VideoPlayer } from '@/features/documents/VideoPlayer'
 import { cn } from '@/lib/utils'
+import { formatTimeRange } from './sources.ts'
 
 interface SourceListProps {
   sources: ChatSource[]
@@ -43,6 +45,18 @@ function SourceCard({ source, isHighlighted }: { source: ChatSource; isHighlight
         <p className="text-[15px] font-semibold break-words">{source.filename}</p>
         {source.page !== null && (
           <p className="text-muted-foreground mt-0.5 text-[13px]">Page {source.page}</p>
+        )}
+        {source.type === 'video' && source.start_seconds !== null && (
+          <>
+            <p className="text-muted-foreground mt-0.5 mb-2.5 text-[13px]">
+              {formatTimeRange(source)}
+            </p>
+            <VideoPlayer
+              documentId={source.document_id}
+              filename={source.filename}
+              start={source.start_seconds}
+            />
+          </>
         )}
         {source.type === 'image' && (
           <div className="mt-2.5">

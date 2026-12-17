@@ -54,12 +54,12 @@ the working rules are in `CLAUDE.md`.
 ### Phase 5 — Frontend
 
 - [x] 5.1 Auth pages, protected routes, API client
-- [ ] 5.2 App layout, uploads, streaming chat, source cards
+- [x] 5.2 App layout, uploads, streaming chat, source cards
 
 ### Phase 6 — Multimodal
 
 - [x] 6.1 Image understanding and indexing
-- [ ] 6.2 Video transcription, frames and timestamp citations
+- [x] 6.2 Video transcription, frames and timestamp citations
 
 ### Phase 7 — Fine-tuning
 
@@ -2358,3 +2358,137 @@ additional paid calls.
 - **Three of five embedding requests timed out** (30 seconds each). The question waited 64 seconds
   before the answer could start. The logs do not show whether OpenAI or the network was slow. The
   retries worked as planned, and nothing was lost.
+
+## 2026-12-17 — Phase 6.2: Video transcription, frames and timestamp citations
+
+**Built:** You can upload an MP4 video of up to 3 minutes. DocuMind writes down what is said and what
+the pictures show, and finds both in a search. An answer cites the moment, for example "demo.mp4,
+0:30–1:00", and the source card plays the video from there.
+
+**Files:**
+- New backend: `ingestion/convert_video.py`, `ingestion/video.py`, `llm/openai_transcription.py`,
+  `services/transcription.py`, `services/media_texts.py`, `services/video_description.py`, migration
+  `20261217_1800_add_audio_seconds.py`
+- Changed backend: `ingestion/limits.py`, `ingestion/program.py`, `llm/` (base, pricing, prompts, provider,
+  tracing), `services/` (chat, cost_guard, documents, file_validation, image_description, ingestion, llm,
+  retrieval), `repositories/`, `models/`, `schemas/chat.py`, `vectorstore/chroma.py`, `worker.py`,
+  `api/v1/documents.py`, `core/config.py`
+- Frontend: new `VideoPlayer.tsx`; changed source cards, upload checks, types and texts
+- Tests: new `test_video.py`, `test_transcription.py`, `test_videos.py`, `test_video_program.py`,
+  `e2e/film.mp4` (a test video with 28 KB), and changes in the existing ones
+- `CLAUDE.md` (cost rule: `gpt-transcribe` is allowed), `docs/data-lifecycle.md`
+
+**How it works:**
+1. **Split, for free.** A separate program starts ffmpeg. It takes the sound and one picture every 5
+   seconds. It has no API key, and limits for time, memory and output. It stops after 3 minutes of real
+   content, because the length written in a file can be false.
+2. **Parts of about 30 seconds.** The cut moves by up to 2 seconds to the quietest place, so that it
+   rarely hits a word. Silent parts are not sent to OpenAI.
+3. **Skip equal pictures.** A slide that stays for 30 seconds is sent once, not six times.
+4. **Check the budget for the whole video** before the first paid call.
+5. **Buy the texts one after the other:** first the speech of each part, then one description of its
+   pictures. Each text is saved at once in `media_texts`.
+6. **One passage per part:** speech and description together, with start and end in seconds. It goes
+   into PostgreSQL and ChromaDB like the passage of a PDF.
+7. **Play.** The website loads the video with the normal login, only after a click, and jumps to the
+   cited second.
+
+**Key concepts:**
+- **Transcription:** turning speech into text. `gpt-transcribe` costs $0.0045 per minute and returns no
+  times. Because we cut the sound ourselves, we know the time of each part anyway.
+- **Frame deduplication:** compare small grey versions of two pictures (64 × 64 fields). If no field
+  differs by more than 16 of 255, the second picture is skipped.
+- **Time-based chunks:** a PDF passage has a page, a video passage has `start_seconds` and `end_seconds`.
+  Old citations without these fields can still be read.
+- **Expected and reserved cost:** expected is what a call probably costs. Reserved is the most it can
+  cost, with all retries. `calculate_budget()` adds the expected costs of the earlier calls to the
+  reservation of the next one, and takes the highest sum.
+
+**Decisions:**
+- **Own comparison of pictures instead of a perceptual hash.** The plan named a hash. In my test it
+  treated the slides "140 euros" and "160 euros" as equal, because it only keeps coarse shapes. Comparing
+  the small pictures field by field finds a changed digit and still ignores compression noise.
+- **One chunk for speech and pictures.** Rejected: separate chunks. A question often needs both ("what
+  does she say about this slide?"), and two chunks per moment would fill the five search results.
+- **Estimates use the measured factor, reservations do not.** From the first real image (about 1.2
+  tokens per square) I set 1.25 for estimates. Reservations stay at 2.5, because one measurement is not
+  a published price. Without the estimate, a 3-minute video would never fit into $0.025.
+- **The website loads the whole file before playing.** Rejected: streaming with a token in the address.
+  Addresses end up in logs and browser history. With 20 MB at most, loading is acceptable.
+- **An unusable description of one part does not stop the video.** It is saved as "none" and not bought
+  again. If nothing at all is usable, the document fails with a clear message.
+
+**Costs (calculated from list prices, no real call yet):**
+
+| Video | Expected | Must be free in the daily budget |
+|---|---|---|
+| 1 minute | $0.005 to $0.006 | about $0.009 |
+| 3 minutes | $0.015 to $0.017 | $0.018 to $0.020 |
+
+So with $0.025 per day, only one long video fits. If the budget is too small, nothing is bought.
+
+**Uncertain costs:**
+- OpenAI returns the seconds it charges, and we book them. How it rounds them is not documented for
+  us, so we reserve one second more per attempt.
+- After a lost answer nobody knows if it was charged. We book the full price and set `is_estimate`.
+- The image factor comes from one image. Several small pictures in one request are not measured yet.
+
+**What happens after a crash:**
+- Every saved text is reused. Only the call that was running can be paid twice: if the worker dies after
+  OpenAI has answered and before our commit, this one text is bought again.
+- Its reservation stays in `usage_logs` with `is_estimate = true`. This is on the safe side: the user's
+  budget for this day is then too small, never too large.
+- A worker that has lost its claim stops before the next paid call.
+
+**Known limits:**
+- A citation points to a part of about 30 seconds, not to the exact sentence.
+- Something visible for less than 5 seconds can be missed.
+- Some phones save videos as HEVC. We can read them, but not every browser can play them.
+- The quality of `gpt-transcribe` and of the descriptions of video pictures is not tested with real calls.
+
+**Commands:**
+- Tests: `cd backend && uv run pytest` and `uv run pytest -m integration` (needs Docker and ffmpeg)
+- Frontend: `cd frontend && npm test` and `npm run test:e2e`
+- Update your own installation: `cd backend && uv run alembic upgrade head`, then
+  `docker compose up -d --build --wait api worker frontend`
+
+**Verified:**
+- Backend: 881 unit tests passed, 2 skipped. ruff and mypy are clean.
+- The full integration suite ran once: 271 passed, 1 failed. The failed test still expected that videos
+  are left alone, which was the rule before this phase. I replaced that half with a new test: a false
+  video is refused for free. Then the 70 tests of this file passed. I did not repeat the full suite.
+- Frontend: 104 unit tests and 40 checks in Chrome passed. ESLint and the build are clean.
+- In a separate copy with the real API, worker and Chrome, and a fake OpenAI, the worker was killed
+  while a description was being bought. Both transcripts were reused after the restart, and only the
+  interrupted description was asked for again. The player started at the cited second. Another user got
+  404, and nobody without a login got the video (401).
+- In the Linux container with 1 GB: a 3-minute video with 1080p takes 7.6 seconds to split, with 4K 27.6.
+- The migration ran on the development database after a backup. All rows, files and vectors are the same
+  as before.
+- **No paid calls.**
+
+**Interview Q&A:**
+1. *How do you make a video searchable?* I cut it into parts of about 30 seconds. One model writes down
+   the speech, another describes the pictures that differ. Both texts become one chunk with start and end
+   time. So the existing search, prompt and citations work, and the answer can jump to the moment.
+2. *A job makes 12 paid calls and crashes after the seventh. What happens?* Every result is saved right
+   after its call, under a key of input hash, model and prompt version. The next attempt finds seven
+   texts and buys five. My test does this with four texts: it stops after
+   each one and counts the requests.
+3. *How do you keep an unknown video from costing too much?* I measure the real content instead of
+   trusting the stated length, skip silence and equal pictures, and check the budget for the whole file
+   before the first call. Each call also reserves its highest possible price.
+
+**Gotchas:**
+- **ffmpeg failed in the Linux container, but not on Windows.** It starts threads for each of 16 cores, and
+  their memory went over the limit of 1 GB. Fixed numbers of threads solved it.
+- **ffmpeg starts as a child of our program.** Stopping only our program would leave it running. We now stop
+  the whole process group. In the container nothing was left after a cancelled job.
+- **Sound that starts later than the picture** moved all words to a wrong time. ffmpeg now fills the gap
+  with silence.
+- **The API was reported as unhealthy after the rebuild.** There was no error. The first start reads all
+  libraries from a slow disk and took longer than the health check waits. It was healthy shortly after.
+- **A failed suite looked successful:** I ran `pytest; echo`, so the shell returned the result of `echo`.
+  Read the last lines of pytest, not only the exit code.
+- **A file that was cut off in the middle was accepted,** and only its first part was searchable. Now we
+  compare the real with the stated length and refuse it.

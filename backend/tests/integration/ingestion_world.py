@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 from pydantic import HttpUrl
 from sqlalchemy import func, select, text, update
 
-from app.ingestion.limits import PdfLimits
+from app.ingestion.limits import PdfLimits, VideoLimits
 from app.ingestion.pdf import PdfChunk
 from app.llm.tracing import LLMTracer
 from app.models import Chunk, ContentType, Document, DocumentStatus, UsageLog, User, UserRole
@@ -20,10 +20,13 @@ from app.services.embeddings import EmbeddingService
 from app.services.image_description import ImageDescriber
 from app.services.ingestion import IngestionService
 from app.services.llm import LLMService
+from app.services.media_texts import MediaTexts
+from app.services.transcription import TranscriptionService
+from app.services.video_description import VideoDescriber
 from app.storage.local import LocalStorage
 from app.vectorstore.chroma import ChromaStore
 from tests.integration.conftest import Sessions
-from tests.llm_fakes import FakeEmbeddings, FakeOpenAI, fake_vector
+from tests.llm_fakes import FakeEmbeddings, FakeOpenAI, FakeSpeech, fake_vector
 
 CHROMA_URL = HttpUrl("http://127.0.0.1:8001")
 
@@ -52,7 +55,8 @@ class World:
     pdf: list[PdfChunk] | Exception  # what the PDF program answers
     limit: Decimal = Decimal(1)
     chroma_url: HttpUrl = CHROMA_URL
-    vision: FakeOpenAI = field(default_factory=FakeOpenAI)  # describes images
+    vision: FakeOpenAI = field(default_factory=FakeOpenAI)  # describes images and videos
+    speech: FakeSpeech = field(default_factory=FakeSpeech)
 
     def store(self) -> ChromaStore:
         return ChromaStore(self.chroma_url, self.collection.name)
@@ -61,13 +65,17 @@ class World:
         """Each call is like another worker process."""
         guard = CostGuard(self.sessions, self.limit)
         tracer = LLMTracer(None, capture_content=False)
+        texts = MediaTexts(self.sessions)
+        llm = LLMService(self.vision.provider(), tracer, guard)
+        speech = TranscriptionService(self.speech.transcription(), tracer, guard)
         return IngestionService(
             self.sessions,
             self.storage,
             EmbeddingService(self.openai.embeddings(), tracer, guard),
             store or self.store(),
             PdfLimits(max_pages=20),
-            ImageDescriber(self.sessions, LLMService(self.vision.provider(), tracer, guard)),
+            ImageDescriber(texts, llm),
+            VideoDescriber(texts, llm, speech, guard, VideoLimits(max_seconds=180)),
         )
 
     async def run(self, document: Document, store: ChromaStore | None = None) -> None:
@@ -87,7 +95,7 @@ class World:
         document = Document(
             id=document_id,
             owner_id=owner_id,
-            filename="report.pdf" if type is ContentType.PDF else "photo.png",
+            filename={"pdf": "report.pdf", "image": "photo.png", "video": "film.mp4"}[type],
             type=type,
             size_bytes=len(content),
             file_hash=uuid4().hex * 2,

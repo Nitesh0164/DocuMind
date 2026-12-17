@@ -9,20 +9,27 @@ from app.core.config import OpenAIModel
 from app.llm.base import ChatMessage, ImageInput, Price, TokenUsage
 from app.llm.openai_provider import _REASONING
 from app.llm.pricing import (
+    EXPECTED_IMAGE_TOKENS,
     HIGHEST_IMAGE_TOKENS,
     PRICES,
+    TRANSCRIPTION_PRICES,
+    CallCost,
     Charge,
+    calculate_budget,
     calculate_cost,
     charge_for,
+    charge_for_audio,
+    expected_usage,
     highest_usage,
 )
+from app.llm.prompts import DESCRIBE_IMAGE, get_prompt
 
 MILLION = 1_000_000
 
 
 def test_every_allowed_model_has_a_price_and_a_reasoning_setting() -> None:
     assert set(get_args(OpenAIModel)) == PRICES.keys() == _REASONING.keys()
-    assert PRICES.keys() == HIGHEST_IMAGE_TOKENS.keys()
+    assert PRICES.keys() == HIGHEST_IMAGE_TOKENS.keys() == EXPECTED_IMAGE_TOKENS.keys()
 
 
 @pytest.mark.parametrize(
@@ -119,3 +126,58 @@ def test_charges_can_be_multiplied_and_added() -> None:
 
     assert one.times(0) == Charge(0, 0, Decimal(0))
     assert one.times(2).plus(one) == Charge(30, 15, Decimal("0.3"))
+
+
+# --- Planning several calls ---
+
+
+def video_calls(sound_seconds: int, width: int, height: int) -> list[CallCost]:
+    """A video with 30 seconds per part, each with sound and seven different pictures."""
+    luna = PRICES["gpt-6-luna"]
+    images = (ImageInput(b"", width, height),) * 7
+    messages = [ChatMessage("system", "x" * 1600), ChatMessage("user", "x" * 60, images)]
+    expected = expected_usage(messages, 800, EXPECTED_IMAGE_TOKENS["gpt-6-luna"])
+    highest = highest_usage(messages, 800, HIGHEST_IMAGE_TOKENS["gpt-6-luna"])
+    price = TRANSCRIPTION_PRICES["gpt-transcribe"]
+    speech = CallCost(
+        charge_for_audio(price, Decimal(30)).cost, charge_for_audio(price, Decimal(31)).cost * 3
+    )
+    view = CallCost(charge_for(luna, expected).cost, charge_for(luna, highest).cost * 3)
+    parts = sound_seconds // 30
+    return [speech] * parts + [view] * parts
+
+
+def test_budget_needs_room_for_each_reservation_at_its_moment() -> None:
+    calls = [CallCost(Decimal(1), Decimal(5)), CallCost(Decimal(2), Decimal(3))]
+
+    assert calculate_budget([]) == 0
+    assert calculate_budget(calls) == 5  # the second one needs only 1 + 3
+    assert calculate_budget(reversed(calls)) == 2 + 5
+    assert calculate_budget([CallCost(Decimal(4), Decimal(1))]) == 4
+
+
+@pytest.mark.parametrize(("width", "height"), [(768, 432), (432, 768), (768, 576), (768, 768)])
+def test_three_minutes_of_video_fit_into_the_budget_of_a_day(width: int, height: int) -> None:
+    assert calculate_budget(video_calls(180, width, height)) <= Decimal("0.025")
+
+
+def test_expected_cost_is_close_to_what_we_have_measured() -> None:
+    """The first real image: 1536 x 1024 pixels, 2105 input tokens, see NOTES.md."""
+    prompt = get_prompt(DESCRIBE_IMAGE).render()
+    messages = [
+        ChatMessage("system", prompt),
+        ChatMessage("user", "", (ImageInput(b"", 1536, 1024),)),
+    ]
+
+    expected = expected_usage(messages, 1000, EXPECTED_IMAGE_TOKENS["gpt-6-luna"])
+    highest = highest_usage(messages, 1000, HIGHEST_IMAGE_TOKENS["gpt-6-luna"])
+
+    assert 2105 <= expected.input_tokens <= 2105 * Decimal("1.15")
+    assert highest.input_tokens > 2 * 2105  # the reservation did not become smaller
+
+
+def test_sound_costs_by_time() -> None:
+    minute = charge_for_audio(TRANSCRIPTION_PRICES["gpt-transcribe"], Decimal(60))
+
+    assert minute == Charge(0, 0, Decimal("0.00450000"), Decimal(60))
+    assert minute.times(2).plus(minute).audio_seconds == 180

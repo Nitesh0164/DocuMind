@@ -12,7 +12,8 @@ const ANSWER = `You need to report a stolen company laptop in two steps:
 These timelines are stated in the Employee Handbook under the “Lost or Stolen Company Equipment” section.`
 
 function aSource(number: number, filename: string) {
-  return { number, document_id: 'd', chunk_id: `c${number}`, filename, page: 18 }
+  const place = { type: 'pdf', page: 18, start_seconds: null, end_seconds: null }
+  return { number, document_id: 'd', chunk_id: `c${number}`, filename, ...place }
 }
 
 async function answerWith(page: Page, text: string, changes: object = {}): Promise<void> {
@@ -143,6 +144,40 @@ for (const width of [320, 1440]) {
     await expect(preview).toBeInViewport({ ratio: 1 })
     expect((await preview.boundingBox())?.height).toBe(160)
     expect(await preview.evaluate((image: HTMLImageElement) => image.naturalHeight)).toBe(1200)
+    expect(login).toBe('Bearer access')
+    expect(await getOverflow(page)).toBe(0)
+  })
+}
+
+for (const width of [320, 1440]) {
+  test(`plays a video from the cited second at ${width} px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 700 })
+    await answerWith(page, 'The door opens [1].', {
+      sources: [
+        {
+          ...aSource(1, 'film.mp4'),
+          type: 'video',
+          page: null,
+          start_seconds: 30,
+          end_seconds: 60,
+        },
+      ],
+    })
+    let login = ''
+    await page.route('**/api/v1/documents/d/video', (route) => {
+      login = route.request().headers()['authorization'] ?? ''
+      return route.fulfill({ contentType: 'video/mp4', path: 'e2e/film.mp4' })
+    })
+    await openLoggedIn(page, '/')
+    await ask(page)
+    await page.getByRole('button', { name: 'Source 1: film.mp4, 0:30–1:00' }).first().click()
+    await page.getByRole('button', { name: 'Play from 0:30' }).click()
+
+    const video = page.getByLabel('Video film.mp4')
+    await expect(video).toBeVisible()
+    const getSecond = () => video.evaluate((element: HTMLVideoElement) => element.currentTime)
+    await expect.poll(getSecond).toBeGreaterThan(30.2) // it is really playing
+    expect(await getSecond()).toBeLessThan(40)
     expect(login).toBe('Bearer access')
     expect(await getOverflow(page)).toBe(0)
   })

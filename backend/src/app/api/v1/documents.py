@@ -11,6 +11,14 @@ from app.api.v1.auth import errors
 from app.models import Document
 from app.schemas.document import DocumentListResponse, DocumentResponse
 
+# For files of a user.
+_PRIVATE_FILE = {
+    # The next user of the same browser must not find it in the browser's cache.
+    "Cache-Control": "private, no-store",
+    # Whatever the bytes look like, the browser may only treat them as the type we say.
+    "X-Content-Type-Options": "nosniff",
+}
+
 router = APIRouter(prefix="/documents", tags=["documents"])
 
 
@@ -79,10 +87,22 @@ async def get_thumbnail(
     return Response(
         await service.read_thumbnail(user.id, document_id),
         media_type="image/jpeg",
-        headers={
-            # The next user of the same browser must not find it in the browser's cache.
-            "Cache-Control": "private, no-store",
-            # Whatever the bytes look like, the browser may only treat them as an image.
-            "X-Content-Type-Options": "nosniff",
-        },
+        headers=_PRIVATE_FILE,
+    )
+
+
+@router.get(
+    "/{document_id}/video",
+    response_class=Response,
+    responses={
+        200: {"content": {"video/mp4": {}}, "description": "Your video"},
+        **errors(HTTPStatus.UNAUTHORIZED, HTTPStatus.NOT_FOUND, HTTPStatus.UNPROCESSABLE_ENTITY),
+    },
+)
+async def get_video(document_id: UUID, user: CurrentUser, service: DocumentServiceDep) -> Response:
+    """Return an uploaded MP4, once it has been processed."""
+    return Response(
+        await service.read_video(user.id, document_id),
+        media_type="video/mp4",
+        headers=_PRIVATE_FILE,
     )

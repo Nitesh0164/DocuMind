@@ -15,7 +15,7 @@ from app.llm.base import (
     StreamFinished,
     StreamStarted,
 )
-from app.llm.pricing import Charge, charge_for, highest_usage
+from app.llm.pricing import CallCost, Charge, charge_for, expected_usage, highest_usage
 from app.llm.prompts import Prompt
 from app.llm.tracing import LLMTracer
 from app.services.cost_guard import CostGuard
@@ -40,6 +40,15 @@ class LLMService:
     def _highest_charge(self, messages: Sequence[ChatMessage], max_output_tokens: int) -> Charge:
         usage = highest_usage(messages, max_output_tokens, self._provider.highest_image_tokens)
         return charge_for(self._provider.price, usage)
+
+    def estimate(self, messages: Sequence[ChatMessage], max_output_tokens: int) -> CallCost:
+        """For work that needs several calls, see calculate_budget()."""
+        usage = expected_usage(messages, max_output_tokens, self._provider.expected_image_tokens)
+        highest = self._highest_charge(messages, max_output_tokens)
+        return CallCost(
+            expected=charge_for(self._provider.price, usage).cost,
+            reserved=highest.times(self._provider.max_attempts).cost,
+        )
 
     async def check_budget(
         self,

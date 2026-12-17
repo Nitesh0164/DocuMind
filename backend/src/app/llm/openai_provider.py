@@ -48,7 +48,7 @@ from app.llm.base import (
     StreamStarted,
     TokenUsage,
 )
-from app.llm.pricing import HIGHEST_IMAGE_TOKENS, PRICES
+from app.llm.pricing import EXPECTED_IMAGE_TOKENS, HIGHEST_IMAGE_TOKENS, PRICES
 
 MAX_ATTEMPTS = 3
 ATTEMPT_TIMEOUT_SECONDS = 30.0  # for a stream: until the first text
@@ -252,6 +252,9 @@ class OpenAIProvider:
 
     def highest_image_tokens(self, image: ImageInput) -> int:
         return HIGHEST_IMAGE_TOKENS[self._model](image)
+
+    def expected_image_tokens(self, image: ImageInput) -> int:
+        return EXPECTED_IMAGE_TOKENS[self._model](image)
 
     async def complete(
         self, messages: Sequence[ChatMessage], *, max_output_tokens: int

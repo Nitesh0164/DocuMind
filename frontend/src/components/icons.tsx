@@ -145,6 +145,14 @@ export function CopyIcon(props: IconProps) {
 }
 
 /** Not in the design, which shows no running answer. */
+export function PlayIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M7 4.5v15l12-7.5z" />
+    </Icon>
+  )
+}
+
 export function StopIcon(props: IconProps) {
   return (
     <Icon fill="currentColor" {...props}>

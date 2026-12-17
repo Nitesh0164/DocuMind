@@ -144,21 +144,24 @@ async def test_repeated_text_is_paid_once(world: World, document: Document) -> N
     await world.assert_ready(document, chunks)
 
 
-async def test_images_and_documents_of_others_are_left_alone(
-    world: World, document: Document
-) -> None:
+async def test_documents_of_others_are_left_alone(world: World, document: Document) -> None:
     async with world.sessions() as session:
         assert await DocumentRepository(session).lock(uuid4(), document.id) is None
     await world.worker().ingest(uuid4(), document.id)
     assert (await world.read(document)).status is DocumentStatus.QUEUED
+    assert world.openai.requests == []
 
+
+async def test_file_that_is_no_video_is_refused_for_free(world: World, document: Document) -> None:
     async with world.sessions() as session:
         await session.execute(update(Document).values(type=ContentType.VIDEO))
         await session.commit()
+
     await world.run(document)
 
-    assert (await world.read(document)).status is DocumentStatus.QUEUED
-    assert world.openai.requests == []
+    assert (await world.read(document)).status is DocumentStatus.FAILED
+    assert world.openai.requests == world.vision.requests == []
+    assert world.speech.sounds == []
 
 
 async def test_no_database_connection_is_held_during_the_slow_parts(
@@ -297,7 +300,7 @@ async def test_forgotten_and_abandoned_documents_are_found(world: World, owner: 
 
     await world.worker().requeue_waiting(queue)
 
-    assert set(queue.queued) == {(owner, d.id) for d in (waiting, abandoned, image)}
+    assert set(queue.queued) == {(owner, d.id) for d in (waiting, abandoned, image, video)}
 
 
 async def test_stopping_the_worker_gives_the_document_back(

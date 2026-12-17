@@ -21,7 +21,7 @@ from app.core.config import Settings
 from app.core.exceptions import AppError
 from app.core.logging import get_logger
 from app.core.threads import run_in_thread
-from app.models import PROCESSED_TYPES, ContentType, Document, DocumentStatus
+from app.models import ContentType, Document, DocumentStatus
 from app.repositories.document import DocumentRepository, DuplicateDocumentError
 from app.services.file_validation import HEAD_BYTES, check_format, check_video, clean_filename
 from app.services.job_queue import JobQueue
@@ -45,6 +45,13 @@ class ThumbnailNotFoundError(AppError):
 
     status_code = HTTPStatus.NOT_FOUND
     code = "thumbnail_not_found"
+
+
+class VideoNotFoundError(AppError):
+    """The user's own document is no video, or could not be processed."""
+
+    status_code = HTTPStatus.NOT_FOUND
+    code = "video_not_found"
 
 
 class FileTooLargeError(AppError):
@@ -110,12 +117,29 @@ class DocumentService:
         """Return a JPEG. Raises DocumentNotFoundError or ThumbnailNotFoundError."""
         document = await self.get(owner_id, document_id)
         try:
-            with TemporaryDirectory(prefix="documind-") as folder:
-                path = Path(folder, "thumbnail")
-                await self._storage.load(thumbnail_key(document.storage_key), path)
-                return await run_in_thread(path.read_bytes)
+            return await self._read_file(thumbnail_key(document.storage_key))
         except StoredFileMissingError:
             raise ThumbnailNotFoundError("This document has no thumbnail") from None
+
+    async def read_video(self, owner_id: UUID, document_id: UUID) -> bytes:
+        """Return the MP4 file. Raises DocumentNotFoundError or VideoNotFoundError.
+
+        It is kept in memory as a whole, which is fine for the 20 MB that we allow.
+        """
+        document = await self.get(owner_id, document_id)
+        # "ready" also means that ffmpeg could read it. A broken file never reaches a browser.
+        if document.type is ContentType.VIDEO and document.status is DocumentStatus.READY:
+            try:
+                return await self._read_file(document.storage_key)
+            except StoredFileMissingError:
+                logger.error("stored_file_missing", document_id=str(document.id))
+        raise VideoNotFoundError("This document has no video to play")
+
+    async def _read_file(self, key: str) -> bytes:
+        with TemporaryDirectory(prefix="documind-") as folder:
+            path = Path(folder, "file")
+            await self._storage.load(key, path)
+            return await run_in_thread(path.read_bytes)
 
     async def list_newest(self, owner_id: UUID) -> Sequence[Document]:
         async with self._session_factory() as session:
@@ -156,12 +180,8 @@ class DocumentService:
             await self._save_file(document, file.path)
         saved, is_new = await self._save_row(document)
         if is_new:
-            await self._start_processing(saved)
+            await self._queue.ingest(saved.owner_id, saved.id)
         return saved, is_new
-
-    async def _start_processing(self, document: Document) -> None:
-        if document.type in PROCESSED_TYPES:
-            await self._queue.ingest(document.owner_id, document.id)
 
     async def _restart_if_failed(self, document: Document, path: Path) -> Document:
         if document.status is not DocumentStatus.FAILED:
@@ -176,7 +196,7 @@ class DocumentService:
             await session.commit()
         if restarted:
             logger.info("document_restarted", document_id=str(document.id))
-            await self._start_processing(document)
+            await self._queue.ingest(document.owner_id, document.id)
         return await self.get(document.owner_id, document.id)
 
     async def _find_by_hash(self, owner_id: UUID, file_hash: str) -> Document | None:

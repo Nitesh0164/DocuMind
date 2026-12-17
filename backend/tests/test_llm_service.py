@@ -16,7 +16,7 @@ from pydantic import SecretStr
 from structlog.contextvars import bound_contextvars
 
 from app.core.config import get_settings
-from app.llm.base import ChatMessage, ImageInput, LLMError, PaidModel
+from app.llm.base import ChatMessage, ImageInput, LLMError, NamedModel
 from app.llm.pricing import PRICES, Charge, charge_for, highest_usage
 from app.llm.prompts import Prompt
 from app.llm.tracing import LLMTracer, create_langfuse_client
@@ -42,7 +42,7 @@ class FakeGuard(CostGuard):
         self.limit_reached = False
 
     async def reserve(
-        self, provider: PaidModel, highest: Charge, *, operation: str, user_id: UUID | None
+        self, provider: NamedModel, highest: Charge, *, operation: str, user_id: UUID | None
     ) -> UUID:
         if self.limit_reached:
             raise DailyLimitError

@@ -14,10 +14,9 @@ interface Job {
 }
 
 function explain(error: unknown): string {
-  // We have checked the name, so the content is something else. Videos come with Phase 6.2,
-  // but the message of the server names them already.
+  // We have checked the name, so the content is something else.
   if (error instanceof ApiError && error.code === 'unsupported_file_type') {
-    return 'This is not a real PDF, PNG or JPG file.'
+    return 'This is not a real PDF, PNG, JPG or MP4 file.'
   }
   return error instanceof Error ? error.message : 'The upload did not work.'
 }

@@ -1,6 +1,6 @@
 import { CheckIcon, FileIcon } from '@/components/icons'
 
-// Only what works today. Videos come with Phase 6.2, and then also into these texts.
+// Only what works today.
 
 function PanelTitle({ label, children }: { label: string; children: string }) {
   return (
@@ -16,7 +16,7 @@ function PanelTitle({ label, children }: { label: string; children: string }) {
 }
 
 const PROMISES = [
-  'All your PDFs and images in one search',
+  'All your PDFs, images and videos in one search',
   'Every answer cites its source',
   'Your documents stay private to your account',
 ]
@@ -61,12 +61,12 @@ export function LoginPanel() {
 }
 
 const STEPS = [
-  { title: 'Upload your files', text: 'PDF, PNG and JPG files, up to 20 MB each.' },
+  { title: 'Upload your files', text: 'PDF, PNG, JPG and MP4 files, up to 20 MB each.' },
   {
     title: 'Ask in plain language',
-    text: 'DocuMind searches every page and image for you.',
+    text: 'DocuMind searches every page, image and video for you.',
   },
-  { title: 'Check the source', text: 'Every answer names the exact page or image.' },
+  { title: 'Check the source', text: 'Every answer names the exact page, image or moment.' },
 ]
 
 export function RegisterPanel() {

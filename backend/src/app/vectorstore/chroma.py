@@ -57,6 +57,8 @@ class ChunkText:
     position: int  # 0, 1, 2... within the document
     page: int | None  # PDFs only
     text: str = field(repr=False)
+    start_seconds: float | None = None  # videos only
+    end_seconds: float | None = None
 
     @property
     def text_hash(self) -> str:
@@ -83,8 +85,8 @@ def collection_name(model: str) -> str:
     return f"chunks-{model}"
 
 
-def _metadata(index: Index, chunk: ChunkText) -> dict[str, str | int]:
-    metadata: dict[str, str | int] = {
+def _metadata(index: Index, chunk: ChunkText) -> dict[str, str | int | float]:
+    metadata: dict[str, str | int | float] = {
         "owner_id": str(index.owner_id),
         "doc_id": str(index.document_id),
         "index_id": str(index.id),
@@ -96,6 +98,9 @@ def _metadata(index: Index, chunk: ChunkText) -> dict[str, str | int]:
     }
     if chunk.page is not None:  # ChromaDB cannot store "nothing"
         metadata["page"] = chunk.page
+    if chunk.start_seconds is not None and chunk.end_seconds is not None:
+        metadata["start_seconds"] = chunk.start_seconds
+        metadata["end_seconds"] = chunk.end_seconds
     return metadata
 
 

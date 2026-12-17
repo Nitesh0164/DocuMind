@@ -5,6 +5,7 @@ Tracing is an extra: if it fails, we log that, and the user still gets the answe
 
 from collections.abc import Sequence
 from decimal import Decimal
+from math import ceil
 from typing import Any, Literal
 from uuid import UUID
 
@@ -13,7 +14,14 @@ from structlog.contextvars import get_contextvars
 
 from app.core.config import Settings
 from app.core.logging import get_logger
-from app.llm.base import ChatMessage, EmbeddingResult, LLMProvider, LLMResult, PaidModel
+from app.llm.base import (
+    ChatMessage,
+    EmbeddingResult,
+    LLMProvider,
+    LLMResult,
+    NamedModel,
+    TranscriptionResult,
+)
 
 logger = get_logger(__name__)
 
@@ -59,6 +67,13 @@ class LLMTrace:
             cost_details={"total": float(cost)},
         )
 
+    def finish_transcription(self, result: TranscriptionResult, cost: Decimal) -> None:
+        self._end(
+            output=result.text if self._capture_content else None,
+            usage_details={"input_audio_seconds": ceil(result.seconds or 0)},
+            cost_details={"total": float(cost)},
+        )
+
     def fail(self, reason: str) -> None:
         self._end(level="ERROR", status_message=reason)
 
@@ -100,7 +115,7 @@ class LLMTracer:
         )
 
     def start_embedding(
-        self, provider: PaidModel, *, texts: int, operation: str, user_id: UUID | None
+        self, provider: NamedModel, *, texts: int, operation: str, user_id: UUID | None
     ) -> LLMTrace:
         """Records only how many texts there are, never their content."""
         return self._start(
@@ -111,9 +126,21 @@ class LLMTracer:
             metadata={"texts": texts},
         )
 
+    def start_transcription(
+        self, provider: NamedModel, *, seconds: float, operation: str, user_id: UUID
+    ) -> LLMTrace:
+        """Langfuse never gets the sound itself."""
+        return self._start(
+            provider,
+            operation=operation,
+            user_id=user_id,
+            kind="generation",
+            metadata={"seconds": seconds},
+        )
+
     def _start(
         self,
-        provider: PaidModel,
+        provider: NamedModel,
         *,
         operation: str,
         user_id: UUID | None,

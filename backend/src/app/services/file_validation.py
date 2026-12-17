@@ -1,7 +1,7 @@
 """Decides if an uploaded file is safe to keep.
 
 PDFs and images are recognised by their first bytes, but not opened: a damaged or hostile
-file could crash the API. The worker opens them later (Phases 3.2 and 6.1).
+file could crash the API. The worker opens them later (Phases 3.2 to 6.2).
 """
 
 import os
@@ -16,6 +16,7 @@ from pydantic import BaseModel, ValidationError
 
 from app.core.exceptions import AppError
 from app.core.logging import get_logger
+from app.ingestion.convert_video import ONLY_THIS_MP4
 from app.models import ContentType
 
 logger = get_logger(__name__)
@@ -133,9 +134,7 @@ def _probe(path: Path) -> _ProbeResult:
     command = [
         program,
         *("-v", "error"),
-        *("-protocol_whitelist", "file"),  # no network
-        *("-f", "mov"),  # read it as MP4 only, never as a playlist of other files
-        *("-enable_drefs", "0", "-use_absolute_path", "0"),  # no tracks from other files
+        *ONLY_THIS_MP4,
         "-nofind_stream_info",  # read only the description of the tracks, decode nothing
         *("-show_entries", "stream=codec_type,duration:stream_disposition=attached_pic"),
         *("-of", "json"),

@@ -36,6 +36,7 @@ _EXAMPLE_OPENAI_KEY = "sk-..."
 # is small and an unknown price would hide what we spend. Others are refused at startup.
 OpenAIModel = Literal["gpt-6-luna", "gpt-4o-mini"]
 OpenAIEmbeddingModel = Literal["text-embedding-3-small"]
+OpenAITranscriptionModel = Literal["gpt-transcribe"]
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 

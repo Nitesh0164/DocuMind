@@ -12,6 +12,8 @@ const SOURCE: ChatSource = {
   filename: 'handbook.pdf',
   type: 'pdf',
   page: 3,
+  start_seconds: null,
+  end_seconds: null,
 }
 
 function aChat(id: string, title = `Title of ${id}`): SavedChat {

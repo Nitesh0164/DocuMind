@@ -57,6 +57,7 @@ class UsageRepository:
         *,
         input_tokens: int,
         output_tokens: int,
+        audio_seconds: Decimal | None,
         cost_usd: Decimal,
         latency_ms: int,
         is_estimate: bool,
@@ -67,6 +68,7 @@ class UsageRepository:
             .values(
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
+                audio_seconds=audio_seconds,
                 cost_usd=cost_usd,
                 latency_ms=latency_ms,
                 is_estimate=is_estimate,

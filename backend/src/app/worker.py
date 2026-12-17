@@ -13,9 +13,10 @@ from structlog.contextvars import bind_contextvars
 from app.core.config import get_settings
 from app.core.database import create_engine, create_session_factory
 from app.core.logging import build_log_config, configure_logging
-from app.ingestion.limits import PdfLimits
+from app.ingestion.limits import PdfLimits, VideoLimits
 from app.llm.openai_embeddings import EMBEDDING_MODEL, OpenAIEmbeddings
 from app.llm.openai_provider import OpenAIProvider, create_openai_client
+from app.llm.openai_transcription import OpenAITranscription
 from app.llm.tracing import LLMTracer, create_langfuse_client
 from app.services.cost_guard import CostGuard
 from app.services.embeddings import EmbeddingService
@@ -23,6 +24,9 @@ from app.services.image_description import ImageDescriber
 from app.services.ingestion import JOB_DURATION, IngestionService, RetryLaterError
 from app.services.job_queue import INGEST_JOB, JobQueue
 from app.services.llm import LLMService
+from app.services.media_texts import MediaTexts
+from app.services.transcription import TranscriptionService
+from app.services.video_description import VideoDescriber
 from app.storage.local import LocalStorage
 from app.vectorstore.chroma import ChromaStore, collection_name
 
@@ -46,7 +50,7 @@ async def ping(ctx: Context) -> str:
 async def ingest_document(
     ctx: Context, owner_id: str, document_id: str, request_id: str | None = None
 ) -> None:
-    """Process an uploaded PDF or image. `request_id` is the one of the upload, for the logs."""
+    """Process an uploaded file. `request_id` is the one of the upload, for the logs."""
     bind_contextvars(document_id=document_id, user_id=owner_id)
     if request_id:
         bind_contextvars(request_id=request_id)
@@ -74,13 +78,18 @@ async def start(ctx: Context) -> None:
     )
     guard = CostGuard(sessions, settings.daily_cost_limit_usd)
     llm = LLMService(OpenAIProvider(ctx["openai"], settings.openai_model), ctx["tracer"], guard)
+    texts = MediaTexts(sessions)
+    speech = TranscriptionService(OpenAITranscription(ctx["openai"]), ctx["tracer"], guard)
     ctx["ingestion"] = IngestionService(
         sessions,
         LocalStorage(settings.upload_dir),
         EmbeddingService(OpenAIEmbeddings(ctx["openai"]), ctx["tracer"], guard),
         ChromaStore(settings.chroma_url, collection_name(EMBEDDING_MODEL)),
         PdfLimits(max_pages=settings.max_pdf_pages),
-        ImageDescriber(sessions, llm),
+        ImageDescriber(texts, llm),
+        VideoDescriber(
+            texts, llm, speech, guard, VideoLimits(max_seconds=settings.max_video_seconds)
+        ),
     )
 
 

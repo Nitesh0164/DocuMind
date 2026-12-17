@@ -1,10 +1,12 @@
-"""Processes a PDF or an image: text -> chunks -> vectors in ChromaDB -> "ready" in PostgreSQL.
+"""Processes a PDF, an image or a video.
+
+Text -> chunks -> vectors in ChromaDB -> "ready" in PostgreSQL.
 
 A worker can crash or be stopped at any moment, and two can get the same document. So:
 
 1. Claim the document in PostgreSQL. Everything below is done under the ID of this claim.
 2. Read the file and split it into chunks. An image becomes one chunk: its description, which
-   is bought and saved by image_description.py.
+   is bought and saved by image_description.py. For a video, see video_description.py.
 3. Buy vectors for the texts that no earlier attempt has saved, batch by batch. Each batch
    is saved at once, so another attempt does not pay for it again.
 4. Copy the vectors that already exist into our own index.
@@ -35,13 +37,14 @@ from app.ingestion.pdf import extract_chunks
 from app.ingestion.program import UnreadableFileError
 from app.llm.base import LLMError, LLMUnavailableError
 from app.llm.tokenizer import load_tokenizer
-from app.models import PROCESSED_TYPES, Chunk, ContentType, Document, DocumentStatus
+from app.models import Chunk, ContentType, Document, DocumentStatus
 from app.repositories.chunk import ChunkRepository
 from app.repositories.document import DocumentRepository
 from app.services.cost_guard import DailyLimitError, TooExpensiveError
 from app.services.embeddings import EmbeddingService
 from app.services.image_description import ImageDescriber
 from app.services.job_queue import JobQueue
+from app.services.video_description import VideoDescriber
 from app.storage.base import Storage, StoredFileMissingError, thumbnail_key
 from app.vectorstore.chroma import ChromaStore, ChunkText, Index
 
@@ -101,15 +104,17 @@ class IngestionService:
         embeddings: EmbeddingService,
         vectors: ChromaStore,
         limits: PdfLimits,
-        describer: ImageDescriber | None = None,
+        images: ImageDescriber | None = None,
+        videos: VideoDescriber | None = None,
     ) -> None:
-        """Without a describer, only PDFs can be processed. The evals need no more."""
+        """Without the last two, only PDFs can be processed. The evals need no more."""
         self._session_factory = session_factory
         self._storage = storage
         self._embeddings = embeddings
         self._vectors = vectors
         self._limits = limits
-        self._describer = describer
+        self._images = images
+        self._videos = videos
 
     async def requeue_waiting(self, queue: JobQueue) -> None:
         """Queue all that wait or were abandoned. Those already queued stay as they are."""
@@ -166,11 +171,7 @@ class IngestionService:
                 logger.warning("document_to_ingest_not_found")
                 return None
             document, is_busy = row
-            if (
-                document.type not in PROCESSED_TYPES
-                or document.status in (DocumentStatus.READY, DocumentStatus.FAILED)
-                or is_busy
-            ):
+            if document.status in (DocumentStatus.READY, DocumentStatus.FAILED) or is_busy:
                 logger.info("ingestion_skipped", status=document.status)
                 return None
             claim = _Claim(uuid4(), owner_id, document_id, document.attempts + 1)
@@ -235,17 +236,19 @@ class IngestionService:
         with TemporaryDirectory(prefix="documind-") as folder:
             path = Path(folder, "document")
             await self._storage.load(document.storage_key, path)
-            if document.type is ContentType.IMAGE:
-                description = await self._describe_image(document, claim, path)
-                tokenize = await run_in_thread(load_tokenizer)
-                chunks = [ChunkText(0, None, description)]
-                tokens = [tokenize(description)]
-            else:
+            if document.type is ContentType.PDF:
                 pdf_chunks = await extract_chunks(path, self._limits)
                 chunks = [
                     ChunkText(i, chunk.page, chunk.text) for i, chunk in enumerate(pdf_chunks)
                 ]
                 tokens = [chunk.tokens for chunk in pdf_chunks]
+            else:
+                if document.type is ContentType.IMAGE:
+                    chunks = [ChunkText(0, None, await self._describe_image(document, claim, path))]
+                else:
+                    chunks = await self._describe_video(claim, path)
+                tokenize = await run_in_thread(load_tokenizer)
+                tokens = [tokenize(chunk.text) for chunk in chunks]
 
         index = Index(
             id=claim.id,
@@ -262,7 +265,7 @@ class IngestionService:
         await self._remove_old_indexes(claim, old_indexes)
 
     async def _describe_image(self, document: Document, claim: _Claim, path: Path) -> str:
-        if self._describer is None:
+        if self._images is None:
             raise RuntimeError("There is no image describer")
         image = await convert_image(path)
         # Before anything is bought: if the storage is full, this attempt costs nothing.
@@ -272,7 +275,18 @@ class IngestionService:
             await run_in_thread(thumbnail.write_bytes, image.thumbnail)
             await self._storage.save(key, thumbnail)
         await self._check_claim(claim)  # a worker that was replaced must not spend money
-        return await self._describer.describe(claim.owner_id, claim.document_id, image)
+        return await self._images.describe(claim.owner_id, claim.document_id, image)
+
+    async def _describe_video(self, claim: _Claim, path: Path) -> list[ChunkText]:
+        if self._videos is None:
+            raise RuntimeError("There is no video describer")
+        passages = await self._videos.describe(
+            claim.owner_id, claim.document_id, path, lambda: self._check_claim(claim)
+        )
+        return [
+            ChunkText(i, None, passage.text, passage.start, passage.end)
+            for i, passage in enumerate(passages)
+        ]
 
     async def _fill_index(
         self,
@@ -342,6 +356,8 @@ class IngestionService:
                         position=chunk.position,
                         type=ContentType(index.type),
                         page=chunk.page,
+                        start_seconds=chunk.start_seconds,
+                        end_seconds=chunk.end_seconds,
                         token_count=len(tokens[chunk.position]),
                     )
                     for chunk in chunks

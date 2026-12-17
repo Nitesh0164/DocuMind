@@ -117,11 +117,13 @@ async def test_conversations_and_messages(
     assert await chats.everything() == before
 
 
-async def test_source_from_before_images_is_a_pdf(
-    client: AsyncClient, alice: Headers, chats: Chats, sessions: Sessions
+@pytest.mark.parametrize("missing", [{"type", "start_seconds", "end_seconds"}, {"end_seconds"}])
+async def test_sources_from_before_images_and_videos_can_be_read(
+    client: AsyncClient, alice: Headers, chats: Chats, sessions: Sessions, missing: set[str]
 ) -> None:
     chat = await chats.add(alice, "Old")
-    old = {name: value for name, value in SOURCE.model_dump(mode="json").items() if name != "type"}
+    complete = SOURCE.model_dump(mode="json")
+    old = {name: value for name, value in complete.items() if name not in missing}
     async with sessions() as session:
         await session.execute(
             update(Message).where(Message.role == "assistant").values(sources=[old])
@@ -130,7 +132,7 @@ async def test_source_from_before_images_is_a_pdf(
 
     page = await client.get(f"{URL}/{chat.id}", headers=alice)
 
-    assert page.json()["messages"][1]["sources"] == [old | {"type": "pdf"}]
+    assert page.json()["messages"][1]["sources"] == [complete]
 
 
 async def test_answer_without_sources_is_a_refusal(

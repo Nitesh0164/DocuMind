@@ -81,14 +81,27 @@ class EmbeddingResult:
     uncertain_attempts: int = 0  # as in LLMResult
 
 
-class PaidModel(Protocol):
-    """What the cost guard needs to know about a model."""
+@dataclass(frozen=True)
+class TranscriptionResult:
+    """What is said in a sound file. Empty if nobody speaks."""
+
+    text: str = field(repr=False)
+    seconds: Decimal | None  # what we pay for. None if the model did not say it
+    uncertain_attempts: int = 0  # as in LLMResult
+
+
+class NamedModel(Protocol):
+    """What a usage row says about a model."""
 
     @property
     def name(self) -> str: ...
 
     @property
     def model(self) -> str: ...
+
+
+class PaidModel(NamedModel, Protocol):
+    """A model that is paid per token."""
 
     @property
     def price(self) -> Price: ...
@@ -104,6 +117,10 @@ class LLMProvider(PaidModel, Protocol):
 
     def highest_image_tokens(self, image: ImageInput) -> int:
         """A number of input tokens that this image cannot exceed."""
+        ...
+
+    def expected_image_tokens(self, image: ImageInput) -> int:
+        """About the number of input tokens that this image will need."""
         ...
 
     async def complete(
@@ -127,6 +144,20 @@ class EmbeddingProvider(PaidModel, Protocol):
 
     async def embed(self, texts: Sequence[Sequence[int]]) -> EmbeddingResult:
         """Each text is a list of token numbers. Raises an LLMError."""
+        ...
+
+
+class TranscriptionProvider(NamedModel, Protocol):
+    """A model that writes down what is said."""
+
+    @property
+    def price_per_minute(self) -> Decimal: ...
+
+    @property
+    def max_attempts(self) -> int: ...
+
+    async def transcribe(self, wav: bytes) -> TranscriptionResult:
+        """Raises an LLMError."""
         ...
 
 

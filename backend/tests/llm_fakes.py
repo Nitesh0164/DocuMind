@@ -13,6 +13,7 @@ from tenacity import wait_none
 from app.core.config import OpenAIModel
 from app.llm.openai_embeddings import DIMENSIONS, OpenAIEmbeddings
 from app.llm.openai_provider import OpenAIProvider
+from app.llm.openai_transcription import OpenAITranscription
 
 API_KEY = "sk-fake-key-1234"
 PROMPT = "private prompt text"
@@ -137,6 +138,30 @@ class FakeOpenAI:
 
     def provider(self, model: OpenAIModel = "gpt-6-luna") -> OpenAIProvider:
         return OpenAIProvider(self.client, model, wait=wait_none())
+
+
+def spoken(text: str, seconds: float | None = 30) -> httpx2.Response:
+    """A transcription in OpenAI's format."""
+    usage = None if seconds is None else {"type": "duration", "seconds": seconds}
+    return httpx2.Response(200, json={"text": text, "languages": [], "usage": usage})
+
+
+class FakeSpeech(FakeOpenAI):
+    """Answers requests for transcriptions. Remembers the sound files instead of JSON."""
+
+    def __init__(self, *replies: Reply | Callable[[], Reply]) -> None:
+        super().__init__(*replies)
+        self.sounds: list[bytes] = []
+
+    async def _handle(self, request: httpx2.Request) -> httpx2.Response:
+        body = await request.aread()
+        assert b"gpt-transcribe" in body
+        self.sounds.append(body[body.index(b"RIFF") :])
+        # The rest is the same, but it expects JSON.
+        return await super()._handle(httpx2.Request("POST", request.url, json={}))
+
+    def transcription(self) -> OpenAITranscription:
+        return OpenAITranscription(self.client, wait=wait_none())
 
 
 def fake_vector(tokens: list[int]) -> list[float]:

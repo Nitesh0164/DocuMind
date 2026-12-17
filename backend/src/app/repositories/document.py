@@ -13,7 +13,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import PROCESSED_TYPES, Document, DocumentStatus
+from app.models import Document, DocumentStatus
 
 
 class DuplicateDocumentError(Exception):
@@ -191,7 +191,6 @@ class DocumentRepository:
         rows = await self._session.execute(
             select(Document.owner_id, Document.id)
             .where(
-                Document.type.in_(PROCESSED_TYPES),
                 or_(
                     Document.status == DocumentStatus.QUEUED,
                     and_(

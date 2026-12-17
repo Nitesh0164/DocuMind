@@ -7,11 +7,8 @@ export const DOCUMENTS_KEY = ['documents']
 export const MAX_LISTED = 100
 const POLL_MS = 2_000
 
-/** Videos are not processed yet. A waiting one would keep us asking forever. */
-function isInProgress(document: UserDocument): boolean {
-  return (
-    document.type !== 'video' && (document.status === 'queued' || document.status === 'processing')
-  )
+function isInProgress({ status }: UserDocument): boolean {
+  return status === 'queued' || status === 'processing'
 }
 
 /** The documents of the user. While one is processed, it asks for news every two seconds. */

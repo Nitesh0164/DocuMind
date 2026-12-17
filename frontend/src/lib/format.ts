@@ -36,6 +36,12 @@ export function formatSeconds(ms: number): string {
   return `${(ms / 1000).toFixed(1)} s`
 }
 
+/** A moment in a video, for example "1:05". */
+export function formatTimestamp(seconds: number): string {
+  const whole = Math.floor(seconds)
+  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`
+}
+
 /** An answer costs far less than a cent, so two decimals would always say "$0.00". */
 export function formatCost(dollars: string): string {
   return new Intl.NumberFormat('en-US', {

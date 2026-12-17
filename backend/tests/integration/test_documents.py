@@ -203,17 +203,16 @@ async def test_same_file_again_returns_the_first_document(
 # --- Processing ---
 
 
-async def test_only_new_files_that_can_be_processed_are_queued(
+async def test_only_new_files_are_queued(
     client: AsyncClient, alice: Headers, queue: FakeQueue, tmp_path: Path
 ) -> None:
     pdf = (await upload(client, alice)).json()["id"]
     await upload(client, alice)  # the same again
     image = (await upload(client, alice, PNG, "a.png")).json()["id"]
-    assert (
-        await upload(client, alice, make_video(tmp_path / "a.mp4", 1).read_bytes(), "a.mp4")
-    ).status_code == 201  # Phase 6.2
+    film = make_video(tmp_path / "a.mp4", 1).read_bytes()
+    video = (await upload(client, alice, film, "a.mp4")).json()["id"]
 
-    assert queue.queued == [UUID(pdf), UUID(image)]
+    assert queue.queued == [UUID(pdf), UUID(image), UUID(video)]
 
 
 async def set_failed(sessions: Sessions) -> None:
@@ -341,6 +340,33 @@ async def test_thumbnail_is_only_for_its_owner(
     assert foreign.json()["message"] == missing.json()["message"]
 
 
+async def test_video_is_only_for_its_owner_and_only_if_it_is_ready(
+    client: AsyncClient, alice: Headers, bob: Headers, sessions: Sessions, tmp_path: Path
+) -> None:
+    film = make_video(tmp_path / "a.mp4", 1).read_bytes()
+    video = (await upload(client, alice, film, "a.mp4")).json()["id"]
+    pdf = (await upload(client, alice)).json()["id"]
+    url = f"{URL}/{video}/video"
+    early = await client.get(url, headers=alice)
+    async with sessions() as session:
+        await session.execute(update(Document).values(status="ready", claim_id=uuid4()))
+        await session.commit()
+    no_video = await client.get(f"{URL}/{pdf}/video", headers=alice)
+    for answer in (early, no_video):
+        assert (answer.status_code, answer.json()["code"]) == (404, "video_not_found")
+
+    mine = await client.get(url, headers=alice)
+    assert (mine.status_code, mine.content) == (200, film)
+    assert mine.headers["content-type"] == "video/mp4"
+    assert mine.headers["x-content-type-options"] == "nosniff"
+    assert mine.headers["cache-control"] == "private, no-store"
+
+    foreign = await client.get(url, headers=bob)
+    missing = await client.get(f"{URL}/{uuid4()}/video", headers=bob)
+    for answer in (foreign, missing):
+        assert (answer.status_code, answer.json()["code"]) == (404, "document_not_found")
+
+
 async def test_all_routes_need_a_login(
     client: AsyncClient, alice: Headers, sessions: Sessions, upload_dir: Path
 ) -> None:
@@ -350,6 +376,7 @@ async def test_all_routes_need_a_login(
             (await client.get(URL, headers=headers)).status_code,
             (await client.get(f"{URL}/{uuid4()}", headers=headers)).status_code,
             (await client.get(f"{URL}/{uuid4()}/thumbnail", headers=headers)).status_code,
+            (await client.get(f"{URL}/{uuid4()}/video", headers=headers)).status_code,
         }
 
     assert await statuses({}) == {401}

@@ -39,7 +39,7 @@ class SearchUnavailableError(AppError):
 
 @dataclass(frozen=True)
 class Passage:
-    """A chunk that PostgreSQL has confirmed. The file name and page come from there too."""
+    """A chunk that PostgreSQL has confirmed. The file name and place come from there too."""
 
     chunk_id: UUID
     document_id: UUID
@@ -47,6 +47,8 @@ class Passage:
     page: int | None
     text: str = field(repr=False)
     type: ContentType = ContentType.PDF
+    start_seconds: float | None = None  # videos only
+    end_seconds: float | None = None
 
 
 class RetrievalService:
@@ -99,6 +101,8 @@ class RetrievalService:
                 page=places[chunk.id].page,
                 text=chunk.text,
                 type=places[chunk.id].type,
+                start_seconds=places[chunk.id].start_seconds,
+                end_seconds=places[chunk.id].end_seconds,
             )
             for chunk in best
         ]

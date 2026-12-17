@@ -70,7 +70,8 @@ GitHub Actions, Render.
 
 \## Cost rules (I have a $5 OpenAI budget)
 
-\- Use gpt-6-luna (the default, set by OPENAI\_MODEL) and text-embedding-3-small only.
+\- Use gpt-6-luna (the default, set by OPENAI\_MODEL) and text-embedding-3-small only, plus
+&#x20; gpt-transcribe for the speech in videos (approved for Phase 6.2).
 &#x20; Never switch to bigger models. gpt-4o-mini still works, but OpenAI shuts it down on
 &#x20; 2027-01-14.
 

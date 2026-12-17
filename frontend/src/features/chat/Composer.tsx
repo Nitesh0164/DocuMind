@@ -43,7 +43,7 @@ export function Composer({ chatId, isCurrent }: { chatId: string | null; isCurre
           variant="ghost"
           size="icon"
           aria-label="Upload files"
-          title="Upload PDF, PNG or JPG files"
+          title="Upload PDF, PNG, JPG or MP4 files"
           onClick={openFilePicker}
           className="text-muted-foreground my-0.5"
         >

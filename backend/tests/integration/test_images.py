@@ -20,9 +20,9 @@ from app.schemas.chat import ChatDone
 from app.services.chat import ChatService
 from app.services.cost_guard import CostGuard
 from app.services.embeddings import EmbeddingService
-from app.services.image_description import ImageDescriber
 from app.services.ingestion import RetryLaterError
 from app.services.llm import LLMService
+from app.services.media_texts import MediaTexts
 from app.services.retrieval import RetrievalService
 from app.storage.base import StorageError, thumbnail_key
 from app.storage.local import LocalStorage
@@ -152,7 +152,7 @@ async def test_stopping_the_worker_does_not_lose_an_answer_that_has_arrived(
 ) -> None:
     world.vision = FakeOpenAI(described())
     saving, go_on, saved = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    save = ImageDescriber._save
+    save = MediaTexts._save
 
     async def slow_save(*args: Any, **values: Any) -> None:  # noqa: ANN401
         saving.set()
@@ -160,7 +160,7 @@ async def test_stopping_the_worker_does_not_lose_an_answer_that_has_arrived(
         await save(*args, **values)
         saved.set()
 
-    monkeypatch.setattr(ImageDescriber, "_save", slow_save)
+    monkeypatch.setattr(MediaTexts, "_save", slow_save)
     task = asyncio.create_task(world.run(image))
     await saving.wait()
     task.cancel()
@@ -267,7 +267,7 @@ async def test_missing_text_is_not_hidden(world: World, image: Document) -> None
 
     [(text, _, _)] = (await world.vectors(image)).values()
     assert "**Description:** A page.\n" in text
-    assert text.endswith("[The image contains more text, which is missing here.]")
+    assert text.endswith("[There is more text, which is missing here.]")
 
 
 async def test_full_storage_costs_nothing(
