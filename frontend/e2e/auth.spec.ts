@@ -1,35 +1,5 @@
-import { expect, test, type Page } from '@playwright/test'
-
-/** Plays the backend. Everything that a test does not expect is refused. */
-async function fakeBackend(page: Page): Promise<void> {
-  await page.route('**/api/v1/**', (route) => {
-    const path = new URL(route.request().url()).pathname.replace('/api/v1', '')
-    switch (path) {
-      case '/auth/login':
-      case '/auth/refresh':
-        return route.fulfill({
-          json: {
-            access_token: 'access',
-            refresh_token: 'refresh',
-            token_type: 'bearer',
-            expires_in: 900,
-          },
-        })
-      case '/auth/me':
-        return route.fulfill({
-          json: {
-            id: '1',
-            email: 'anna@example.com',
-            full_name: 'Anna Muster',
-            role: 'user',
-            created_at: '2026-12-17',
-          },
-        })
-      default:
-        return route.fulfill({ status: 404, json: { code: 'not_found', message: path } })
-    }
-  })
-}
+import { expect, test } from '@playwright/test'
+import { fakeBackend, getOverflow, logOut } from './backend.ts'
 
 test.beforeEach(({ page }) => fakeBackend(page))
 
@@ -71,12 +41,6 @@ test('shows the panel only if both halves have enough room', async ({ page }) =>
   await expect(page.getByRole('complementary')).toBeHidden()
 })
 
-function getOverflow(page: Page): Promise<number> {
-  return page.evaluate(
-    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-  )
-}
-
 // 320 px is also what remains of 1280 px at 400% zoom.
 for (const width of [320, 390, 768, 1072, 1440]) {
   test(`fits into ${width} px`, async ({ page }) => {
@@ -95,7 +59,7 @@ for (const width of [320, 390, 768, 1072, 1440]) {
     await page.goto('/')
     await expect(page.getByText('AM', { exact: true })).toBeVisible() // the initials
     expect(await getOverflow(page)).toBe(0)
-    await expect(page.getByRole('button', { name: 'Log out' })).toBeInViewport({ ratio: 1 })
+    await expect(page.getByRole('button', { name: 'Anna Muster' })).toBeInViewport({ ratio: 1 })
   })
 }
 
@@ -112,7 +76,7 @@ test('works with the keyboard alone', async ({ page }) => {
   await page.keyboard.press('Tab')
   await expect(page.getByRole('button', { name: 'Log in' })).toBeFocused()
   await page.keyboard.press('Enter')
-  await expect(page.getByRole('heading', { name: 'You are logged in' })).toBeVisible()
+  await expect(page.getByRole('heading', { level: 1, name: 'Documents' })).toBeVisible()
 })
 
 test('stays logged in after a reload, and not after the logout', async ({ page }) => {
@@ -120,13 +84,13 @@ test('stays logged in after a reload, and not after the logout', async ({ page }
   await page.getByLabel('Email').fill('anna@example.com')
   await page.getByLabel('Password', { exact: true }).fill('a long password')
   await page.getByRole('button', { name: 'Log in' }).click()
-  const heading = page.getByRole('heading', { name: 'You are logged in' })
+  const heading = page.getByRole('heading', { level: 1, name: 'Documents' })
   await expect(heading).toBeVisible()
 
   await page.reload()
   await expect(heading).toBeVisible()
 
-  await page.getByRole('button', { name: 'Log out' }).click()
+  await logOut(page)
   await expect(page).toHaveURL('/login')
   expect(await page.evaluate(() => sessionStorage.length + localStorage.length)).toBe(0)
   await page.goBack()

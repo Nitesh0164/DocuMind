@@ -1,9 +1,10 @@
-import { Route, Routes } from 'react-router'
+import { Navigate, Route, Routes } from 'react-router'
 import { LoginPage } from '@/features/auth/LoginPage'
 import { RegisterPage } from '@/features/auth/RegisterPage'
 import { GuestRoute, ProtectedRoute } from '@/features/auth/RouteGuards'
-import { HomePage } from '@/features/home/HomePage'
+import { DocumentsPage } from '@/features/documents/DocumentsPage'
 import { NotFoundPage } from '@/features/home/NotFoundPage'
+import { AppLayout } from '@/layout/AppLayout'
 
 function App() {
   return (
@@ -13,7 +14,11 @@ function App() {
         <Route path="/register" element={<RegisterPage />} />
       </Route>
       <Route element={<ProtectedRoute />}>
-        <Route index element={<HomePage />} />
+        <Route element={<AppLayout />}>
+          {/* Phase 5.2b puts the chat here. */}
+          <Route index element={<Navigate to="/documents" replace />} />
+          <Route path="/documents" element={<DocumentsPage />} />
+        </Route>
       </Route>
       <Route path="*" element={<NotFoundPage />} />
     </Routes>

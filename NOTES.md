@@ -1790,3 +1790,85 @@ still give "Good" only from 12 characters with mixed kinds, or from 16. Rejected
 
 **Gotchas:** The strength meter used "three kinds of characters" without a length. With the new
 minimum, `Ab1!Cd2?E` would have been "Good".
+
+## 2026-12-17 — Phase 5.2a: App layout, documents and upload
+
+**Built:** The app now looks like Design 7: header with a user menu, sidebar, and a page for the
+documents. You can upload PDFs and watch their status change until they are ready.
+
+**Files (all in `frontend`):**
+- New in `src/layout`: `AppLayout.tsx`, `Sidebar.tsx`, `MobileMenu.tsx`, `UserMenu.tsx`
+- New in `src/features/documents`: `DocumentsPage.tsx`, `DocumentList.tsx`,
+  `DocumentStatusLabel.tsx`, `UploadArea.tsx`, `UploadProvider.tsx`, `upload-context.ts`,
+  `useDocuments.ts`, `useFileDrop.ts`, `file-check.ts`, `document-types.ts`, `documents.test.tsx`
+- New: `src/api/documents.ts`, `src/lib/format.ts`, `src/test/app.tsx`, `e2e/backend.ts`,
+  `e2e/documents.spec.ts`
+- Changed: `App.tsx`, `Header.tsx`, `api/client.ts`, `api/types.ts`, `button.tsx`, `icons.tsx`,
+  `AuthPanels.tsx`, `package.json`, `package-lock.json`, and the existing tests
+- Removed: `HomePage.tsx`, which was only a placeholder
+
+**How it works:**
+1. `AppLayout` is around every page of a logged-in user. The page itself appears in its `<Outlet>`.
+2. `useDocuments` loads the list. The sidebar and the page use the same data, so there is one
+   request and not two.
+3. While a PDF waits or is processed, the list is loaded again every two seconds. Then it stops.
+4. `UploadProvider` takes files from the button, the sidebar or a drop anywhere on the page. It
+   checks them and sends them one after the other.
+5. A new document appears in the list at once. Duplicates and problems stay visible until the user
+   removes them.
+
+**Key concepts:**
+- **Server state:** data that belongs to the server, such as the documents. TanStack Query keeps a
+  copy, shares it and knows when to load it again. `useState` is only for things of the page.
+- **Polling:** asking again and again for news. Simple, and good enough for a few seconds.
+- **Context provider above the pages:** it stays when the page changes, so an upload continues.
+- **`forwardRef`:** lets a parent reach the real button inside of our component. Radix needs it to
+  give the keyboard focus back when a menu closes. React 19 does not need it any more.
+- **`multipart/form-data`:** the format for files. The browser writes the header itself, because
+  only it knows the line that separates the parts.
+
+**Decisions:**
+- **Polling, not WebSockets.** The API has no push, and a list of at most 100 is small.
+- **Only PDFs.** The API also takes images and videos, but nothing processes them before Phase 6.
+  They would wait forever. Old ones are shown as "Not supported yet", and we do not poll for them.
+- **One upload after the other.** Parallel uploads of 20 MB would slow each other down, and the
+  order of the list would be random.
+- **`radix-ui` for the menus.** Focus, Escape and arrow keys are hard to get right. Rejected: our
+  own menu. The JavaScript grew from 86 to 121 KB (compressed), mostly because of this.
+- **Left out:** New Chat, Chat and Chat History (5.2b and 5.2c), and for now everything without a
+  function: model selector, notifications, settings, help, and the "•••" menu of a document.
+
+**Known limits:**
+- No progress in percent, because `fetch` does not report it for uploads.
+- Uploads in progress are lost when the page is reloaded.
+- `MAX_UPLOAD_MB` in `file-check.ts` must be changed by hand if the backend changes it.
+
+**Commands:** `docker compose up -d --build frontend` (there is a new package), then
+http://localhost:5173. Checks in Chrome: `npm run test:e2e`.
+
+**Verified:**
+- 58 frontend tests, 17 checks in Chrome, ESLint and the build. The backend has not changed, so its
+  tests were not run.
+- Positions, sizes and colours of the header and the sidebar are compared with the rendered export
+  of Design 7.
+- The whole way with the real API, worker, PostgreSQL and ChromaDB in a separate copy, and with a
+  fake OpenAI: three PDFs became ready, then the polling stopped. Also a duplicate, a fake PDF, a
+  damaged PDF, and uploading the damaged one again.
+
+**Interview Q&A:**
+1. *How does the user see that a document is ready?* The page asks every two seconds, but only while
+   something is in progress. For many users, I would let the server push the news.
+2. *What happens to waiting uploads after a logout?* They are cancelled. Otherwise the next file
+   would go into the account of the next user in the same tab. There is a test for this.
+3. *Why check a file in the browser if the server does it too?* To answer before 20 MB are sent. The
+   server also looks at the content, because a name like `x.pdf` proves nothing.
+
+**Gotchas:**
+- **The focus was lost after closing the menu.** Our `Button` had no `forwardRef`. The tests in jsdom
+  only printed a warning. The check in a real Chrome failed.
+- **The list was loaded twice after the login,** by the sidebar and then by the page. A `staleTime`
+  of five seconds lets them share it.
+- **A file that misses the drop area replaces the whole app,** because the browser opens it. So the
+  whole window takes files.
+- **Vite 8 allows one dev server per folder.** Stop `npm run dev` before `npm run test:e2e`. The one
+  in Docker does not matter.

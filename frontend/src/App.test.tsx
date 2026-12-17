@@ -1,61 +1,17 @@
-import { QueryClientProvider } from '@tanstack/react-query'
-import { render, screen } from '@testing-library/react'
-import userEvent, { type UserEvent } from '@testing-library/user-event'
-import { MemoryRouter } from 'react-router'
+import { screen } from '@testing-library/react'
+import type { UserEvent } from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
 import { startSession } from '@/api/session'
-import { AuthProvider } from '@/features/auth/AuthProvider'
-import { createQueryClient } from '@/lib/queryClient'
-import { apiError, deferred, fakeApi, json, type FakeRequest } from '@/test/fakeApi'
-import App from './App.tsx'
+import { openApp, tokensFor, userNamed, workingBackend } from '@/test/app'
+import { apiError, deferred, fakeApi, json } from '@/test/fakeApi'
 
 const PASSWORD = 'correct horse battery'
-
-function tokensFor(name: string) {
-  return {
-    access_token: name,
-    refresh_token: `${name}-refresh`,
-    token_type: 'bearer' as const,
-    expires_in: 900,
-  }
-}
-
-function userNamed(name: string) {
-  return {
-    id: '1',
-    email: `${name}@example.com`,
-    full_name: `${name} Muster`,
-    role: 'user',
-    created_at: '',
-  }
-}
-
-/** A backend in which everything works. The access token is the name of the user. */
-function workingBackend({ path, token, body }: FakeRequest): Response {
-  if (path === '/auth/me') return json(200, userNamed(token ?? ''))
-  const { email } = body as { email: string }
-  if (path === '/auth/register') return json(201, userNamed(email.replace('@example.com', '')))
-  return json(200, tokensFor(email.replace('@example.com', '')))
-}
-
-function openApp(path = '/') {
-  render(
-    <QueryClientProvider client={createQueryClient()}>
-      <AuthProvider>
-        <MemoryRouter initialEntries={[path]}>
-          <App />
-        </MemoryRouter>
-      </AuthProvider>
-    </QueryClientProvider>,
-  )
-  return userEvent.setup()
-}
 
 const nameField = () => screen.getByLabelText('Full name')
 const emailField = () => screen.getByLabelText(/^(Work email|Email)$/)
 const passwordField = () => screen.getByLabelText('Password')
 const confirmationField = () => screen.getByLabelText('Confirm password')
-const loggedIn = () => screen.findByRole('heading', { name: 'You are logged in' })
+const loggedIn = () => screen.findByRole('heading', { level: 1, name: 'Documents' })
 
 async function fillRegistration(user: UserEvent, changes: { confirmation?: string } = {}) {
   await user.type(nameField(), ' anna Muster ')
@@ -74,7 +30,7 @@ describe('login', () => {
     await user.type(passwordField(), `${PASSWORD}{Enter}`)
 
     expect(await loggedIn()).toBeVisible()
-    expect(document.title).toBe('Home – DocuMind')
+    expect(document.title).toBe('Documents – DocuMind')
   })
 
   it('shows the answer of the server to a wrong password and keeps the input', async () => {
@@ -134,7 +90,12 @@ describe('registration', () => {
 
     expect(await loggedIn()).toBeVisible()
     expect(screen.getByRole('banner')).toHaveTextContent('AManna Muster')
-    expect(requests.map((sent) => sent.path)).toEqual(['/auth/register', '/auth/login', '/auth/me'])
+    expect(requests.map((sent) => sent.path)).toEqual([
+      '/auth/register',
+      '/auth/login',
+      '/auth/me',
+      '/documents',
+    ])
     // The second password is missing here on purpose: only the browser checks it.
     expect(requests[0]?.body).toEqual({
       full_name: 'anna Muster',
@@ -229,9 +190,10 @@ describe('session', () => {
     startSession(tokensFor('anna'))
     const user = openApp('/')
     await loggedIn()
-    expect(screen.getAllByText('anna@example.com')).not.toHaveLength(0)
 
-    await user.click(screen.getByRole('button', { name: 'Log out' }))
+    await user.click(screen.getByRole('button', { name: 'anna Muster' }))
+    expect(screen.getByText('anna@example.com')).toBeVisible()
+    await user.click(screen.getByRole('menuitem', { name: 'Log out' }))
     expect(await screen.findByRole('heading', { name: 'Welcome back' })).toBeVisible()
     expect(screen.queryByText(/session has ended/)).not.toBeInTheDocument()
     expect(sessionStorage).toHaveLength(0)
@@ -239,12 +201,16 @@ describe('session', () => {
     await user.type(emailField(), 'ben@example.com')
     await user.type(passwordField(), `${PASSWORD}{Enter}`)
     await loggedIn()
-    expect(screen.getAllByText('ben@example.com')).not.toHaveLength(0)
-    expect(screen.queryByText('anna@example.com')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'ben Muster' })).toBeVisible()
+    expect(screen.queryByText(/anna/)).not.toBeInTheDocument()
   })
 
   it('shows the email of an old account that has no name', async () => {
-    fakeApi(() => json(200, { ...userNamed('anna'), full_name: null }))
+    fakeApi((sent) =>
+      sent.path === '/auth/me'
+        ? json(200, { ...userNamed('anna'), full_name: null })
+        : workingBackend(sent),
+    )
     startSession(tokensFor('anna'))
     openApp('/')
     await loggedIn()

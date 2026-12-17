@@ -25,7 +25,7 @@ export function fakeApi(answer: (request: FakeRequest) => Answer): FakeRequest[]
       method: init.method ?? 'GET',
       path: url.replace('/api/v1', ''),
       token: new Headers(init.headers).get('Authorization')?.replace('Bearer ', '') ?? null,
-      body: typeof init.body === 'string' ? JSON.parse(init.body) : null,
+      body: typeof init.body === 'string' ? JSON.parse(init.body) : (init.body ?? null),
     }
     requests.push(request)
     // Like the real one: a cancelled request fails, even if the answer is on its way.

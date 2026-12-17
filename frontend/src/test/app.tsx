@@ -1,0 +1,50 @@
+import { QueryClientProvider } from '@tanstack/react-query'
+import { render } from '@testing-library/react'
+import userEvent, { type UserEvent } from '@testing-library/user-event'
+import { MemoryRouter } from 'react-router'
+import App from '@/App'
+import { AuthProvider } from '@/features/auth/AuthProvider'
+import { createQueryClient } from '@/lib/queryClient'
+import { json, type FakeRequest } from './fakeApi.ts'
+
+export function tokensFor(name: string) {
+  return {
+    access_token: name,
+    refresh_token: `${name}-refresh`,
+    token_type: 'bearer' as const,
+    expires_in: 900,
+  }
+}
+
+export function userNamed(name: string) {
+  return {
+    id: '1',
+    email: `${name}@example.com`,
+    full_name: `${name} Muster`,
+    role: 'user',
+    created_at: '',
+  }
+}
+
+/** A backend in which everything works. The access token is the name of the user. */
+export function workingBackend({ path, token, body }: FakeRequest): Response {
+  if (path === '/auth/me') return json(200, userNamed(token ?? ''))
+  if (path === '/documents') return json(200, { items: [] })
+  const { email } = body as { email: string }
+  if (path === '/auth/register') return json(201, userNamed(email.replace('@example.com', '')))
+  return json(200, tokensFor(email.replace('@example.com', '')))
+}
+
+export function openApp(path = '/'): UserEvent {
+  render(
+    <QueryClientProvider client={createQueryClient()}>
+      <AuthProvider>
+        <MemoryRouter initialEntries={[path]}>
+          <App />
+        </MemoryRouter>
+      </AuthProvider>
+    </QueryClientProvider>,
+  )
+  // The file picker of the app accepts only PDFs. Dropped files do not care, so test both.
+  return userEvent.setup({ applyAccept: false })
+}

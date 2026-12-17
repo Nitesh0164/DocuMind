@@ -1,4 +1,4 @@
-import { CheckIcon, PdfIcon } from '@/components/icons'
+import { CheckIcon, FileIcon } from '@/components/icons'
 
 // Only what works today. Images and videos come with Phase 6, and then also into these texts.
 
@@ -42,7 +42,7 @@ export function LoginPanel() {
           <span className="bg-secondary rounded-md px-1.5 py-px text-xs font-semibold">[1]</span>
         </p>
         <p className="flex items-center gap-2.5 rounded-xl border px-3 py-2.5 text-[13px]">
-          <PdfIcon width={20} height={24} />
+          <FileIcon width={20} height={24} />
           <span className="flex-1 font-semibold">security-policy.pdf</span>
           <span className="text-muted-foreground">p. 4</span>
         </p>

@@ -24,3 +24,16 @@ export interface AccessToken {
 export interface TokenPair extends AccessToken {
   refresh_token: string
 }
+
+/** Called "document" in the API. That name already belongs to the page in a browser. */
+export interface UserDocument {
+  id: string
+  filename: string
+  type: 'pdf' | 'image' | 'video'
+  size_bytes: number
+  status: 'queued' | 'processing' | 'ready' | 'failed'
+  /** Says why, if the status is "failed". */
+  error_message: string | null
+  created_at: string
+  updated_at: string
+}

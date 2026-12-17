@@ -27,7 +27,16 @@ export interface RequestOptions {
   method?: 'GET' | 'POST'
   /** Sent as JSON. */
   json?: unknown
+  /** Sent as a form, for files. */
+  form?: FormData
   signal?: AbortSignal
+  timeoutMs?: number
+}
+
+/** For the few requests whose status says more than "it worked". */
+export interface Answer<T> {
+  status: number
+  data: T
 }
 
 function isErrorBody(body: unknown): body is ErrorBody {
@@ -54,23 +63,28 @@ async function readError(response: Response): Promise<ApiError> {
   )
 }
 
-async function send<T>(path: string, options: RequestOptions, token?: string): Promise<T> {
+async function send<T>(
+  path: string,
+  options: RequestOptions,
+  token?: string,
+): Promise<Answer<T>> {
   const headers = new Headers()
   if (options.json !== undefined) headers.set('Content-Type', 'application/json')
   if (token) headers.set('Authorization', `Bearer ${token}`)
 
-  const timeout = AbortSignal.timeout(TIMEOUT_MS)
+  const timeout = AbortSignal.timeout(options.timeoutMs ?? TIMEOUT_MS)
   try {
     const response = await fetch(BASE_URL + path, {
       method: options.method ?? 'GET',
       headers,
-      body: options.json === undefined ? undefined : JSON.stringify(options.json),
+      // The browser itself adds the Content-Type of a form.
+      body: options.json === undefined ? options.form : JSON.stringify(options.json),
       signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
     })
     if (!response.ok) throw await readError(response)
-    const body = (await response.json()) as T
+    const data = (await response.json()) as T
     options.signal?.throwIfAborted() // logged out while the answer arrived
-    return body
+    return { status: response.status, data }
   } catch (error) {
     if (error instanceof ApiError) throw error
     options.signal?.throwIfAborted() // cancelled on purpose: not a problem to show
@@ -82,8 +96,8 @@ async function send<T>(path: string, options: RequestOptions, token?: string): P
 }
 
 /** For requests that need no login. */
-export function requestPublic<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  return send<T>(path, options)
+export async function requestPublic<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  return (await send<T>(path, options)).data
 }
 
 function isNotAuthenticated(error: unknown): boolean {
@@ -92,13 +106,13 @@ function isNotAuthenticated(error: unknown): boolean {
 
 async function fetchAccessToken(session: Session): Promise<string> {
   try {
-    const answer = await send<AccessToken>('/auth/refresh', {
+    const { data } = await send<AccessToken>('/auth/refresh', {
       method: 'POST',
       json: { refresh_token: session.refreshToken },
       signal: session.signal,
     })
-    session.accessToken = answer.access_token
-    return answer.access_token
+    session.accessToken = data.access_token
+    return data.access_token
   } catch (error) {
     // Only a clear "no" ends the login. If the network or the server is down, the token is
     // still good, and the user can try again.
@@ -116,7 +130,10 @@ function refresh(session: Session): Promise<string> {
 }
 
 /** For requests of the logged-in user. Refreshes the access token if it has expired. */
-export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+export async function requestAnswer<T>(
+  path: string,
+  options: RequestOptions = {},
+): Promise<Answer<T>> {
   const { session } = getSessionState()
   if (!session) throw new ApiError(401, 'not_authenticated', 'Please log in.')
 
@@ -141,4 +158,9 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     if (isNotAuthenticated(error)) expireSession(session) // once is enough: never loop
     throw error
   }
+}
+
+/** Like `requestAnswer`, but returns only the data. */
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  return (await requestAnswer<T>(path, options)).data
 }
