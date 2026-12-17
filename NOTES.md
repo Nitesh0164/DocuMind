@@ -53,7 +53,7 @@ the working rules are in `CLAUDE.md`.
 
 ### Phase 5 — Frontend
 
-- [ ] 5.1 Auth pages, protected routes, API client
+- [x] 5.1 Auth pages, protected routes, API client
 - [ ] 5.2 App layout, uploads, streaming chat, source cards
 
 ### Phase 6 — Multimodal
@@ -1495,3 +1495,95 @@ not at the normal price ($0.10).
   costs a point.
 - **A fake OpenAI must never share a database with the real one.** Otherwise the real run would
   use invented vectors. So a trial has a database of its own.
+
+## 2026-12-17 — Phase 5.1: Login, registration and API client
+
+**Built:** The first real pages of the frontend: login, registration and a protected start page,
+in the approved design "7 · Simple white". Behind them is an API client that renews expired
+tokens by itself. There is no chat and no upload yet: that is Phase 5.2.
+
+**Files:**
+- New in `frontend/src`: `api/` (`session.ts`, `client.ts`, `auth.ts`, `types.ts`),
+  `features/auth/`, `features/home/`, `components/`, `layout/Header.tsx`, `lib/`,
+  `test/fakeApi.ts`, `vite-env.d.ts`
+- New in `frontend`: `playwright.config.ts`, `e2e/auth.spec.ts`, `components.json`
+- Changed: `App.tsx`, `main.tsx`, `index.css`, `vite.config.ts`, both `tsconfig` files,
+  `package.json`, `favicon.svg`, `README.md`, and `docker-compose.yml` (address of the proxy)
+
+**How it works:**
+1. After the login, the access token (15 minutes) is kept in memory, and the refresh token
+   (7 days) in `sessionStorage`.
+2. `request()` adds the access token to each request. If the answer is 401, it gets a new access
+   token and repeats the request once.
+3. `AuthProvider` asks `GET /auth/me` who is logged in, and tells the whole app.
+4. `ProtectedRoute` sends visitors to the login page. After the login, they return to the page
+   they wanted.
+5. After a reload, the access token is gone. The refresh token brings a new one.
+
+**Key concepts:**
+- **Single flight:** if three requests fail at the same time, one refresh is enough. The others
+  wait for the same promise.
+- **Race condition:** the result depends on what happens first. Example: the user logs out while
+  a refresh is running, and the late answer would log them in again. Here each login is an
+  object of its own. A late answer changes only the old object, which nobody uses any more.
+- **XSS:** foreign JavaScript that runs in our page. It could read `sessionStorage`. React helps,
+  because it shows text as text and never as HTML.
+- **Reverse proxy:** the browser asks only Vite, and Vite passes `/api` on to the backend. For
+  the browser there is one address, so no CORS rules are needed.
+- **`aria-invalid` and `aria-describedby`:** they connect a field with its error text, so that a
+  screen reader reads both.
+
+**Decisions:**
+- **`sessionStorage` for the refresh token.** `localStorage` would keep it after the browser is
+  closed. An httpOnly cookie would be the safest, because JavaScript cannot read it, but it needs
+  changes in the backend.
+- **Refresh after a 401, not with a timer.** The clock of the user can be wrong, and the server
+  decides anyway.
+- **Only a 401 of the refresh ends the login.** If the server is down, the token is kept, and the
+  user can try again.
+- **All loaded data is thrown away at each login and logout**, and running requests are cancelled.
+  So the next user of the same tab sees nothing of the previous one.
+- **Own checks in the form, no form library.** There are two fields. The server has the last word.
+- **react-router 7, not 8.** Version 8 needs React 19.
+- **Two colours are not from the design**, which shows no form and no error: a darker edge for
+  fields (3.5:1 instead of 1.2:1) and a red for errors (6.6:1).
+
+**Known limits:**
+- The logout deletes the tokens in the browser only, because the API has no logout. A stolen
+  refresh token works until it expires, after 7 days at most.
+- Each tab has its own login.
+- The minimum of 12 characters is written down in the frontend too. If the backend changes it,
+  `validation.ts` must change as well.
+- Only Chrome was tested, and no real screen reader.
+
+**Commands:**
+- `make up`, then open http://localhost:5173
+- `npm --prefix frontend test` (fast) and `npm --prefix frontend run test:e2e` (needs Chrome, but
+  no backend)
+
+**Verified:**
+- ESLint, TypeScript and the build pass, 25 unit tests and 7 browser checks pass.
+- Against the real backend, with a temporary database that is deleted again: registration, login,
+  wrong password, email already taken, reload, logout, and a damaged token. After an access token
+  had really expired, three parallel requests caused one refresh.
+- With a stopped backend, the pages explain the problem and the login is kept.
+- Screenshots with 320, 390, 768 and 1440 px. The page loads nothing from other servers.
+- No OpenAI call was possible or made. The backend code was not changed.
+
+**Interview Q&A:**
+1. *What happens when the access token expires?* The API answers 401. The client gets a new one
+   with the refresh token and repeats the request once. Parallel requests share one refresh. If
+   the refresh token is refused as well, the user goes to the login page.
+2. *Where do you store tokens, and why?* The access token in memory, the refresh token in
+   `sessionStorage`. This survives a reload but not closing the tab. With XSS it could be read,
+   so an httpOnly cookie would be better. It needs a change in the backend.
+3. *What makes a form accessible?* Real labels, errors as text next to the field, not only in
+   red, the focus jumps to the first error, and everything works with the keyboard.
+
+**Gotchas:**
+- **`{ email: undefined }` has one key.** `Object.keys(errors).length === 0` was therefore false
+  for a correct form, and it was never sent. Check the values, not the number of keys.
+- **In React 18, a context needs `.Provider`.** `<AuthContext value=...>` works only in React 19.
+- **A disabled button loses the focus.** While sending, the button has `aria-disabled`, and the
+  code ignores a second click.
+- **New npm packages need a new image:** `docker compose up -d --build frontend`.

@@ -1,9 +1,22 @@
+import { Route, Routes } from 'react-router'
+import { LoginPage } from '@/features/auth/LoginPage'
+import { RegisterPage } from '@/features/auth/RegisterPage'
+import { GuestRoute, ProtectedRoute } from '@/features/auth/RouteGuards'
+import { HomePage } from '@/features/home/HomePage'
+import { NotFoundPage } from '@/features/home/NotFoundPage'
+
 function App() {
   return (
-    <main>
-      <h1>DocuMind</h1>
-      <p>Chat with your PDFs, images and videos, with exact sources.</p>
-    </main>
+    <Routes>
+      <Route element={<GuestRoute />}>
+        <Route path="/login" element={<LoginPage />} />
+        <Route path="/register" element={<RegisterPage />} />
+      </Route>
+      <Route element={<ProtectedRoute />}>
+        <Route index element={<HomePage />} />
+      </Route>
+      <Route path="*" element={<NotFoundPage />} />
+    </Routes>
   )
 }
 

@@ -156,6 +156,9 @@ services:
   frontend:
     build: ./frontend
     init: true
+    environment:
+      # The dev server passes every /api request on to this address.
+      API_PROXY_TARGET: http://api:8000
     ports:
       - "127.0.0.1:5173:5173"
     healthcheck:
