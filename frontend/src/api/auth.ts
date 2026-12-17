@@ -7,8 +7,12 @@ export interface Credentials {
   password: string
 }
 
-export function register(credentials: Credentials): Promise<User> {
-  return requestPublic<User>('/auth/register', { method: 'POST', json: credentials })
+export interface NewAccount extends Credentials {
+  full_name: string
+}
+
+export function register(account: NewAccount): Promise<User> {
+  return requestPublic<User>('/auth/register', { method: 'POST', json: account })
 }
 
 export async function logIn(credentials: Credentials): Promise<void> {

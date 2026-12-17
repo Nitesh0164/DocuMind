@@ -1666,3 +1666,127 @@ http://localhost:8000/api/v1/docs
 - **`str(Decimal("0.00000031"))` is `"3.1E-7"`.** Format it with `f"{value:f}"`.
 - **The eval runner looked for the costs by `request_id`** and would have found $0 for the app.
   Now it takes the cost from `done`.
+
+## 2026-12-17 — Phase 5.1c: New login and registration pages
+
+**Built:** Login and registration now look like Designs 8 and 9: the form on the left, a grey panel
+on the right. New users give their name and type the password twice, and four bars show how strong
+it is. The header shows the name and its initials.
+
+**Files:**
+- Backend, new: `migrations/versions/20261217_1100_add_user_full_name.py`
+- Backend, changed: `models/user.py`, `schemas/auth.py`, `schemas/user.py`, `services/auth.py`,
+  `api/v1/auth.py`, and five test files
+- Frontend, new in `features/auth`: `AuthPanels.tsx`, `FormFields.tsx`, `useAuthForm.ts`,
+  `PasswordStrengthMeter.tsx`, `password-strength.ts`; also `lib/initials.ts`, and two test files
+- Frontend, changed: `AuthForm`, `AuthLayout`, `LoginPage`, `RegisterPage`, `validation.ts`,
+  `Header`, `HomePage`, `Logo`, `icons`, `button`, `input`, `index.css`, `api/auth.ts`,
+  `api/types.ts`, `App.test.tsx`, `e2e/auth.spec.ts`
+
+**How it works:**
+1. `users.full_name` is a new column that may be empty (`NULL`). Accounts from before have no name
+   and work as always. The header then shows their email address.
+2. `POST /auth/register` needs a `full_name`. `GET /auth/me` returns it, or `null`.
+3. `useAuthForm` holds what both pages share: the input, the errors, the focus and the sending.
+   Each page only lists its fields and its checks.
+4. The second password is compared in the browser and never sent.
+5. From 1072 px there are two halves, like in the design. Below that, only the form is shown.
+
+**Key concepts:**
+- **Safe migration:** adding a column that may be `NULL` changes no existing row. The old version
+  of the app can even keep running, because it does not know the column.
+- **Expand first, then use:** first the database gets the new column, then the new code starts.
+  The other way round, the new code would ask for a column that does not exist.
+- **Bidirectional characters:** invisible characters can turn the text around them, so a name
+  could look like another one. They are refused. All letters of all languages are allowed.
+- **Grapheme:** what people see as one character. "नि" is two for JavaScript. `Intl.Segmenter`
+  finds the real first character for the initials.
+
+**Decisions:**
+- **`NULL` for old accounts, no invented name.** A required column would need a name for
+  everybody. A rule in the database refuses empty texts, so "no name" always looks the same.
+- **The strength is only advice.** The one hard rule is still 12 characters. Rejected: the package
+  `zxcvbn`. It knows more bad passwords, but it is large. Our 30 lines look at the length, the
+  kinds of characters, some common words and the user's own name.
+- **Left out from the design:** Google login, "Forgot password?", "Keep me signed in", and Terms
+  and Privacy. Nothing stands behind them.
+- **Changed texts:** 12 characters and not 8, and only PDFs and pages until Phase 6. The example
+  on the login page is true: it is on page 4 of `sample_data/security-policy.pdf`.
+- **Darker edge of the form fields than in the design:** its contrast of 1.4:1 is too low.
+- **The panel is hidden on small screens.** The design puts it below the form, which makes the
+  registration about 1,800 px long on a phone.
+
+**Known limits:**
+- Old accounts cannot add a name, because there is no profile page.
+- The strength cannot know if a password was stolen somewhere else.
+- Going back (`alembic downgrade`) deletes all names.
+
+**Commands:**
+- Backup, always outside of the repository:
+  `docker exec documind-postgres-1 pg_dump -U documind -d documind -Fc > ../documind-backups/NAME.dump`
+  (in Git Bash; Windows PowerShell damages such a file)
+- Migration: `make migrate`. Then `docker compose up -d --build api worker frontend`
+- Chrome checks: `npm run test:e2e` in `frontend`
+
+**Verified:**
+- The backup was restored into a second database, and all rows were equal. After the migration of
+  the development database, all 4 accounts and 12 usage rows were unchanged.
+- That database has no documents. So a test migrates an old account with a document, forwards and
+  backwards, and compares both rows.
+- 196 targeted backend tests, 45 frontend tests, 9 checks in Chrome, ruff, mypy, ESLint and the
+  build. The full backend suite was not run.
+- The whole way through the pages with the real backend and a temporary database: three requests
+  after a real token expiry gave one refresh, and no name was in the logs.
+
+**Interview Q&A:**
+1. *How do you add a column to a table that is in use?* Allow `NULL`, so no row must change and
+   the old code still works. Migrate first, then start the new code. Before that, a backup that
+   was really restored once.
+2. *Why does the server not check the second password?* It only protects from typing errors, and
+   only the browser sees both fields. For the server, the second one has no new information.
+3. *Why no rule like "one number and one symbol"?* People then write `Password1!`. Length helps
+   more. So 12 characters are required, and the rest is advice.
+
+**Gotchas:**
+- **The initials made the header 24 px too wide on a screen of 320 px.** The checks had only looked
+  at login and registration. Now they also open the page after the login.
+- **`prettier --write` without a config changed the style of 42 files.** This project has none. The
+  options are `--no-semi --single-quote --print-width 100`, and only for files that you changed.
+- **The word for the strength needs a place that is always on the page.** Screen readers announce
+  changes inside of a `role="status"`, but often not a new one.
+
+## 2026-12-17 — Phase 5.1d: Password minimum of 9 characters
+
+**Built:** A new password needs at least 9 characters. Before, it was 12 (see Phase 5.1c).
+
+**Files:** `schemas/auth.py`, `validation.ts`, `password-strength.ts`, `RegisterPage.tsx`, and the
+tests `test_auth_routes.py`, `App.test.tsx`, `password-strength.test.ts`
+
+**How it works:** The server has the rule (`min_length=9`). The frontend has one constant,
+`MIN_PASSWORD_LENGTH`, and all its texts use it. Existing accounts are not affected, because the
+login does not check the length.
+
+**Key concepts:**
+- **Online and offline guessing:** online, an attacker must ask our server each time. Offline, they
+  have stolen the database and can try without limits. Argon2 makes each try slow, but short
+  passwords are still found first.
+
+**Decisions:** 9 characters are easier to accept for users, but weaker than 12. So the strength bars
+still give "Good" only from 12 characters with mixed kinds, or from 16. Rejected: the same bars for
+9 characters, because the advice would be wrong.
+
+**Commands:** `docker compose up -d --build api frontend`, then http://localhost:5173/register
+
+**Verified:** 50 backend tests, 46 frontend tests, 9 Chrome checks, ruff, mypy, ESLint and the build.
+8 characters are refused and 9 are accepted.
+
+**Interview Q&A:**
+1. *Why is the rule in the frontend and the backend?* The frontend answers faster. Only the backend
+   protects, because anybody can call the API without our page.
+2. *Is a minimum of 9 enough?* It is a compromise. Login attempts need a rate limit as well, which is
+   planned, and the bars recommend longer passwords.
+3. *What happens to old passwords when the rule changes?* Nothing. Only their hashes are stored, so
+   the length is not even known. The rule counts for new passwords.
+
+**Gotchas:** The strength meter used "three kinds of characters" without a length. With the new
+minimum, `Ab1!Cd2?E` would have been "Good".

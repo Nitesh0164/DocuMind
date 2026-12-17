@@ -15,5 +15,6 @@ class UserResponse(BaseModel):
 
     id: UUID
     email: str
+    full_name: str | None  # None for accounts from before we asked for it
     role: UserRole
     created_at: datetime

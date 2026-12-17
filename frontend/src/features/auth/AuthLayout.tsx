@@ -2,25 +2,26 @@ import type { ReactNode } from 'react'
 import { Logo } from '@/components/Logo'
 
 interface AuthLayoutProps {
-  title: string
   children: ReactNode
-  footer: ReactNode
+  /** The grey half. Small screens leave it out, because it only introduces the product. */
+  panel: ReactNode
 }
 
-/** The card in the middle of the login and the registration page. */
-export function AuthLayout({ title, children, footer }: AuthLayoutProps) {
+/** Two equal halves from 1072 px, like in the design: 2 x 520 px and the margin of the panel. */
+export function AuthLayout({ children, panel }: AuthLayoutProps) {
   return (
     // min-h and not h: on a small or zoomed screen, the page can scroll.
-    <main className="flex min-h-dvh flex-col items-center justify-center gap-6 px-4 py-8">
-      <div className="flex flex-col items-center gap-2 text-center">
-        <Logo />
-        <p className="text-muted-foreground text-[15px]">Your AI Document Research Assistant</p>
+    <div className="flex min-h-dvh">
+      <div className="flex min-w-0 flex-[1_1_520px] flex-col px-5 py-6 sm:px-14 sm:py-10">
+        <Logo small />
+        <main className="flex flex-1 items-center justify-center py-8">{children}</main>
+        <footer className="text-muted-foreground text-[13px]">
+          © {new Date().getFullYear()} DocuMind
+        </footer>
       </div>
-      <div className="bg-card flex w-full max-w-[420px] flex-col gap-5 rounded-[20px] border p-5 sm:p-7">
-        <h1 className="text-[22px] font-semibold">{title}</h1>
-        {children}
-      </div>
-      <p className="text-[15px]">{footer}</p>
-    </main>
+      <aside className="bg-muted border-panel m-4 hidden flex-[1_1_520px] flex-col justify-center rounded-3xl border p-14 min-[1072px]:flex">
+        {panel}
+      </aside>
+    </div>
   )
 }

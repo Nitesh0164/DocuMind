@@ -12,12 +12,14 @@
   --secondary: #f2f2f3;
   --muted: #f6f6f7;
   --muted-foreground: #5f6368;
+  --soft-foreground: #3c4043;
   --border: #e6e6e8;
+  --panel: #ececee;
   --success: #15803d;
   --highlight: #fff1a8;
 
-  /* Not in the design, which shows no form and no error. The edge of a form field must be
-     easier to see than other lines (contrast 3:1), and red text must be readable (4.5:1). */
+  /* Two differences from the design. Its edge of form fields is hard to see (contrast 1.4:1,
+     but 3:1 is needed), and it shows no errors. Red text needs a contrast of 4.5:1. */
   --input: #85888e;
   --destructive: #b42318;
 }
@@ -33,7 +35,9 @@
   --color-secondary: var(--secondary);
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
+  --color-soft-foreground: var(--soft-foreground);
   --color-border: var(--border);
+  --color-panel: var(--panel);
   --color-success: var(--success);
   --color-highlight: var(--highlight);
   --color-input: var(--input);

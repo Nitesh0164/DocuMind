@@ -8,7 +8,7 @@ export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputE
         ref={ref}
         // 16px: with a smaller text, iPhones zoom into the page when the field is tapped.
         className={cn(
-          'border-input bg-card placeholder:text-muted-foreground aria-invalid:border-destructive h-12 w-full min-w-0 rounded-xl border px-4 text-base',
+          'border-input bg-card placeholder:text-muted-foreground aria-invalid:border-destructive h-12 w-full min-w-0 rounded-xl border px-3.5 text-base',
           className,
         )}
         {...props}

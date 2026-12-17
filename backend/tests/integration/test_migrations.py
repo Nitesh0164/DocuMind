@@ -6,6 +6,7 @@ import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy import Connection, inspect, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.models import Base
@@ -92,3 +93,60 @@ async def test_migrated_tables_equal_the_models_exactly(db_engine: AsyncEngine) 
 
     assert {name for name, *_ in expected["columns"]} == MODEL_TABLES
     assert actual == expected
+
+
+async def test_names_are_added_without_touching_accounts_and_documents(
+    db_engine: AsyncEngine,
+) -> None:
+    """Starts with the database as it was before, and an account in it that has a document."""
+    rows = "SELECT to_jsonb(t) - 'full_name' FROM {} t"
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        await connection.run_sync(migrate, "c4e8a15f7b26")
+        await connection.execute(
+            text(
+                """
+                INSERT INTO users (id, email, password_hash)
+                VALUES ('00000000-0000-0000-0000-000000000001', 'old@example.com', 'hash');
+                """
+            )
+        )
+        await connection.execute(
+            text(
+                """
+                INSERT INTO documents (id, owner_id, filename, type, size_bytes, file_hash,
+                                       storage_key)
+                VALUES ('00000000-0000-0000-0000-000000000002',
+                        '00000000-0000-0000-0000-000000000001', 'old.pdf', 'pdf', 1,
+                        repeat('a', 64), 'key')
+                """
+            )
+        )
+
+        async def read() -> list[Any]:
+            return [
+                (await connection.scalars(text(rows.format(table)))).all()
+                for table in ("users", "documents")
+            ]
+
+        before = await read()
+        assert [len(table) for table in before] == [1, 1]
+
+        await connection.run_sync(migrate, "head")
+        assert await read() == before
+        assert (await connection.scalars(text("SELECT full_name FROM users"))).all() == [None]
+
+        await connection.run_sync(migrate, "c4e8a15f7b26")
+        assert await read() == before
+        await transaction.rollback()
+
+
+async def test_database_refuses_an_empty_name(db_engine: AsyncEngine) -> None:
+    async with db_engine.connect() as connection:
+        with pytest.raises(IntegrityError, match="ck_users_full_name_not_empty"):
+            await connection.execute(
+                text(
+                    "INSERT INTO users (id, email, password_hash, full_name)"
+                    " VALUES (gen_random_uuid(), 'a@example.com', 'x', '')"
+                )
+            )

@@ -33,3 +33,26 @@ export function LayersIcon(props: IconProps) {
     </Icon>
   )
 }
+
+export function CheckIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M20 6 9 17l-5-5" />
+    </Icon>
+  )
+}
+
+/** The outline of a PDF file, in red. */
+export function PdfIcon(props: IconProps) {
+  return (
+    <Icon
+      viewBox="0 0 26 30"
+      stroke="#D9473F"
+      strokeLinecap="butt"
+      strokeLinejoin="miter"
+      {...props}
+    >
+      <path d="M3 1h14l8 8v18a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V3a2 2 0 0 1 2-2z" />
+    </Icon>
+  )
+}

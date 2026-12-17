@@ -32,7 +32,9 @@ def errors(*statuses: HTTPStatus) -> dict[int | str, dict[str, Any]]:
     responses=errors(HTTPStatus.CONFLICT, HTTPStatus.UNPROCESSABLE_ENTITY),
 )
 async def register(body: RegisterRequest, service: AuthServiceDep) -> User:
-    return await service.register(body.email, body.password)
+    return await service.register(
+        full_name=body.full_name, email=body.email, password=body.password
+    )
 
 
 @router.post("/login", responses=errors(HTTPStatus.UNAUTHORIZED, HTTPStatus.UNPROCESSABLE_ENTITY))

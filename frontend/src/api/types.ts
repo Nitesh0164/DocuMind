@@ -9,6 +9,8 @@ export interface ErrorBody {
 export interface User {
   id: string
   email: string
+  /** null for accounts from before we asked for it */
+  full_name: string | null
   role: 'user' | 'admin'
   created_at: string
 }

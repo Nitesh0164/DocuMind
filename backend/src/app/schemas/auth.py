@@ -1,5 +1,6 @@
 """The shapes of registration, login and token requests."""
 
+import unicodedata
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, SecretStr
@@ -22,14 +23,40 @@ def _require_real_text(password: SecretStr) -> SecretStr:
 Password = Annotated[SecretStr, Field(max_length=128), AfterValidator(_require_real_text)]
 
 
+MAX_NAME_LENGTH = 100
+# Control characters, half characters and line ends.
+_FORBIDDEN_CATEGORIES = {"Cc", "Cs", "Zl", "Zp"}
+# They change the direction of the text around them, so a name could look like another one.
+_DIRECTION_MARKS = set("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
+def _clean_name(name: str) -> str:
+    """Accept the names of all countries. There is no list of "correct" characters."""
+    name = " ".join(name.split())  # also removes spaces at both ends
+    if not any(character.isalpha() for character in name):
+        raise ValueError("Enter a name")
+    if len(name) > MAX_NAME_LENGTH:
+        raise ValueError(f"Use at most {MAX_NAME_LENGTH} characters")
+    if any(
+        character in _DIRECTION_MARKS or unicodedata.category(character) in _FORBIDDEN_CATEGORIES
+        for character in name
+    ):
+        raise ValueError("The name contains invisible characters that are not allowed")
+    return name
+
+
+FullName = Annotated[str, AfterValidator(_clean_name)]
+
+
 class _StrictRequest(BaseModel):
     # Unknown fields are refused. Nobody can send "role": "admin" and hope it works.
     model_config = ConfigDict(extra="forbid")
 
 
 class RegisterRequest(_StrictRequest):
+    full_name: FullName
     email: Email
-    password: Annotated[Password, Field(min_length=12)]
+    password: Annotated[Password, Field(min_length=9)]
 
 
 class LoginRequest(_StrictRequest):

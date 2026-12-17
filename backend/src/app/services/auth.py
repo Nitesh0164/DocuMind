@@ -59,10 +59,15 @@ class AuthService:
         self._access_lifetime = timedelta(minutes=settings.access_token_minutes)
         self._refresh_lifetime = timedelta(days=settings.refresh_token_days)
 
-    async def register(self, email: str, password: SecretStr) -> User:
+    async def register(self, full_name: str, email: str, password: SecretStr) -> User:
         if await self._users.get_by_email(email):
             raise EmailTakenError("This email is already registered")
-        user = User(email=email, password_hash=await hash_password(password), role=UserRole.USER)
+        user = User(
+            full_name=full_name,
+            email=email,
+            password_hash=await hash_password(password),
+            role=UserRole.USER,
+        )
         try:
             await self._users.add(user)
         except DuplicateEmailError:

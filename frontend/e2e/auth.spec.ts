@@ -17,7 +17,13 @@ async function fakeBackend(page: Page): Promise<void> {
         })
       case '/auth/me':
         return route.fulfill({
-          json: { id: '1', email: 'anna@example.com', role: 'user', created_at: '2026-12-17' },
+          json: {
+            id: '1',
+            email: 'anna@example.com',
+            full_name: 'Anna Muster',
+            role: 'user',
+            created_at: '2026-12-17',
+          },
         })
       default:
         return route.fulfill({ status: 404, json: { code: 'not_found', message: path } })
@@ -27,44 +33,69 @@ async function fakeBackend(page: Page): Promise<void> {
 
 test.beforeEach(({ page }) => fakeBackend(page))
 
-test('looks like the approved design', async ({ page }) => {
-  await page.goto('/login')
-  await page.evaluate(() => document.fonts.ready)
+test('looks like the approved designs', async ({ page }) => {
+  // These numbers come from the HTML exports of "8 · Log in" and "9 · Register".
+  await page.setViewportSize({ width: 1440, height: 900 })
+  for (const { path, title, button, formWidth } of [
+    { path: '/login', title: 'Welcome back', button: 'Log in', formWidth: 400 },
+    { path: '/register', title: 'Create your account', button: 'Create account', formWidth: 420 },
+  ]) {
+    await page.goto(path)
+    await page.evaluate(() => document.fonts.ready)
+    expect(await page.evaluate(() => document.fonts.check('16px "Inter Variable"'))).toBe(true)
+    await expect(page.locator('body')).toHaveCSS('color', 'rgb(17, 17, 17)')
+    await expect(page.getByText('DocuMind', { exact: true })).toHaveCSS('font-size', '22px')
 
-  // These numbers come from the HTML export of "7 · Simple white".
-  await expect(page.locator('body')).toHaveCSS('color', 'rgb(17, 17, 17)')
-  await expect(page.locator('body')).toHaveCSS('font-family', /^"Inter Variable"/)
-  expect(await page.evaluate(() => document.fonts.check('16px "Inter Variable"'))).toBe(true)
+    const panel = page.getByRole('complementary')
+    expect(await panel.boundingBox()).toEqual({ x: 720, y: 16, width: 704, height: 868 })
+    await expect(panel).toHaveCSS('background-color', 'rgb(246, 246, 247)')
+    await expect(panel).toHaveCSS('border-radius', '24px')
+    await expect(panel.getByRole('heading', { level: 2 })).toHaveCSS('font-size', '36px')
 
-  const name = page.getByText('DocuMind', { exact: true })
-  await expect(name).toHaveCSS('font-size', '26px')
-  await expect(name).toHaveCSS('font-weight', '700')
-
-  const button = page.getByRole('button', { name: 'Log in' })
-  await expect(button).toHaveCSS('background-color', 'rgb(17, 17, 17)')
-  await expect(button).toHaveCSS('height', '52px')
-  await expect(button).toHaveCSS('border-radius', '14px')
-  await expect(button).toHaveCSS('font-size', '17px')
-
-  const card = page.locator('main > div').nth(1)
-  await expect(card).toHaveCSS('border-color', 'rgb(230, 230, 232)')
-  await expect(card).toHaveCSS('border-radius', '20px')
+    expect((await page.locator('form').boundingBox())?.width).toBe(formWidth)
+    await expect(page.getByRole('heading', { name: title })).toHaveCSS('font-size', '32px')
+    await expect(page.getByLabel(/email/i)).toHaveCSS('height', '48px')
+    await expect(page.getByLabel(/email/i)).toHaveCSS('border-radius', '12px')
+    const submit = page.getByRole('button', { name: button })
+    await expect(submit).toHaveCSS('background-color', 'rgb(17, 17, 17)')
+    await expect(submit).toHaveCSS('height', '50px')
+    await expect(submit).toHaveCSS('border-radius', '12px')
+  }
 })
 
+test('shows the panel only if both halves have enough room', async ({ page }) => {
+  await page.goto('/register')
+  await page.setViewportSize({ width: 1072, height: 900 })
+  await expect(page.getByRole('complementary')).toBeVisible()
+  await page.setViewportSize({ width: 1071, height: 900 })
+  await expect(page.getByRole('complementary')).toBeHidden()
+})
+
+function getOverflow(page: Page): Promise<number> {
+  return page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  )
+}
+
 // 320 px is also what remains of 1280 px at 400% zoom.
-for (const width of [320, 390, 768, 1440]) {
+for (const width of [320, 390, 768, 1072, 1440]) {
   test(`fits into ${width} px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 700 })
-    for (const path of ['/login', '/register']) {
+    for (const [path, firstField] of [
+      ['/login', 'Email'],
+      ['/register', 'Full name'],
+    ] as const) {
       await page.goto(path)
       await page.getByRole('button', { name: /^(Log in|Create account)$/ }).click()
-      await expect(page.getByLabel('Email')).toBeFocused()
-      const overflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-      )
-      expect(overflow).toBe(0)
-      await expect(page.getByRole('button', { name: 'Show password' })).toBeInViewport()
+      await expect(page.getByLabel(firstField)).toBeFocused()
+      expect(await getOverflow(page)).toBe(0)
     }
+
+    await page.evaluate(() => sessionStorage.setItem('documind.refresh_token', 'refresh'))
+    await page.goto('/')
+    await expect(page.getByText('AM', { exact: true })).toBeVisible() // the initials
+    expect(await getOverflow(page)).toBe(0)
+    await expect(page.getByRole('button', { name: 'Log out' })).toBeInViewport({ ratio: 1 })
   })
 }
 
