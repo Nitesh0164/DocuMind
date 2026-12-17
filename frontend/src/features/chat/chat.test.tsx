@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { logOut, startSession } from '@/api/session'
 import type { ChatDone } from '@/api/types'
@@ -10,8 +10,26 @@ const DONE: ChatDone = {
   message_id: 'message-1',
   refused: false,
   sources: [
-    { number: 1, document_id: 'd1', chunk_id: 'c1', filename: 'handbook.pdf', page: 3 },
-    { number: 2, document_id: 'd2', chunk_id: 'c2', filename: 'policy.pdf', page: null },
+    {
+      number: 1,
+      document_id: 'd1',
+      chunk_id: 'c1',
+      filename: 'handbook.pdf',
+      type: 'pdf',
+      page: 3,
+      start_seconds: null,
+      end_seconds: null,
+    },
+    {
+      number: 2,
+      document_id: 'd2',
+      chunk_id: 'c2',
+      filename: 'sign.png',
+      type: 'image',
+      page: null,
+      start_seconds: null,
+      end_seconds: null,
+    },
   ],
   cost_usd: '0.00031200',
   cost_is_estimate: false,
@@ -92,7 +110,7 @@ describe('an answer', () => {
 
     const inText = within(screen.getByText(/^See/))
     expect(inText.getByText('[7]').tagName).toBe('SPAN') // there is no source 7
-    await user.click(inText.getByRole('button', { name: 'Source 2: policy.pdf' }))
+    await user.click(inText.getByRole('button', { name: 'Source 2: sign.png' }))
 
     const panel = within(await screen.findByRole('dialog', { name: 'Sources & Citations' }))
     const [first, second] = panel.getAllByRole('listitem')
@@ -104,6 +122,132 @@ describe('an answer', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
+  it('shows the preview of an image, loaded with the login', async () => {
+    const createUrl = vi.fn(() => 'blob:preview')
+    const revokeUrl = vi.fn()
+    vi.stubGlobal(
+      'URL',
+      Object.assign(URL, { createObjectURL: createUrl, revokeObjectURL: revokeUrl }),
+    )
+    const requests = fakeApi((sent) => {
+      if (sent.path === '/chat') return answerWith('See [1] and [2].')
+      if (sent.path === '/documents/d2/thumbnail') return new Response('pixels')
+      return workingBackend(sent)
+    })
+    const user = openApp('/')
+    await user.type(await input(), 'Why?{Enter}')
+    await user.click(await within(await screen.findByText(/^See/)).findByText('[2]'))
+
+    const image = await screen.findByRole('img', { name: 'Preview of sign.png' })
+    expect(image).toHaveAttribute('src', 'blob:preview')
+    expect(createUrl).toHaveBeenCalledOnce()
+    const previews = requests.filter(({ path }) => path.endsWith('/thumbnail'))
+    expect(previews.map(({ path, token }) => [path, token])).toEqual([
+      ['/documents/d2/thumbnail', 'anna'],
+    ])
+
+    await user.click(screen.getByRole('button', { name: 'Close the sources' }))
+    expect(revokeUrl).toHaveBeenCalledExactlyOnceWith('blob:preview')
+  })
+
+  it('still shows the source if its preview is missing', async () => {
+    fakeApi((sent) => {
+      if (sent.path === '/chat') return answerWith('See [2].')
+      if (sent.path.endsWith('/thumbnail')) return apiError(404, 'thumbnail_not_found')
+      return workingBackend(sent)
+    })
+    const user = openApp('/')
+    await user.type(await input(), 'Why?{Enter}')
+    await user.click(await within(await screen.findByText(/^See/)).findByText('[2]'))
+
+    const panel = within(await screen.findByRole('dialog', { name: 'Sources & Citations' }))
+    await waitFor(() => expect(panel.getAllByRole('listitem')[1]).toHaveTextContent(/^2sign.png$/))
+    expect(panel.queryByRole('img')).not.toBeInTheDocument()
+  })
+
+  describe('with a video as its source', () => {
+    const VIDEO = {
+      document_id: 'd2',
+      chunk_id: 'c2',
+      filename: 'film.mp4',
+      type: 'video' as const,
+      page: null,
+    }
+    const sources = [
+      { ...VIDEO, number: 1, start_seconds: 30.2, end_seconds: 60.9 },
+      { ...VIDEO, number: 2, start_seconds: 60.9, end_seconds: 92 },
+    ]
+    const play = vi.fn(() => Promise.resolve())
+    const pause = vi.fn()
+
+    beforeEach(() => {
+      play.mockClear()
+      pause.mockClear()
+      // jsdom cannot play anything.
+      vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(play)
+      vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(pause)
+      vi.stubGlobal(
+        'URL',
+        Object.assign(URL, { createObjectURL: () => 'blob:film', revokeObjectURL: vi.fn() }),
+      )
+    })
+
+    async function openSources(video: () => Response) {
+      const requests = fakeApi((sent) => {
+        if (sent.path === '/chat') return answerWith('First [1], then [2].', { sources })
+        if (sent.path === '/documents/d2/video') return video()
+        return workingBackend(sent)
+      })
+      const user = openApp('/')
+      await user.type(await input(), 'Why?{Enter}')
+      const citation = await within(await screen.findByText(/^First/)).findByText('[2]')
+      expect(citation).toHaveAttribute('title', 'Source 2: film.mp4, 1:00–1:32')
+      await user.click(citation)
+      const loads = () => requests.filter(({ path }) => path.endsWith('/video'))
+      return { user, loads }
+    }
+
+    it('plays it from the cited second, and loads it only then and only once', async () => {
+      const { user, loads } = await openSources(() => new Response('film'))
+      expect(loads()).toHaveLength(0)
+
+      await user.click(screen.getByRole('button', { name: 'Play from 1:00' }))
+      const second = await screen.findByLabelText<HTMLVideoElement>('Video film.mp4')
+      fireEvent.loadedMetadata(second)
+      expect(second.src).toBe('blob:film')
+      expect(second.currentTime).toBe(60.9)
+      expect(loads().map(({ token }) => token)).toEqual(['anna'])
+
+      second.currentTime = 80
+      await user.click(screen.getByRole('button', { name: 'Play from 1:00' }))
+      expect(second.currentTime).toBe(60.9)
+      expect(play).toHaveBeenCalledOnce()
+
+      await user.click(screen.getByRole('button', { name: 'Play from 0:30' }))
+      const players = await screen.findAllByLabelText('Video film.mp4')
+      expect(loads()).toHaveLength(1)
+      fireEvent.play(players[0] ?? second)
+      expect(pause.mock.contexts).toEqual([second]) // not both at the same time
+    })
+
+    it('says what is wrong, and can be tried again', async () => {
+      let isGone = true
+      const { user } = await openSources(() =>
+        isGone ? apiError(404, 'video_not_found', 'It is gone') : new Response('film'),
+      )
+      await user.click(screen.getByRole('button', { name: 'Play from 1:00' }))
+      expect(await screen.findByText('It is gone')).toBeVisible()
+
+      isGone = false
+      await user.click(screen.getByRole('button', { name: 'Play from 1:00' }))
+      const video = await screen.findByLabelText('Video film.mp4')
+      expect(screen.queryByText('It is gone')).not.toBeInTheDocument()
+
+      fireEvent.error(video)
+      expect(await screen.findByText('Your browser cannot play this video.')).toBeVisible()
+    })
+  })
+
   it('can be copied together with its sources', async () => {
     backendWith(() => answerWith('30 days [1].'))
     const user = openApp('/')
@@ -113,7 +257,7 @@ describe('an answer', () => {
 
     expect(await screen.findByText('Copied')).toBeVisible()
     expect(await navigator.clipboard.readText()).toBe(
-      '30 days [1].\n\nSources:\n[1] handbook.pdf, page 3\n[2] policy.pdf',
+      '30 days [1].\n\nSources:\n[1] handbook.pdf, page 3\n[2] sign.png',
     )
   })
 

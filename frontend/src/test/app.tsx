@@ -46,6 +46,6 @@ export function openApp(path = '/'): UserEvent {
       </AuthProvider>
     </QueryClientProvider>,
   )
-  // The file picker of the app accepts only PDFs. Dropped files do not care, so test both.
+  // The file picker of the app accepts only some types. Dropped files do not care, so test both.
   return userEvent.setup({ applyAccept: false })
 }

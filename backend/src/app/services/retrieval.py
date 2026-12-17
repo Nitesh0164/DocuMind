@@ -15,6 +15,7 @@ from app.core.exceptions import AppError
 from app.core.logging import get_logger
 from app.core.threads import run_in_thread
 from app.llm.tokenizer import load_tokenizer
+from app.models import ContentType
 from app.repositories.chunk import ChunkRepository
 from app.repositories.document import DocumentRepository
 from app.services.embeddings import EmbeddingService
@@ -38,13 +39,16 @@ class SearchUnavailableError(AppError):
 
 @dataclass(frozen=True)
 class Passage:
-    """A chunk that PostgreSQL has confirmed. The file name and page come from there too."""
+    """A chunk that PostgreSQL has confirmed. The file name and place come from there too."""
 
     chunk_id: UUID
     document_id: UUID
     filename: str
     page: int | None
     text: str = field(repr=False)
+    type: ContentType = ContentType.PDF
+    start_seconds: float | None = None  # videos only
+    end_seconds: float | None = None
 
 
 class RetrievalService:
@@ -96,6 +100,9 @@ class RetrievalService:
                 filename=places[chunk.id].filename,
                 page=places[chunk.id].page,
                 text=chunk.text,
+                type=places[chunk.id].type,
+                start_seconds=places[chunk.id].start_seconds,
+                end_seconds=places[chunk.id].end_seconds,
             )
             for chunk in best
         ]

@@ -16,6 +16,7 @@ class UsageLog(IdMixin, CreatedAtMixin, Base):
         CheckConstraint("output_tokens >= 0", name="output_tokens_not_negative"),
         CheckConstraint("cost_usd >= 0", name="cost_usd_not_negative"),
         CheckConstraint("latency_ms >= 0", name="latency_ms_not_negative"),
+        CheckConstraint("audio_seconds > 0", name="audio_seconds_positive"),
         Index(None, "user_id", "created_at"),  # one user's cost today
         Index(None, "created_at"),  # everyone's cost per day
     )
@@ -27,6 +28,8 @@ class UsageLog(IdMixin, CreatedAtMixin, Base):
     model: Mapped[str] = mapped_column(String(100))
     input_tokens: Mapped[int]
     output_tokens: Mapped[int]
+    # Only for speech, which is paid by time and has no tokens.
+    audio_seconds: Mapped[Decimal | None] = mapped_column(Numeric(10, 3))
     # Exact decimal, not float. One short embedding can cost less than $0.000001.
     cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 8))
     # True while a call runs. It stays true if an attempt may have been billed without

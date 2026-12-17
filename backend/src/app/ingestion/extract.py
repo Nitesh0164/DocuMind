@@ -16,7 +16,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from app.ingestion.limits import CHUNK_TOKENS, OVERLAP_TOKENS, PdfLimits
+from app.ingestion.limits import CHUNK_TOKENS, OVERLAP_TOKENS, PdfLimits, limit_resources
 from app.llm.tokenizer import load_tokenizer
 
 # What the library says when text got lost. It does not raise an error for these, and the
@@ -32,20 +32,6 @@ _UNUSABLE = re.compile("[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff]")
 
 class ProblemError(Exception):
     """The PDF cannot be used. The text is a code that app/ingestion/pdf.py explains."""
-
-
-def limit_resources(limits: PdfLimits) -> None:
-    """Ask the operating system to stop us. Windows cannot, but the worker runs on Linux."""
-    if sys.platform != "win32":
-        import resource
-
-        for kind, amount in (
-            (resource.RLIMIT_AS, limits.memory_bytes),
-            (resource.RLIMIT_CPU, limits.seconds),
-            (resource.RLIMIT_FSIZE, 0),  # write no files
-            (resource.RLIMIT_CORE, 0),
-        ):
-            resource.setrlimit(kind, (amount, amount))
 
 
 def read_pages(path: Path, limits: PdfLimits) -> Iterator[str]:

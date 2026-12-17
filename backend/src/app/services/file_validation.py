@@ -1,7 +1,7 @@
 """Decides if an uploaded file is safe to keep.
 
 PDFs and images are recognised by their first bytes, but not opened: a damaged or hostile
-file could crash the API. The worker opens them later (Phases 3.2 and 6.1).
+file could crash the API. The worker opens them later (Phases 3.2 to 6.2).
 """
 
 import os
@@ -16,6 +16,7 @@ from pydantic import BaseModel, ValidationError
 
 from app.core.exceptions import AppError
 from app.core.logging import get_logger
+from app.ingestion.convert_video import ONLY_THIS_MP4
 from app.models import ContentType
 
 logger = get_logger(__name__)
@@ -24,7 +25,9 @@ logger = get_logger(__name__)
 HEAD_BYTES = 32
 MAX_FILENAME_LENGTH = 255  # documents.filename
 
-_FFPROBE_TIMEOUT_SECONDS = 10
+# Reading the description of a video takes well under a second. But the first start of ffprobe
+# from a slow disk has taken more than 10 seconds.
+_FFPROBE_TIMEOUT_SECONDS = 30
 _VARIABLES_FOR_FFPROBE = ("PATH", "SYSTEMROOT", "LD_LIBRARY_PATH")
 
 # The kinds of MP4 that cameras, phones and editors write. Others share the same first
@@ -49,6 +52,13 @@ class UnsupportedFileError(AppError):
 class InvalidVideoError(AppError):
     status_code = HTTPStatus.UNPROCESSABLE_ENTITY
     code = "invalid_video"
+
+
+class VideoCheckTimeoutError(AppError):
+    """We do not know if the video is good. So this is our problem, not a damaged file."""
+
+    status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    code = "video_check_timeout"
 
 
 @dataclass(frozen=True)
@@ -133,9 +143,7 @@ def _probe(path: Path) -> _ProbeResult:
     command = [
         program,
         *("-v", "error"),
-        *("-protocol_whitelist", "file"),  # no network
-        *("-f", "mov"),  # read it as MP4 only, never as a playlist of other files
-        *("-enable_drefs", "0", "-use_absolute_path", "0"),  # no tracks from other files
+        *ONLY_THIS_MP4,
         "-nofind_stream_info",  # read only the description of the tracks, decode nothing
         *("-show_entries", "stream=codec_type,duration:stream_disposition=attached_pic"),
         *("-of", "json"),
@@ -148,12 +156,18 @@ def _probe(path: Path) -> _ProbeResult:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=_FFPROBE_TIMEOUT_SECONDS,
+            timeout=_FFPROBE_TIMEOUT_SECONDS,  # run() then kills ffprobe and waits for its end
             check=True,
             # Our own variables contain secrets, so ffprobe gets only these.
             env={name: os.environ[name] for name in _VARIABLES_FOR_FFPROBE if name in os.environ},
         )
         return _ProbeResult.model_validate_json(result.stdout)
+    except subprocess.TimeoutExpired:
+        logger.warning("video_check_timeout", seconds=_FFPROBE_TIMEOUT_SECONDS)
+        raise VideoCheckTimeoutError(
+            "Checking the video took too long. This does not mean that it is damaged. "
+            "Please upload it again."
+        ) from None
     except (subprocess.SubprocessError, ValidationError) as error:
         logger.warning("video_unreadable", error_type=type(error).__name__)
         raise InvalidVideoError("The video is damaged or cannot be read") from None

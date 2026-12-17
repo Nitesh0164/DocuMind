@@ -22,7 +22,7 @@ from structlog.contextvars import get_contextvars
 
 from app.core.exceptions import AppError
 from app.core.logging import get_logger
-from app.llm.base import LLMError, PaidModel
+from app.llm.base import LLMError, NamedModel
 from app.llm.pricing import Charge
 from app.models import UsageLog
 from app.repositories.usage import UsageRepository
@@ -61,7 +61,7 @@ class CostGuard:
         self._daily_limit = daily_limit
 
     async def reserve(
-        self, provider: PaidModel, highest: Charge, *, operation: str, user_id: UUID | None
+        self, provider: NamedModel, highest: Charge, *, operation: str, user_id: UUID | None
     ) -> UUID:
         """Save the highest possible cost, or raise DailyLimitError.
 
@@ -76,6 +76,7 @@ class CostGuard:
             model=provider.model,
             input_tokens=highest.input_tokens,
             output_tokens=highest.output_tokens,
+            audio_seconds=highest.audio_seconds or None,
             cost_usd=highest.cost,
             is_estimate=True,
             latency_ms=0,
@@ -144,6 +145,7 @@ class CostGuard:
                     reservation,
                     input_tokens=charge.input_tokens,
                     output_tokens=charge.output_tokens,
+                    audio_seconds=charge.audio_seconds or None,
                     cost_usd=charge.cost,
                     latency_ms=latency_ms,
                     is_estimate=is_estimate,

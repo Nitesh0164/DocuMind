@@ -13,7 +13,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import ContentType, Document, DocumentStatus
+from app.models import Document, DocumentStatus
 
 
 class DuplicateDocumentError(Exception):
@@ -187,14 +187,10 @@ class DocumentRepository:
         return changed is not None
 
     async def list_waiting(self, limit: int) -> Sequence[tuple[UUID, UUID]]:
-        """Find PDFs of all users that a worker should take: (owner ID, document ID).
-
-        Images and videos wait for Phase 6.
-        """
+        """Find what a worker should take, of all users: (owner ID, document ID)."""
         rows = await self._session.execute(
             select(Document.owner_id, Document.id)
             .where(
-                Document.type == ContentType.PDF,
                 or_(
                     Document.status == DocumentStatus.QUEUED,
                     and_(

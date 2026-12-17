@@ -69,9 +69,11 @@ export function UploadArea() {
         <UploadIcon width={26} height={26} />
         <div>
           <p className="font-semibold">
-            {isDraggingFiles ? 'Drop your PDF files now' : 'Choose PDF files or drop them here'}
+            {isDraggingFiles ? 'Drop your files now' : 'Choose files or drop them here'}
           </p>
-          <p className="text-muted-foreground mt-1 text-sm">Up to {MAX_UPLOAD_MB} MB each</p>
+          <p className="text-muted-foreground mt-1 text-sm">
+            PDF, PNG, JPG or MP4, up to {MAX_UPLOAD_MB} MB each. Videos up to 3 minutes.
+          </p>
         </div>
         <Button variant="outline" size="medium" onClick={openFilePicker}>
           Choose files

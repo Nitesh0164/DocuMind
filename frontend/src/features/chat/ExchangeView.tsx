@@ -7,7 +7,7 @@ import { cn } from '@/lib/utils'
 import { AnswerText } from './AnswerText.tsx'
 import type { Exchange } from './chat-context.ts'
 import { CopyButton } from './CopyButton.tsx'
-import { describeSource } from './sources.ts'
+import { describeSource, formatTimeRange } from './sources.ts'
 
 const AVATAR =
   'bg-secondary flex size-10 shrink-0 items-center justify-center rounded-full font-bold max-sm:hidden'
@@ -63,6 +63,10 @@ interface SourceChipsProps {
   onCite: (number: number) => void
 }
 
+function getShortPlace(source: ChatSource): string | null {
+  return source.page === null ? formatTimeRange(source) : `p. ${source.page}`
+}
+
 function SourceChips({ sources, onCite }: SourceChipsProps) {
   return (
     <ul aria-label="Sources of this answer" className="flex flex-wrap gap-3 sm:ml-[54px]">
@@ -78,9 +82,9 @@ function SourceChips({ sources, onCite }: SourceChipsProps) {
               {source.number}
             </span>
             <span className="truncate">{source.filename}</span>
-            {source.page !== null && (
+            {getShortPlace(source) && (
               <span className="bg-muted text-muted-foreground shrink-0 rounded-md px-2 py-0.5 text-[13px]">
-                p. {source.page}
+                {getShortPlace(source)}
               </span>
             )}
           </button>

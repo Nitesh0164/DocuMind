@@ -49,7 +49,7 @@ describe('the list of documents', () => {
       aDocument({ filename: 'new.pdf', status: 'queued' }),
       aDocument({ filename: 'busy.pdf', status: 'processing' }),
       aDocument({ filename: 'bad.pdf', status: 'failed', error_message: 'It has a password.' }),
-      aDocument({ filename: 'photo.png', type: 'image', status: 'queued' }),
+      aDocument({ filename: 'film.mp4', type: 'video', status: 'queued' }),
     ])
     openApp('/documents')
 
@@ -59,7 +59,7 @@ describe('the list of documents', () => {
       expect.stringMatching(/new\.pdf.*Waiting…$/),
       expect.stringMatching(/busy\.pdf.*Processing…$/),
       expect.stringMatching(/bad\.pdf.*It has a password\..*Failed$/),
-      expect.stringMatching(/photo\.png.*Not supported yet$/),
+      expect.stringMatching(/film\.mp4.*Waiting…$/),
     ])
     expect(screen.getByRole('button', { name: 'My Documents (5)' })).toBeVisible()
   })
@@ -102,28 +102,23 @@ describe('live status', () => {
   const countLists = (requests: FakeRequest[]) =>
     requests.filter(({ path, method }) => path === '/documents' && method === 'GET').length
 
-  it('asks for news until the PDF is ready, and then stops', async () => {
-    const documents = [aDocument({ status: 'processing' })]
-    const requests = backendWith(documents)
-    openApp('/documents')
-    expect(await mainList()).toHaveTextContent('Processing…')
+  it.each(['pdf', 'image', 'video'] as const)(
+    'asks for news until the %s is ready',
+    async (type) => {
+      const documents = [aDocument({ type, status: 'processing' })]
+      const requests = backendWith(documents)
+      openApp('/documents')
+      expect(await mainList()).toHaveTextContent('Processing…')
 
-    documents[0] = aDocument()
-    await wait(2_100)
-    expect(await mainList()).toHaveTextContent('Ready')
+      documents[0] = aDocument({ type })
+      await wait(2_100)
+      expect(await mainList()).toHaveTextContent('Ready')
 
-    const before = countLists(requests)
-    await wait(20_000)
-    expect(countLists(requests)).toBe(before)
-  })
-
-  it('does not wait for images, because nothing processes them yet', async () => {
-    const requests = backendWith([aDocument({ type: 'image', status: 'queued' })])
-    openApp('/documents')
-    await mainList()
-    await wait(20_000)
-    expect(countLists(requests)).toBe(1)
-  })
+      const before = countLists(requests)
+      await wait(20_000)
+      expect(countLists(requests)).toBe(before)
+    },
+  )
 })
 
 describe('upload', () => {
@@ -164,16 +159,16 @@ describe('upload', () => {
     const huge = aFile('huge.pdf')
     Object.defineProperty(huge, 'size', { value: 20 * 1024 * 1024 + 1 })
 
-    await user.upload(picker(), [aFile('photo.png'), aFile('empty.pdf', ''), huge])
+    await user.upload(picker(), [aFile('film.avi'), aFile('empty.pdf', ''), huge])
 
     const list = await uploadList()
-    expect(list).toHaveTextContent('Only PDF files are supported.')
+    expect(list).toHaveTextContent('Only PDF, PNG, JPG and MP4 files are supported.')
     expect(list).toHaveTextContent('The file is empty.')
     expect(list).toHaveTextContent('The file is larger than 20 MB.')
     expect(requests.filter(({ method }) => method === 'POST')).toHaveLength(0)
 
-    await user.click(screen.getByRole('button', { name: 'Remove the message about photo.png' }))
-    expect(screen.queryByText('photo.png')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Remove the message about film.avi' }))
+    expect(screen.queryByText('film.avi')).not.toBeInTheDocument()
   })
 
   it('says if the user already has the file, and continues after a problem', async () => {
@@ -190,7 +185,7 @@ describe('upload', () => {
     expect(await screen.findAllByText('You already have this file, as “report.pdf”.')).toHaveLength(
       2, // one to see, one for screen readers
     )
-    expect(await uploadList()).toHaveTextContent('This is not a real PDF file.')
+    expect(await uploadList()).toHaveTextContent('This is not a real PDF, PNG, JPG or MP4 file.')
     expect(within(await mainList()).getAllByRole('listitem')).toHaveLength(1)
   })
 
@@ -202,12 +197,12 @@ describe('upload', () => {
     const text = { types: ['text/plain'], files: [] }
     expect(fireEvent.dragOver(document.body, { dataTransfer: text })).toBe(true) // not ours
 
-    const files = { types: ['Files'], files: [aFile('report.pdf')] }
+    const files = { types: ['Files'], files: [aFile('Photo.JPEG')] }
     expect(fireEvent.dragOver(document.body, { dataTransfer: files })).toBe(false)
-    expect(screen.getByText('Drop your PDF files now')).toBeVisible()
+    expect(screen.getByText('Drop your files now')).toBeVisible()
     expect(fireEvent.drop(document.body, { dataTransfer: files })).toBe(false)
 
-    expect(await screen.findByText('report.pdf was uploaded.')).toBeInTheDocument()
+    expect(await screen.findByText('Photo.JPEG was uploaded.')).toBeInTheDocument()
     expect(requests.filter(({ method }) => method === 'POST')).toHaveLength(1)
   })
 

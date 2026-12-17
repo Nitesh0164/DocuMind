@@ -16,7 +16,7 @@ from pydantic import SecretStr
 from structlog.contextvars import bound_contextvars
 
 from app.core.config import get_settings
-from app.llm.base import ChatMessage, LLMError, PaidModel
+from app.llm.base import ChatMessage, ImageInput, LLMError, NamedModel
 from app.llm.pricing import PRICES, Charge, charge_for, highest_usage
 from app.llm.prompts import Prompt
 from app.llm.tracing import LLMTracer, create_langfuse_client
@@ -42,7 +42,7 @@ class FakeGuard(CostGuard):
         self.limit_reached = False
 
     async def reserve(
-        self, provider: PaidModel, highest: Charge, *, operation: str, user_id: UUID | None
+        self, provider: NamedModel, highest: Charge, *, operation: str, user_id: UUID | None
     ) -> UUID:
         if self.limit_reached:
             raise DailyLimitError
@@ -263,6 +263,28 @@ async def test_trace_has_numbers_and_text_only_if_wanted(
         assert expected in str(trace)
     assert (PROMPT in str(trace)) is capture_content
     assert (ANSWER in str(trace)) is capture_content
+
+
+async def test_image_is_reserved_by_its_size_and_not_traced(
+    guard: FakeGuard, read_logs: ReadLogs
+) -> None:
+    """The answer costs 2000 input tokens, more than we expect for such a small image."""
+    langfuse = FakeLangfuse()
+    tracer = LLMTracer(langfuse.client, capture_content=True)
+    messages = [ChatMessage("user", PROMPT, (ImageInput(b"private pixels" * 999, 64, 64),))]
+
+    await make_service(FakeOpenAI(answer()), guard, tracer).complete(
+        messages, operation="image", user_id=USER_ID
+    )
+
+    assert guard.reserved is not None
+    assert guard.reserved.input_tokens == 3 * (len(PROMPT) + 20 + 10)
+    assert guard.settled == (Charge(2000, 100, Decimal("0.00017")), False)
+    assert "llm_tokens_underestimated" in [line["event"] for line in read_logs()]
+    trace = str(langfuse.read_one())
+    assert PROMPT in trace
+    assert "pixels" not in trace
+    assert "cHJpdmF0ZSBwaXhlbHM" not in trace  # the same in Base64
 
 
 async def test_failed_call_is_traced_without_details(guard: FakeGuard) -> None:

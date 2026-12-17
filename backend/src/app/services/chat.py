@@ -154,7 +154,10 @@ class ChatService:
                 document_id=passages[number - 1].document_id,
                 chunk_id=passages[number - 1].chunk_id,
                 filename=passages[number - 1].filename,
+                type=passages[number - 1].type,
                 page=passages[number - 1].page,
+                start_seconds=passages[number - 1].start_seconds,
+                end_seconds=passages[number - 1].end_seconds,
             )
             for number in sorted(citations.cited)
         ]

@@ -1,15 +1,18 @@
 """Tests for file checks. The real ffprobe runs in tests/integration/test_video_check.py."""
 
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from app.services import file_validation
 from app.services.file_validation import (
     InvalidVideoError,
     UnsupportedFileError,
+    VideoCheckTimeoutError,
     check_format,
     check_video,
     clean_filename,
@@ -145,7 +148,6 @@ def streams(*items: str) -> str:
         ("{}", False),
         ("not json", False),
         (subprocess.CalledProcessError(1, "ffprobe"), False),
-        (subprocess.TimeoutExpired("ffprobe", 10), False),
     ],
 )
 def test_video_needs_a_video_track_and_a_known_length(
@@ -173,9 +175,59 @@ def test_ffprobe_is_started_safely(
     for option in ("-protocol_whitelist file", "-f mov", "-enable_drefs 0", "-nofind_stream_info"):
         assert option in command
     assert "shell" not in call
-    assert call["timeout"] == 10
+    assert call["timeout"] == 30
     assert call["stdin"] == subprocess.DEVNULL
     assert call["env"].keys() <= {"PATH", "SYSTEMROOT", "LD_LIBRARY_PATH"}
+
+
+@pytest.mark.parametrize(
+    ("answer", "error", "status", "code", "message"),
+    [
+        (
+            subprocess.TimeoutExpired("ffprobe", 30),
+            *(VideoCheckTimeoutError, 503, "video_check_timeout", "Please upload it again"),
+        ),
+        (
+            subprocess.CalledProcessError(1, "ffprobe"),
+            *(InvalidVideoError, 422, "invalid_video", "is damaged or cannot be read"),
+        ),
+    ],
+)
+def test_slow_check_is_not_a_damaged_file(
+    ffprobe_calls: list[dict[str, Any]],
+    answer: Exception,
+    error: type[InvalidVideoError | VideoCheckTimeoutError],
+    status: int,
+    code: str,
+    message: str,
+) -> None:
+    ffprobe_calls[0]["answer"] = answer
+
+    with pytest.raises(error, match=message) as caught:
+        check_video(Path("x"), 180)
+
+    assert (caught.value.status_code, caught.value.code) == (status, code)
+
+
+def test_ffprobe_is_stopped_if_it_takes_too_long(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With a real program, because only that shows if it is still running afterwards."""
+    started: list[subprocess.Popen[bytes]] = []
+
+    class HangingProgram(subprocess.Popen[bytes]):
+        def __init__(self, command: list[str], **options: Any) -> None:  # noqa: ANN401
+            super().__init__([sys.executable, "-c", "import time; time.sleep(60)"], **options)
+            started.append(self)
+
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    monkeypatch.setattr(subprocess, "Popen", HangingProgram)
+    monkeypatch.setattr(file_validation, "_FFPROBE_TIMEOUT_SECONDS", 0.5)
+
+    with pytest.raises(VideoCheckTimeoutError):
+        check_video(Path("x"), 180)
+
+    [program] = started
+    # Not poll(), which would look for the end itself: run() must already have seen it.
+    assert program.returncode is not None
 
 
 def test_missing_ffprobe_is_our_fault_not_the_users(monkeypatch: pytest.MonkeyPatch) -> None:

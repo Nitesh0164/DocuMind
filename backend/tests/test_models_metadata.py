@@ -12,6 +12,7 @@ def test_all_tables_are_registered() -> None:
         "users",
         "documents",
         "chunks",
+        "media_texts",
         "chat_sessions",
         "messages",
         "usage_logs",

@@ -44,7 +44,12 @@ export interface ChatSource {
   document_id: string
   chunk_id: string
   filename: string
+  type: UserDocument['type']
+  /** Only PDFs have pages. */
   page: number | null
+  /** Only videos have a time. It is in seconds from the start of the video. */
+  start_seconds: number | null
+  end_seconds: number | null
 }
 
 /** The end of an answer, which is now complete and saved. */

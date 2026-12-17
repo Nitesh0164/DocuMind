@@ -42,8 +42,8 @@ export function Composer({ chatId, isCurrent }: { chatId: string | null; isCurre
         <Button
           variant="ghost"
           size="icon"
-          aria-label="Upload PDF files"
-          title="Upload PDF files"
+          aria-label="Upload files"
+          title="Upload PDF, PNG, JPG or MP4 files"
           onClick={openFilePicker}
           className="text-muted-foreground my-0.5"
         >

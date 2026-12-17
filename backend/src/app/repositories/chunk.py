@@ -7,14 +7,17 @@ from uuid import UUID
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Chunk, Document, DocumentStatus
+from app.models import Chunk, ContentType, Document, DocumentStatus
 
 
 @dataclass(frozen=True)
 class ChunkPlace:
     document_id: UUID
     filename: str
-    page: int | None
+    type: ContentType
+    page: int | None  # PDFs only
+    start_seconds: float | None  # videos only
+    end_seconds: float | None
 
 
 class ChunkRepository:
@@ -30,7 +33,15 @@ class ChunkRepository:
     async def find_ready(self, owner_id: UUID, ids: Collection[UUID]) -> dict[UUID, ChunkPlace]:
         """Find chunks in the ready documents of this owner. All other IDs are left out."""
         rows = await self._session.execute(
-            select(Chunk.id, Document.id, Document.filename, Chunk.page)
+            select(
+                Chunk.id,
+                Document.id,
+                Document.filename,
+                Chunk.type,
+                Chunk.page,
+                Chunk.start_seconds,
+                Chunk.end_seconds,
+            )
             .join(Document, Document.id == Chunk.document_id)
             .where(
                 Chunk.id.in_(ids),
@@ -38,4 +49,4 @@ class ChunkRepository:
                 Document.status == DocumentStatus.READY,
             )
         )
-        return {row[0]: ChunkPlace(row[1], row[2], row[3]) for row in rows}
+        return {row[0]: ChunkPlace(row[1], row[2], row[3], row[4], row[5], row[6]) for row in rows}

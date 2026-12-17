@@ -1,14 +1,20 @@
 """What a call costs.
 
 Checked on 2026-12-16: https://developers.openai.com/api/docs/pricing
+Images, on 2026-12-17: https://developers.openai.com/api/docs/guides/images-vision
+
+There are two kinds of numbers here. The highest possible cost is what we reserve, so that
+nobody can spend more than their limit. The expected cost only answers the question if it
+makes sense to start work that needs many calls.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
+from math import ceil
 
-from app.core.config import OpenAIEmbeddingModel, OpenAIModel
-from app.llm.base import ChatMessage, Price, TokenUsage
+from app.core.config import OpenAIEmbeddingModel, OpenAIModel, OpenAITranscriptionModel
+from app.llm.base import ChatMessage, ImageInput, Price, TokenUsage
 
 _MILLION = 1_000_000
 # usage_logs.cost_usd stores 8 decimal places.
@@ -51,6 +57,46 @@ EMBEDDING_PRICES: dict[OpenAIEmbeddingModel, Price] = {
 }
 
 
+# Dollars per minute of sound. Silence costs the same.
+TRANSCRIPTION_PRICES: dict[OpenAITranscriptionModel, Decimal] = {
+    "gpt-transcribe": Decimal("0.0045"),
+}
+
+
+def _count_patches(factor: float) -> Callable[[ImageInput], int]:
+    """For models that cover an image with squares of 32 x 32 pixels, and count those."""
+
+    def count(image: ImageInput) -> int:
+        return ceil(ceil(image.width / 32) * ceil(image.height / 32) * factor)
+
+    return count
+
+
+def _count_tiles(image: ImageInput) -> int:
+    """For gpt-4o-mini: a fixed number, and more for each square of 512 x 512 pixels.
+
+    Before it counts, OpenAI shrinks an image whose shorter side is above 768 pixels.
+    """
+    scale = min(1, 768 / min(image.width, image.height))
+    tiles = ceil(image.width * scale / 512) * ceil(image.height * scale / 512)
+    return 2833 + 5667 * tiles
+
+
+# Upper limits for an image. They are only used to reserve money: what is charged in the
+# end comes from OpenAI. Valid up to 2048 pixels per side, and ours are smaller.
+HIGHEST_IMAGE_TOKENS: dict[OpenAIModel, Callable[[ImageInput], int]] = {
+    # OpenAI has not published the factor of Luna. The other current models have 1.2, and
+    # 2.46 is the highest one in the list.
+    "gpt-6-luna": _count_patches(2.5),
+    "gpt-4o-mini": _count_tiles,
+}
+EXPECTED_IMAGE_TOKENS: dict[OpenAIModel, Callable[[ImageInput], int]] = {
+    # Our first real image had a factor between 1.18 and 1.21 (see NOTES.md, Phase 6.1).
+    "gpt-6-luna": _count_patches(1.25),
+    "gpt-4o-mini": _count_tiles,
+}
+
+
 def calculate_cost(price: Price, usage: TokenUsage) -> Decimal:
     """Return the cost in dollars. Decimal, because float cannot store 0.1 exactly."""
     plain_tokens = usage.input_tokens - usage.cached_tokens - usage.cache_write_tokens
@@ -68,15 +114,19 @@ def calculate_cost(price: Price, usage: TokenUsage) -> Decimal:
 
 @dataclass(frozen=True)
 class Charge:
-    """Tokens and what they cost, for one attempt or several together."""
+    """What was used and what it costs, for one attempt or several together."""
 
     input_tokens: int
     output_tokens: int
     cost: Decimal
+    audio_seconds: Decimal = Decimal(0)  # sound has seconds instead of tokens
 
     def times(self, attempts: int) -> "Charge":
         return Charge(
-            self.input_tokens * attempts, self.output_tokens * attempts, self.cost * attempts
+            self.input_tokens * attempts,
+            self.output_tokens * attempts,
+            self.cost * attempts,
+            self.audio_seconds * attempts,
         )
 
     def plus(self, other: "Charge") -> "Charge":
@@ -84,21 +134,73 @@ class Charge:
             self.input_tokens + other.input_tokens,
             self.output_tokens + other.output_tokens,
             self.cost + other.cost,
+            self.audio_seconds + other.audio_seconds,
         )
+
+
+@dataclass(frozen=True)
+class CallCost:
+    """What we know about the cost of a call before we make it."""
+
+    expected: Decimal  # about what it will cost
+    reserved: Decimal  # what must be free at the moment when it starts
+
+
+def calculate_budget(calls: Iterable[CallCost]) -> Decimal:
+    """Return how much must be free to make all these calls, one after the other.
+
+    Most of each reservation comes back before the next call. So this is far less than all
+    reservations together.
+    """
+    spent = needed = Decimal(0)
+    for call in calls:
+        needed = max(needed, spent + call.reserved)
+        spent += call.expected
+    return max(needed, spent)
 
 
 def charge_for(price: Price, usage: TokenUsage) -> Charge:
     return Charge(usage.input_tokens, usage.output_tokens, calculate_cost(price, usage))
 
 
-def highest_usage(messages: Sequence[ChatMessage], max_output_tokens: int) -> TokenUsage:
+def charge_for_audio(price_per_minute: Decimal, seconds: Decimal) -> Charge:
+    cost = (seconds * price_per_minute / 60).quantize(_SMALLEST_STEP)
+    return Charge(0, 0, cost, audio_seconds=seconds)
+
+
+def highest_usage(
+    messages: Sequence[ChatMessage],
+    max_output_tokens: int,
+    count_image: Callable[[ImageInput], int] | None = None,
+) -> TokenUsage:
     """Return token counts that one attempt with these messages cannot exceed.
 
     A token is at least one byte of text, so there are never more tokens than bytes. All
-    input counts as written to the cache, which is the most expensive kind.
+    input counts as written to the cache, which is the most expensive kind. `count_image`
+    is the highest_image_tokens() of the model, and needed if there are images.
     """
     input_tokens = sum(
         len(message.content.encode("utf-8", "surrogatepass")) + _EXTRA_TOKENS_PER_MESSAGE
         for message in messages
     )
+    for image in [image for message in messages for image in message.images]:
+        if count_image is None:
+            raise ValueError("Without count_image, images would look free")
+        input_tokens += count_image(image)
     return TokenUsage(input_tokens, max_output_tokens, cache_write_tokens=input_tokens)
+
+
+def expected_usage(
+    messages: Sequence[ChatMessage],
+    max_output_tokens: int,
+    count_image: Callable[[ImageInput], int],
+) -> TokenUsage:
+    """Return about what one attempt with these messages will use, rather too much.
+
+    Our prompts have more than 4 bytes per token, and answers rarely need half of the limit.
+    """
+    text_bytes = sum(len(message.content.encode("utf-8", "surrogatepass")) for message in messages)
+    input_tokens = ceil(text_bytes / 3) + sum(
+        count_image(image) for message in messages for image in message.images
+    )
+    return TokenUsage(input_tokens, max_output_tokens // 2, cache_write_tokens=input_tokens)

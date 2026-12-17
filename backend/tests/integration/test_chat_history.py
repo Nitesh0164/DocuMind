@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.main import create_app
@@ -115,6 +115,24 @@ async def test_conversations_and_messages(
     # There is no such document. A source stays readable after its document is gone.
     assert (answer["sources"], answer["refused"]) == ([SOURCE.model_dump(mode="json")], False)
     assert await chats.everything() == before
+
+
+@pytest.mark.parametrize("missing", [{"type", "start_seconds", "end_seconds"}, {"end_seconds"}])
+async def test_sources_from_before_images_and_videos_can_be_read(
+    client: AsyncClient, alice: Headers, chats: Chats, sessions: Sessions, missing: set[str]
+) -> None:
+    chat = await chats.add(alice, "Old")
+    complete = SOURCE.model_dump(mode="json")
+    old = {name: value for name, value in complete.items() if name not in missing}
+    async with sessions() as session:
+        await session.execute(
+            update(Message).where(Message.role == "assistant").values(sources=[old])
+        )
+        await session.commit()
+
+    page = await client.get(f"{URL}/{chat.id}", headers=alice)
+
+    assert page.json()["messages"][1]["sources"] == [complete]
 
 
 async def test_answer_without_sources_is_a_refusal(
