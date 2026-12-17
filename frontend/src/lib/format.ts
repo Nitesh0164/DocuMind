@@ -11,3 +11,22 @@ export function formatDateTime(iso: string): string {
     new Date(iso),
   )
 }
+
+export function formatTime(date: Date): string {
+  return new Intl.DateTimeFormat(undefined, { timeStyle: 'short' }).format(date)
+}
+
+/** For example "1.7 s". */
+export function formatSeconds(ms: number): string {
+  return `${(ms / 1000).toFixed(1)} s`
+}
+
+/** An answer costs far less than a cent, so two decimals would always say "$0.00". */
+export function formatCost(dollars: string): string {
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 0,
+    maximumSignificantDigits: 2,
+  }).format(Number(dollars))
+}

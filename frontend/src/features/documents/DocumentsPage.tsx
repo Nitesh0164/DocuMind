@@ -1,6 +1,7 @@
 import { LayersIcon } from '@/components/icons'
 import { Alert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { PageCard, PageTitle } from '@/layout/PageCard'
 import { usePageTitle } from '@/lib/usePageTitle'
 import { DocumentList } from './DocumentList.tsx'
 import { UploadArea } from './UploadArea.tsx'
@@ -55,15 +56,12 @@ function Documents() {
 export function DocumentsPage() {
   usePageTitle('Documents')
   return (
-    <>
-      <div className="flex items-center gap-3.5 border-b pb-4">
-        <LayersIcon width={26} height={26} />
-        <h1 className="text-[22px] leading-10 font-semibold">Documents</h1>
-      </div>
+    <PageCard className="overflow-y-auto pb-6">
+      <PageTitle icon={<LayersIcon width={26} height={26} />}>Documents</PageTitle>
       <div className="mt-[22px] flex flex-col gap-6">
         <UploadArea />
         <Documents />
       </div>
-    </>
+    </PageCard>
   )
 }

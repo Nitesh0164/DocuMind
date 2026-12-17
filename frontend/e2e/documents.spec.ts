@@ -44,7 +44,7 @@ test('looks like the approved design', async ({ page }) => {
 
   const sidebar = page.getByRole('navigation', { name: 'Main' })
   const link = sidebar.getByRole('link', { name: 'Documents' })
-  expect(await link.boundingBox()).toEqual({ x: 22, y: 84, width: 287, height: 42 })
+  expect(await link.boundingBox()).toEqual({ x: 22, y: 200, width: 287, height: 42 })
   await expect(link).toHaveCSS('background-color', 'rgb(242, 242, 243)')
   await expect(link).toHaveCSS('border-radius', '12px')
   const row = sidebar.getByRole('listitem').nth(1)

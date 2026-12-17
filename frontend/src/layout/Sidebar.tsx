@@ -1,6 +1,15 @@
 import { useState, type ReactNode } from 'react'
-import { NavLink } from 'react-router'
-import { ChevronDownIcon, FileIcon, LayersIcon, UploadIcon } from '@/components/icons'
+import { NavLink, useNavigate } from 'react-router'
+import {
+  ChatIcon,
+  ChevronDownIcon,
+  FileIcon,
+  LayersIcon,
+  PlusIcon,
+  UploadIcon,
+} from '@/components/icons'
+import { Button } from '@/components/ui/button'
+import { useChat } from '@/features/chat/chat-context'
 import { TYPE_LABELS } from '@/features/documents/document-types'
 import { DocumentStatusLabel } from '@/features/documents/DocumentStatusLabel'
 import { useUploads } from '@/features/documents/upload-context'
@@ -10,6 +19,11 @@ import { cn } from '@/lib/utils'
 const SHOWN_DOCUMENTS = 5
 const ROW = 'hover:bg-secondary flex w-full items-center gap-3 rounded-xl px-3.5 text-left'
 const NAVIGATION_ROW = cn(ROW, 'h-[42px] text-base')
+
+const LINKS = [
+  { to: '/', label: 'Chat', Icon: ChatIcon },
+  { to: '/documents', label: 'Documents', Icon: LayersIcon },
+]
 
 /** A heading that opens and closes the list below it. */
 function Section({ title, children }: { title: string; children: ReactNode }) {
@@ -68,19 +82,39 @@ function MyDocuments({ onNavigate }: { onNavigate?: () => void }) {
   )
 }
 
-/** Chats follow in Phases 5.2b and 5.2c. `onNavigate` closes the menu on small screens. */
+/** The chat history follows in Phase 5.2c. `onNavigate` closes the menu on small screens. */
 export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const { openFilePicker } = useUploads()
+  const { isAnswering, startNew } = useChat()
+  const navigate = useNavigate()
   return (
     <nav aria-label="Main" className="flex flex-col gap-1 px-1.5 py-2">
-      <NavLink
-        to="/documents"
-        onClick={onNavigate}
-        className={({ isActive }) => cn(NAVIGATION_ROW, isActive && 'bg-secondary font-semibold')}
+      <Button
+        aria-disabled={isAnswering}
+        title={isAnswering ? 'Wait for the answer, or stop it first' : undefined}
+        onClick={() => {
+          if (isAnswering) return
+          startNew()
+          void navigate('/')
+          onNavigate?.()
+        }}
+        className="mb-3.5 justify-start"
       >
-        <LayersIcon />
-        Documents
-      </NavLink>
+        <PlusIcon />
+        New Chat
+      </Button>
+      {LINKS.map(({ to, label, Icon }) => (
+        <NavLink
+          key={to}
+          to={to}
+          end
+          onClick={onNavigate}
+          className={({ isActive }) => cn(NAVIGATION_ROW, isActive && 'bg-secondary font-semibold')}
+        >
+          <Icon />
+          {label}
+        </NavLink>
+      ))}
       <button
         type="button"
         onClick={() => {

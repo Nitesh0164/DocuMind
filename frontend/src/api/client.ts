@@ -63,11 +63,17 @@ async function readError(response: Response): Promise<ApiError> {
   )
 }
 
-async function send<T>(
+async function readJson<T>(response: Response): Promise<Answer<T>> {
+  return { status: response.status, data: (await response.json()) as T }
+}
+
+/** `read` gets a good answer. A problem while it reads is a problem of the request as well. */
+async function send<R>(
   path: string,
   options: RequestOptions,
+  read: (response: Response) => Promise<R>,
   token?: string,
-): Promise<Answer<T>> {
+): Promise<R> {
   const headers = new Headers()
   if (options.json !== undefined) headers.set('Content-Type', 'application/json')
   if (token) headers.set('Authorization', `Bearer ${token}`)
@@ -82,9 +88,9 @@ async function send<T>(
       signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
     })
     if (!response.ok) throw await readError(response)
-    const data = (await response.json()) as T
+    const result = await read(response)
     options.signal?.throwIfAborted() // logged out while the answer arrived
-    return { status: response.status, data }
+    return result
   } catch (error) {
     if (error instanceof ApiError) throw error
     options.signal?.throwIfAborted() // cancelled on purpose: not a problem to show
@@ -97,7 +103,7 @@ async function send<T>(
 
 /** For requests that need no login. */
 export async function requestPublic<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  return (await send<T>(path, options)).data
+  return (await send(path, options, readJson<T>)).data
 }
 
 function isNotAuthenticated(error: unknown): boolean {
@@ -106,11 +112,15 @@ function isNotAuthenticated(error: unknown): boolean {
 
 async function fetchAccessToken(session: Session): Promise<string> {
   try {
-    const { data } = await send<AccessToken>('/auth/refresh', {
-      method: 'POST',
-      json: { refresh_token: session.refreshToken },
-      signal: session.signal,
-    })
+    const { data } = await send(
+      '/auth/refresh',
+      {
+        method: 'POST',
+        json: { refresh_token: session.refreshToken },
+        signal: session.signal,
+      },
+      readJson<AccessToken>,
+    )
     session.accessToken = data.access_token
     return data.access_token
   } catch (error) {
@@ -129,18 +139,22 @@ function refresh(session: Session): Promise<string> {
   return session.refreshing
 }
 
-/** For requests of the logged-in user. Refreshes the access token if it has expired. */
-export async function requestAnswer<T>(
+/**
+ * For requests of the logged-in user. Refreshes the access token if it has expired.
+ *
+ * A request is sent a second time only after a 401. The server checks the login before
+ * anything else, so it has not done (or charged) anything then.
+ */
+export async function requestAndRead<R>(
   path: string,
-  options: RequestOptions = {},
-): Promise<Answer<T>> {
+  options: RequestOptions,
+  read: (response: Response) => Promise<R>,
+): Promise<R> {
   const { session } = getSessionState()
   if (!session) throw new ApiError(401, 'not_authenticated', 'Please log in.')
 
-  const signal = options.signal
-    ? AbortSignal.any([options.signal, session.signal])
-    : session.signal
-  const sendWith = (token: string) => send<T>(path, { ...options, signal }, token)
+  const signal = options.signal ? AbortSignal.any([options.signal, session.signal]) : session.signal
+  const sendWith = (token: string) => send(path, { ...options, signal }, read, token)
 
   const token = session.accessToken ?? (await refresh(session))
   try {
@@ -158,6 +172,10 @@ export async function requestAnswer<T>(
     if (isNotAuthenticated(error)) expireSession(session) // once is enough: never loop
     throw error
   }
+}
+
+export function requestAnswer<T>(path: string, options: RequestOptions = {}): Promise<Answer<T>> {
+  return requestAndRead(path, options, readJson<T>)
 }
 
 /** Like `requestAnswer`, but returns only the data. */

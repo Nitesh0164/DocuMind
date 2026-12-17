@@ -38,7 +38,7 @@ export async function openLoggedIn(page: Page, path: string): Promise<void> {
   await page.goto('/login')
   await page.evaluate(() => sessionStorage.setItem('documind.refresh_token', 'refresh'))
   await page.goto(path)
-  await page.getByRole('heading', { level: 1, name: 'Documents' }).waitFor()
+  await page.getByRole('banner').waitFor()
   await page.evaluate(() => document.fonts.ready)
 }
 

@@ -11,7 +11,7 @@ const nameField = () => screen.getByLabelText('Full name')
 const emailField = () => screen.getByLabelText(/^(Work email|Email)$/)
 const passwordField = () => screen.getByLabelText('Password')
 const confirmationField = () => screen.getByLabelText('Confirm password')
-const loggedIn = () => screen.findByRole('heading', { level: 1, name: 'Documents' })
+const loggedIn = () => screen.findByRole('heading', { level: 1, name: 'New Chat' })
 
 async function fillRegistration(user: UserEvent, changes: { confirmation?: string } = {}) {
   await user.type(nameField(), ' anna Muster ')
@@ -30,7 +30,7 @@ describe('login', () => {
     await user.type(passwordField(), `${PASSWORD}{Enter}`)
 
     expect(await loggedIn()).toBeVisible()
-    expect(document.title).toBe('Documents – DocuMind')
+    expect(document.title).toBe('Chat – DocuMind')
   })
 
   it('shows the answer of the server to a wrong password and keeps the input', async () => {

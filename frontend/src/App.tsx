@@ -1,7 +1,8 @@
-import { Navigate, Route, Routes } from 'react-router'
+import { Route, Routes } from 'react-router'
 import { LoginPage } from '@/features/auth/LoginPage'
 import { RegisterPage } from '@/features/auth/RegisterPage'
 import { GuestRoute, ProtectedRoute } from '@/features/auth/RouteGuards'
+import { ChatPage } from '@/features/chat/ChatPage'
 import { DocumentsPage } from '@/features/documents/DocumentsPage'
 import { NotFoundPage } from '@/features/home/NotFoundPage'
 import { AppLayout } from '@/layout/AppLayout'
@@ -15,8 +16,7 @@ function App() {
       </Route>
       <Route element={<ProtectedRoute />}>
         <Route element={<AppLayout />}>
-          {/* Phase 5.2b puts the chat here. */}
-          <Route index element={<Navigate to="/documents" replace />} />
+          <Route index element={<ChatPage />} />
           <Route path="/documents" element={<DocumentsPage />} />
         </Route>
       </Route>

@@ -37,3 +37,24 @@ export interface UserDocument {
   created_at: string
   updated_at: string
 }
+
+/** Where a cited passage comes from. `number` is 1 for "[1]" in the answer. */
+export interface ChatSource {
+  number: number
+  document_id: string
+  chunk_id: string
+  filename: string
+  page: number | null
+}
+
+/** The end of an answer, which is now complete and saved. */
+export interface ChatDone {
+  session_id: string
+  message_id: string
+  /** True if the documents do not contain the answer. */
+  refused: boolean
+  sources: ChatSource[]
+  /** As text, because a JSON number can lose digits. null if it could not be read. */
+  cost_usd: string | null
+  cost_is_estimate: boolean
+}

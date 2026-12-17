@@ -17,6 +17,13 @@ export function apiError(status: number, code: string, message = 'A message'): R
   return json(status, { code, message, request_id: 'request-1' })
 }
 
+/** Like the real one: cancelling also ends an answer that is still arriving. */
+function endWith(response: Response, signal?: AbortSignal | null): Response {
+  if (!response.body || !signal) return response
+  const body = response.body.pipeThrough(new TransformStream(), { signal })
+  return new Response(body, { status: response.status })
+}
+
 /** Replaces fetch(). Returns the list of requests, which grows while the test runs. */
 export function fakeApi(answer: (request: FakeRequest) => Answer): FakeRequest[] {
   const requests: FakeRequest[] = []
@@ -33,7 +40,9 @@ export function fakeApi(answer: (request: FakeRequest) => Answer): FakeRequest[]
       const cancel = () => reject(init.signal?.reason)
       if (init.signal?.aborted) return cancel()
       init.signal?.addEventListener('abort', cancel)
-      Promise.resolve(answer(request)).then(resolve, reject)
+      Promise.resolve(answer(request))
+        .then((response) => endWith(response, init.signal))
+        .then(resolve, reject)
     })
   })
   return requests

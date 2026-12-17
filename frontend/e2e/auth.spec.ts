@@ -76,7 +76,7 @@ test('works with the keyboard alone', async ({ page }) => {
   await page.keyboard.press('Tab')
   await expect(page.getByRole('button', { name: 'Log in' })).toBeFocused()
   await page.keyboard.press('Enter')
-  await expect(page.getByRole('heading', { level: 1, name: 'Documents' })).toBeVisible()
+  await expect(page.getByRole('heading', { level: 1, name: 'New Chat' })).toBeVisible()
 })
 
 test('stays logged in after a reload, and not after the logout', async ({ page }) => {
@@ -84,7 +84,7 @@ test('stays logged in after a reload, and not after the logout', async ({ page }
   await page.getByLabel('Email').fill('anna@example.com')
   await page.getByLabel('Password', { exact: true }).fill('a long password')
   await page.getByRole('button', { name: 'Log in' }).click()
-  const heading = page.getByRole('heading', { level: 1, name: 'Documents' })
+  const heading = page.getByRole('heading', { level: 1, name: 'New Chat' })
   await expect(heading).toBeVisible()
 
   await page.reload()

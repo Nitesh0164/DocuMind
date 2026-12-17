@@ -36,9 +36,28 @@ function UploadRow({ upload, onDismiss }: { upload: Upload; onDismiss: () => voi
   )
 }
 
+/** Running uploads, and those that need the attention of the user. */
+export function UploadList() {
+  const { uploads, announcement, dismiss } = useUploads()
+  return (
+    <>
+      {uploads.length > 0 && (
+        <ul aria-label="Running uploads and problems" className="flex flex-col gap-2">
+          {uploads.map((upload) => (
+            <UploadRow key={upload.id} upload={upload} onDismiss={() => dismiss(upload.id)} />
+          ))}
+        </ul>
+      )}
+      <p role="status" className="sr-only">
+        {announcement}
+      </p>
+    </>
+  )
+}
+
 /** Files can be dropped anywhere on the page. This is the place that says so. */
 export function UploadArea() {
-  const { uploads, announcement, isDraggingFiles, openFilePicker, dismiss } = useUploads()
+  const { isDraggingFiles, openFilePicker } = useUploads()
   return (
     <section aria-label="Upload" className="flex flex-col gap-3">
       <div
@@ -58,16 +77,7 @@ export function UploadArea() {
           Choose files
         </Button>
       </div>
-      {uploads.length > 0 && (
-        <ul aria-label="Running uploads and problems" className="flex flex-col gap-2">
-          {uploads.map((upload) => (
-            <UploadRow key={upload.id} upload={upload} onDismiss={() => dismiss(upload.id)} />
-          ))}
-        </ul>
-      )}
-      <p role="status" className="sr-only">
-        {announcement}
-      </p>
+      <UploadList />
     </section>
   )
 }
