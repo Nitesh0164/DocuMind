@@ -1968,3 +1968,159 @@ Chrome: `npm run test:e2e` (stop `npm run dev` first).
   button worked. Now it behaves like the real one.
 - **Stopping Vite can leave a process behind on Windows.** Then the next start reports "another Vite
   dev process". The message contains the number of the process to stop.
+
+## 2026-12-17 — Phase 5.2c: Chat history
+
+**Built:** Your chats stay. The sidebar shows the last five, a page shows all of them, and a reload
+brings back the conversation with its citations. This completes the frontend of Phase 5.
+
+**Files (all in `frontend`):**
+- New in `src/features/chat`: `Conversation.tsx` (from `ChatPage.tsx`), `AllChatsPage.tsx`,
+  `useChats.ts`, `saved-chat.ts`, `history.test.tsx`. New check: `e2e/history.spec.ts`
+- Changed: `ChatPage.tsx`, `ChatProvider.tsx`, `chat-context.ts`, `Composer.tsx`,
+  `ExchangeView.tsx`, `SourcesPanel.tsx`, `App.tsx`, `Sidebar.tsx`, `PageCard.tsx`, `icons.tsx`,
+  `api/chat.ts`, `api/types.ts`, `lib/format.ts`, and test helpers
+
+**How it works:**
+1. Each chat has an address, `/chats/<ID>`. A new chat starts at `/` and gets its address with the
+   first saved answer. After a reload, the page reads the ID and loads the chat.
+2. `useChats` loads the list, 20 at a time. The sidebar and the page share it, so there is one
+   request.
+3. `useSavedChat` loads the newest ten questions. "Show earlier questions" loads the ten before.
+4. `toExchanges` turns saved messages into questions with answers. `mergeExchanges` adds those of
+   this visit, and an answer that is in both appears only once.
+5. After an answer, the list is marked as out of date and loaded again. So the chat moves to the
+   top.
+
+**Key concepts:**
+- **Cursor pagination in the browser:** we keep the pages and ask for the next one with the
+  `next_cursor` of the last one. We never look inside of a cursor. `useInfiniteQuery` does the work.
+- **The address as state:** what belongs to the page (which chat) is in the URL. Then reload, back
+  button and bookmarks work without extra code.
+- **Cache invalidation:** telling the cache that its copy is old. We do it when we know that
+  something has changed, instead of asking all the time.
+- **Transition:** React prepares the next screen before it replaces the old one. "New Chat" resets
+  the chat and changes the address in the same transition, so they are never mixed.
+
+**Decisions:**
+- **The server is the only place for saved chats.** Rejected: `localStorage`. It would be a second
+  copy that can be wrong, and the next user of the computer could read it.
+- **Buttons to load more, not endless scrolling.** A button works with the keyboard and is easy to
+  understand. With endless scrolling, you never reach the end of the page.
+- **One answer at a time, also across chats.** You can read other chats meanwhile, but not ask
+  there. Two answers would make the limit and the stop button confusing.
+- **The sources name their question** ("For: …") if a chat has several answers.
+- **Long titles:** one line on wide screens, two on phones.
+
+**Known limits:**
+- Saved answers show no cost and no duration, because the API does not return them. They are
+  visible until you open another chat or reload the page.
+- Chats cannot be renamed, deleted or searched, because the API cannot do it.
+- Answers that were stopped or failed are not saved, so they are gone after a reload.
+
+**Commands:** `docker compose up -d --build frontend`, then http://localhost:5173. Checks in
+Chrome: `npm run test:e2e` (stop `npm run dev` first).
+
+**Verified:**
+- Frontend: 99 unit tests and 36 checks in Chrome passed; ESLint and the build are clean.
+- Backend (no code changed in 5.2): 1,037 of 1,040 tests passed, 2 skipped, **1 failed**, coverage
+  98 %, 19.5 minutes. ruff and mypy are clean. The failed test is
+  `test_documents_compete_for_the_budget_of_one_user[no problems]`, see Gotchas. It had passed in
+  an attempt 30 minutes earlier with the same code, which a time limit stopped after 188 tests.
+- With the real API, worker, PostgreSQL and ChromaDB in a separate copy, and a fake OpenAI: the same
+  conversation after a reload, 25 chats and 15 questions in pages without duplicates, an old chat
+  continued, and a second user who cannot open the chat of the first one. All cases of 5.2b again.
+  No paid calls.
+- Positions and sizes of the history are compared with the rendered export of Design 7.
+
+**Interview Q&A:**
+1. *How do you restore a chat after a reload?* Its ID is in the address, and the messages with their
+   sources are in PostgreSQL. The browser stores nothing but the login.
+2. *The server sends a new answer, and a moment later the saved chat with the same answer. How do you
+   avoid showing it twice?* Both have the message ID. I keep the one of this visit, because only it
+   knows its cost and duration.
+3. *Can a user open the chat of somebody else with its address?* No. The server looks for the ID
+   together with the user of the token and answers 404, the same as for an ID that does not exist.
+
+**Gotchas:**
+- **The whole page could be scrolled, with an empty area below.** Texts only for screen readers are
+  `position: absolute`. Without a positioned parent, they ignored the scroll area and made the
+  document longer. `relative` on the scroll area fixes it. It was there since 5.2b, but only long
+  chats showed it. I saw it in a screenshot, and now there is a check for it.
+- **`line-clamp` with padding shows a part of the next line.** Put the padding on the parent.
+- **In development, requests appear twice.** React's `StrictMode` starts everything twice on purpose
+  to find mistakes. The built app does not.
+- **A backend test failed because the disk was slow.** Ten documents ask for the budget of one user,
+  and the test expects exactly two to be ready. It waits 0.5 seconds and assumes that all ten have
+  asked by then. This time, one write to the disk took about 0.3 seconds. Five were refused at once,
+  but three asked later, when the first two had already returned what they had reserved and not
+  used. Two of those three really fit into the budget, so four were ready. The limit was never
+  exceeded: the test checks that first, and this check passed. So the test depends on time, the app
+  is right. The next entry describes the fix.
+
+## 2026-12-17 — Phase 5.2c: Budget tests without a fixed waiting time
+
+**Built:** The one backend test that failed in the last full run no longer depends on the speed of
+the computer. A similar test for chat had the same weakness and is fixed too. Only tests changed,
+not the app and not the database settings.
+
+**Files (in `backend/tests/integration`):**
+- `test_ingestion.py`: `test_documents_compete_for_the_budget_of_one_user`
+- `test_chat.py`: `test_questions_at_the_same_moment_share_one_budget`
+
+**How it works:**
+1. Ten documents of one user and one of another start at once. The fake OpenAI does not answer yet.
+2. So each document can only do one of two things: wait at OpenAI, or be refused and end. Both give
+   one signal (`arrived`, a semaphore).
+3. The test waits for eleven signals. Then everybody has asked for budget, and it checks: three
+   requests, eight refused, and exactly two reservations of this user.
+4. Only now OpenAI answers. All checks from before are still there, and "eight refused" is new.
+5. The chat test works the same way: one question already waits at OpenAI, four more ask, and the
+   test waits for four signals. One of them fits, and three are refused.
+
+**Key concepts:**
+- **Flaky test:** it passes or fails with the same code. Usually it assumes that something is
+  finished after some time, instead of waiting for it.
+- **Semaphore as a counter of signals:** `release()` adds one, `acquire()` waits for one and takes
+  it. A signal that comes early is not lost.
+- **Reservation:** before a call we book its highest possible cost, and afterwards the real cost
+  replaces it. So budget comes back, and someone who asks later may fit.
+
+**Decisions:** Wait for events. Rejected: a longer `sleep`. It makes every run slower, and an even
+slower disk breaks it again. Also rejected: allowing more than two ready documents, because then
+the test would no longer notice some real mistakes.
+
+**Commands:** `cd backend`, then
+`uv run pytest -m integration tests/integration/test_ingestion.py -k compete_for_the_budget` and
+`uv run pytest -m integration tests/integration/test_chat.py -k same_moment`
+
+**Verified:** No paid calls. For the documents, temporary code outside of the repository forced both
+situations:
+
+| Situation | Old test | New test |
+|---|---|---|
+| Three documents ask 3 seconds late | failed in 2 of 2 runs, 3 ready instead of 2 | 3 of 3 variants passed |
+| The lock of `CostGuard` is switched off | not tried | 3 of 3 variants failed, 11 requests instead of 3 |
+
+- The first row shows that time was the cause. The second row shows that the test still finds a
+  real mistake, and that the lock is what protects the budget.
+- Without the temporary code, the three variants passed in three runs, and then 13 of 13 tests about
+  budgets and simultaneous work. The full suite was not repeated, so its last result is still 1,037
+  passed, 2 skipped and 1 failed. The failed test is the one fixed here.
+- Chat: with one question 3 seconds late, the old test failed and the new one passed in 2 of 2 runs.
+  Without the delay it passed in three runs, and then 3 of 3 tests about simultaneous chats.
+
+**Interview Q&A:**
+1. *A test fails only sometimes. What do you do?* I do not just run it again. I look for the
+   assumption about time, force the bad order on purpose, and fix the test only when I can make it
+   fail whenever I want.
+2. *How did you know that the test was wrong and not the budget check?* The check for the limit came
+   first and passed. The numbers also fit: limit 7, a reservation is 3, the real cost is 1. After
+   two answers, 1 + 1 + 3 = 5 is allowed, so a late document may start.
+3. *Why does the lock matter?* Reading the sum and adding a reservation are two steps. Without the
+   lock, all read the same old sum, and all believe that they fit.
+
+**Gotchas:**
+- **One flaky test is often not alone.** After the first fix, I searched for other fixed waiting times
+  in tests about the budget and found the chat test, which waited 0.3 seconds. It had passed
+  in the last full run, but failed when I made one question 3 seconds late.
