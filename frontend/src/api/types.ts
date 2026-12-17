@@ -58,3 +58,35 @@ export interface ChatDone {
   cost_usd: string | null
   cost_is_estimate: boolean
 }
+
+/** A list that comes in pages. `next_cursor` leads to the next one. null on the last one. */
+interface Page {
+  next_cursor: string | null
+}
+
+export interface SavedChat {
+  id: string
+  /** The start of the first question. */
+  title: string
+  created_at: string
+  /** When the last question was answered. */
+  updated_at: string
+}
+
+export interface SavedChatList extends Page {
+  items: SavedChat[]
+}
+
+export interface SavedMessage {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  sources: ChatSource[]
+  refused: boolean
+  created_at: string
+}
+
+/** A chat with some of its messages, the oldest of them first. The next page is older. */
+export interface SavedChatPage extends SavedChat, Page {
+  messages: SavedMessage[]
+}

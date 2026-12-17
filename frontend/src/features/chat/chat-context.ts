@@ -3,7 +3,7 @@ import type { ChatSource } from '@/api/types'
 
 /** One question and its answer. */
 export interface Exchange {
-  id: number
+  id: string
   question: string
   askedAt: Date
   /** Grows while the answer is written. */
@@ -13,26 +13,38 @@ export interface Exchange {
   problem?: string
   /** Only for complete answers. */
   result?: {
+    messageId: string
     answeredAt: Date
-    latencyMs: number
     refused: boolean
     sources: ChatSource[]
-    costUsd: string | null
-    isEstimate: boolean
+    /** Missing for saved answers, because the server does not tell us. */
+    metrics?: { latencyMs: number; costUsd: string | null; isEstimate: boolean }
   }
 }
 
-export interface Chat {
+/** The chat that the user works with. It stays when the page changes. */
+export interface CurrentChat {
+  /** Stays the same when a new chat gets its ID, so that the page is not built again. */
+  key: string
+  /** null until the first answer is saved. */
+  chatId: string | null
+  /** True if it was started here. Then `exchanges` has all of it. */
+  isNew: boolean
+  /** Those of this visit. The earlier ones come from the server. */
   exchanges: Exchange[]
-  /** Changes with every "New Chat". */
-  conversation: number
+}
+
+export interface Chat {
+  current: CurrentChat
   isAnswering: boolean
   draft: string
   setDraft: (draft: string) => void
-  /** Sends the draft. Does nothing while another answer is written. */
-  ask: () => void
+  /** Sends the draft to a chat. Does nothing while another answer is written. */
+  ask: (chatId: string | null) => void
   stop: () => void
   startNew: () => void
+  /** Makes a saved chat the current one, unless an answer is being written in another. */
+  open: (chatId: string) => void
 }
 
 export const ChatContext = createContext<Chat | null>(null)

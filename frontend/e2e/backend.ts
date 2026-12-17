@@ -1,7 +1,11 @@
 import type { Page } from '@playwright/test'
 
 /** Plays the backend. Everything that a test does not expect is refused. */
-export async function fakeBackend(page: Page, documents: unknown[] = []): Promise<void> {
+export async function fakeBackend(
+  page: Page,
+  documents: unknown[] = [],
+  chats: unknown[] = [],
+): Promise<void> {
   await page.route('**/api/v1/**', (route) => {
     const path = new URL(route.request().url()).pathname.replace('/api/v1', '')
     switch (path) {
@@ -25,6 +29,8 @@ export async function fakeBackend(page: Page, documents: unknown[] = []): Promis
             created_at: '2026-12-17',
           },
         })
+      case '/chat/sessions':
+        return route.fulfill({ json: { items: chats, next_cursor: null } })
       case '/documents':
         return route.fulfill({ json: { items: documents } })
       default:
@@ -45,6 +51,13 @@ export async function openLoggedIn(page: Page, path: string): Promise<void> {
 export async function logOut(page: Page): Promise<void> {
   await page.getByRole('button', { name: 'Anna Muster' }).click()
   await page.getByRole('menuitem', { name: 'Log out' }).click()
+}
+
+/** From 768 px, only the parts of the page scroll, and never the whole page. */
+export function getVerticalOverflow(page: Page): Promise<number> {
+  return page.evaluate(
+    () => document.documentElement.scrollHeight - document.documentElement.clientHeight,
+  )
 }
 
 export function getOverflow(page: Page): Promise<number> {

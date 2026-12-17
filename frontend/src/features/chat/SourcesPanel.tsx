@@ -9,6 +9,8 @@ interface SourceListProps {
   sources: ChatSource[]
   /** The number of the citation that was clicked. */
   highlighted: number | null
+  /** The question whose answer has these sources, if the chat has several. */
+  question?: string
 }
 
 interface SourcesPanelProps extends SourceListProps {
@@ -46,12 +48,17 @@ function SourceCard({ source, isHighlighted }: { source: ChatSource; isHighlight
   )
 }
 
-function SourceList({ sources, highlighted }: SourceListProps) {
+function SourceList({ sources, highlighted, question }: SourceListProps) {
   return (
     <>
       <p className="bg-secondary flex h-11 shrink-0 items-center justify-center rounded-xl text-[15px] font-semibold">
         Sources ({sources.length})
       </p>
+      {question && (
+        <p className="text-muted-foreground line-clamp-2 shrink-0 text-[13px] break-words">
+          For: <span dir="auto">{question}</span>
+        </p>
+      )}
       <ol className="flex flex-col gap-3.5">
         {sources.map((source) => (
           <SourceCard

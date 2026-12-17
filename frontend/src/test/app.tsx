@@ -30,6 +30,7 @@ export function userNamed(name: string) {
 export function workingBackend({ path, token, body }: FakeRequest): Response {
   if (path === '/auth/me') return json(200, userNamed(token ?? ''))
   if (path === '/documents') return json(200, { items: [] })
+  if (path.startsWith('/chat/sessions?')) return json(200, { items: [], next_cursor: null })
   const { email } = body as { email: string }
   if (path === '/auth/register') return json(201, userNamed(email.replace('@example.com', '')))
   return json(200, tokensFor(email.replace('@example.com', '')))

@@ -12,8 +12,23 @@ export function formatDateTime(iso: string): string {
   )
 }
 
-export function formatTime(date: Date): string {
-  return new Intl.DateTimeFormat(undefined, { timeStyle: 'short' }).format(date)
+/** Only the time if it was today, and otherwise the date as well. */
+export function formatMoment(date: Date): string {
+  const isToday = date.toDateString() === new Date().toDateString()
+  return new Intl.DateTimeFormat(undefined, {
+    dateStyle: isToday ? undefined : 'medium',
+    timeStyle: 'short',
+  }).format(date)
+}
+
+/** Cuts a long text after a whole word, if there is one. */
+export function shorten(text: string, maxLength: number): string {
+  const characters = [...text] // an emoji is one character here, and not two
+  if (characters.length <= maxLength) return text
+  return `${characters
+    .slice(0, maxLength)
+    .join('')
+    .replace(/\s+\S*$/, '')}…`
 }
 
 /** For example "1.7 s". */

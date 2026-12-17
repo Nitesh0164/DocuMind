@@ -2,6 +2,7 @@ import { Route, Routes } from 'react-router'
 import { LoginPage } from '@/features/auth/LoginPage'
 import { RegisterPage } from '@/features/auth/RegisterPage'
 import { GuestRoute, ProtectedRoute } from '@/features/auth/RouteGuards'
+import { AllChatsPage } from '@/features/chat/AllChatsPage'
 import { ChatPage } from '@/features/chat/ChatPage'
 import { DocumentsPage } from '@/features/documents/DocumentsPage'
 import { NotFoundPage } from '@/features/home/NotFoundPage'
@@ -17,6 +18,8 @@ function App() {
       <Route element={<ProtectedRoute />}>
         <Route element={<AppLayout />}>
           <Route index element={<ChatPage />} />
+          <Route path="/chats" element={<AllChatsPage />} />
+          <Route path="/chats/:chatId" element={<ChatPage />} />
           <Route path="/documents" element={<DocumentsPage />} />
         </Route>
       </Route>

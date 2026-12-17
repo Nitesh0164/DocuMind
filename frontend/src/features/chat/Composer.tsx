@@ -7,8 +7,10 @@ import { useChat } from './chat-context.ts'
 import { canBeAsked, countExcess, MAX_QUESTION_LENGTH } from './question.ts'
 
 /** The input at the bottom. */
-export function Composer({ autoFocus }: { autoFocus: boolean }) {
-  const { draft, setDraft, ask, stop, isAnswering } = useChat()
+export function Composer({ chatId, isCurrent }: { chatId: string | null; isCurrent: boolean }) {
+  const { current, draft, setDraft, ask, stop, isAnswering } = useChat()
+  /** An answer is being written in another chat. */
+  const mustWait = isAnswering && !isCurrent
   const { openFilePicker } = useUploads()
   const input = useRef<HTMLTextAreaElement>(null)
   const excess = countExcess(draft)
@@ -24,14 +26,14 @@ export function Composer({ autoFocus }: { autoFocus: boolean }) {
 
   function handleSubmit(event: FormEvent): void {
     event.preventDefault()
-    ask()
+    ask(chatId)
   }
 
   function handleKeyDown(event: KeyboardEvent): void {
     // While somebody writes Japanese or Chinese, Enter only confirms a word.
     if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
     event.preventDefault()
-    ask()
+    ask(chatId)
   }
 
   return (
@@ -50,7 +52,8 @@ export function Composer({ autoFocus }: { autoFocus: boolean }) {
         <textarea
           ref={input}
           rows={1}
-          autoFocus={autoFocus}
+          // After "New Chat". Not on the first visit, where phones would open the keyboard.
+          autoFocus={current.isNew && current.key !== 'new-0'}
           aria-label="Ask a question"
           aria-invalid={excess > 0}
           aria-describedby="question-hint"
@@ -60,7 +63,7 @@ export function Composer({ autoFocus }: { autoFocus: boolean }) {
           onKeyDown={handleKeyDown}
           className="placeholder:text-muted-foreground max-h-40 min-w-0 flex-1 resize-none self-center bg-transparent py-2 text-base outline-none"
         />
-        {isAnswering ? (
+        {isAnswering && isCurrent ? (
           // The keys make them two buttons. So the focus cannot slip from "Send" to "Stop".
           <Button
             key="stop"
@@ -78,7 +81,7 @@ export function Composer({ autoFocus }: { autoFocus: boolean }) {
             type="submit"
             size="medium"
             aria-label="Send"
-            aria-disabled={!canBeAsked(draft)}
+            aria-disabled={mustWait || !canBeAsked(draft)}
             className="w-14 px-0 aria-disabled:opacity-100"
           >
             <SendIcon />
@@ -91,6 +94,8 @@ export function Composer({ autoFocus }: { autoFocus: boolean }) {
             The question is too long: {MAX_QUESTION_LENGTH + excess} of {MAX_QUESTION_LENGTH}{' '}
             characters.
           </span>
+        ) : mustWait ? (
+          'Wait until the answer in your other chat is complete.'
         ) : (
           'Each answer ignores your earlier questions.'
         )}

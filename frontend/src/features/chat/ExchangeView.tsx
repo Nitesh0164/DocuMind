@@ -2,7 +2,7 @@ import { memo } from 'react'
 import type { ChatSource } from '@/api/types'
 import { LayersIcon } from '@/components/icons'
 import { Alert } from '@/components/ui/alert'
-import { formatCost, formatSeconds, formatTime } from '@/lib/format'
+import { formatCost, formatMoment, formatSeconds } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { AnswerText } from './AnswerText.tsx'
 import type { Exchange } from './chat-context.ts'
@@ -27,7 +27,7 @@ function Question({ text, askedAt, initials }: { text: string; askedAt: Date; in
           {text}
         </p>
         <p className="text-muted-foreground mt-1.5 text-right text-[13px] leading-4">
-          {formatTime(askedAt)}
+          {formatMoment(askedAt)}
         </p>
       </div>
     </div>
@@ -35,21 +35,25 @@ function Question({ text, askedAt, initials }: { text: string; askedAt: Date; in
 }
 
 function Metrics({ result }: { result: NonNullable<Exchange['result']> }) {
-  const { latencyMs, costUsd, isEstimate, answeredAt } = result
+  const { metrics, answeredAt } = result
   return (
     <p className="text-muted-foreground ml-auto flex flex-wrap justify-end gap-x-1.5 text-right text-[13px]">
-      <span title="Time until the answer was complete">{formatSeconds(latencyMs)}</span>
-      <span aria-hidden="true">·</span>
-      {costUsd === null ? (
-        <span>Cost not available</span>
-      ) : (
-        <span title="Recorded by DocuMind from the used tokens and the list prices">
-          {isEstimate && '≈ '}
-          {formatCost(costUsd)}
-        </span>
+      {metrics && (
+        <>
+          <span title="Time until the answer was complete">{formatSeconds(metrics.latencyMs)}</span>
+          <span aria-hidden="true">·</span>
+          {metrics.costUsd === null ? (
+            <span>Cost not available</span>
+          ) : (
+            <span title="Recorded by DocuMind from the used tokens and the list prices">
+              {metrics.isEstimate && '≈ '}
+              {formatCost(metrics.costUsd)}
+            </span>
+          )}
+          <span aria-hidden="true">·</span>
+        </>
       )}
-      <span aria-hidden="true">·</span>
-      <span>{formatTime(answeredAt)}</span>
+      <span>{formatMoment(answeredAt)}</span>
     </p>
   )
 }
@@ -89,7 +93,7 @@ function SourceChips({ sources, onCite }: SourceChipsProps) {
 interface ExchangeViewProps {
   exchange: Exchange
   initials: string
-  onCite: (exchangeId: number, number: number) => void
+  onCite: (exchangeId: string, number: number) => void
 }
 
 /** memo: typing the next question must not draw all old answers again. */
