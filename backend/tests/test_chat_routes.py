@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -24,7 +25,14 @@ from app.services.retrieval import SearchUnavailableError
 
 URL = "/api/v1/chat"
 USER_ID, SESSION_ID = uuid4(), uuid4()
-DONE = ChatDone(session_id=SESSION_ID, message_id=uuid4(), refused=False, sources=[])
+DONE = ChatDone(
+    session_id=SESSION_ID,
+    message_id=uuid4(),
+    refused=False,
+    sources=[],
+    cost_usd=Decimal("0.00000031"),
+    cost_is_estimate=True,
+)
 Step = ChatText | ChatDone | Exception | asyncio.Event
 
 
@@ -91,7 +99,17 @@ async def test_events_arrive(client: AsyncClient, service: FakeService) -> None:
     assert "content-length" not in response.headers
     assert events(response) == [
         ("text", {"text": "Hello\n\nthere"}),
-        ("done", DONE.model_dump(mode="json")),
+        (
+            "done",
+            {
+                "session_id": str(SESSION_ID),
+                "message_id": str(DONE.message_id),
+                "refused": False,
+                "sources": [],
+                "cost_usd": "0.00000031",  # and not "3.1E-7"
+                "cost_is_estimate": True,
+            },
+        ),
     ]
     assert service.questions == [(USER_ID, "Why?", SESSION_ID)]
 

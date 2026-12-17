@@ -4,6 +4,7 @@
 2. Find the best passages.
 3. Ask the model, and let only cited text through.
 4. Save the question and the answer together. If anything fails before, neither is saved.
+5. Read what all of this cost.
 
 No database connection is held while we wait for OpenAI or the user.
 """
@@ -11,10 +12,12 @@ No database connection is held while we wait for OpenAI or the user.
 import json
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
+from decimal import Decimal
 from http import HTTPStatus
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.contextvars import bound_contextvars
 
 from app.core.exceptions import AppError
 from app.core.logging import get_logger
@@ -22,6 +25,7 @@ from app.llm.base import ChatMessage
 from app.llm.prompts import ANSWER, get_prompt
 from app.models import ChatSession, Message, MessageRole
 from app.repositories.chat import ChatRepository
+from app.repositories.usage import UsageRepository
 from app.schemas.chat import ChatDone, ChatSource, ChatText
 from app.services.citations import CitationFilter
 from app.services.llm import LLMService
@@ -78,6 +82,26 @@ def limit_size(passages: Sequence[Passage]) -> list[Passage]:
     return kept
 
 
+async def mark_costs(stream: AsyncGenerator[str], execution_id: str) -> AsyncGenerator[str]:
+    """Pass the stream on, and let the cost guard see `execution_id` while it works.
+
+    A generator shares its context variables with its caller. So the ID is set only while we
+    wait for the next piece, and never while the caller has control. Otherwise two answers
+    that are read in turns would see each other's ID.
+    """
+    try:
+        while True:
+            with bound_contextvars(execution_id=execution_id):
+                try:
+                    piece = await anext(stream)
+                except StopAsyncIteration:
+                    return
+            yield piece
+    finally:
+        with bound_contextvars(execution_id=execution_id):
+            await stream.aclose()
+
+
 class ChatService:
     def __init__(
         self,
@@ -101,7 +125,10 @@ class ChatService:
                 if not await ChatRepository(session).exists(user_id, session_id):
                     raise ChatNotFoundError
 
-        passages = limit_size(await self._retrieval.search(user_id, question))
+        # Marks the usage rows of this answer. Never from the client, so it is unique.
+        execution_id = uuid4().hex
+        with bound_contextvars(execution_id=execution_id):
+            passages = limit_size(await self._retrieval.search(user_id, question))
         citations = CitationFilter(len(passages))
         pieces: list[str] = []
         if passages:
@@ -111,8 +138,8 @@ class ChatService:
                 user_id=user_id,
                 prompt=get_prompt(ANSWER),
             )
-            async with aclosing(stream):
-                async for piece in stream:
+            async with aclosing(mark_costs(stream, execution_id)) as marked:
+                async for piece in marked:
                     if text := citations.feed(piece):
                         pieces.append(text)
                         yield ChatText(text=text)
@@ -143,10 +170,28 @@ class ChatService:
             ),
             sources,
         )
-        logger.info("question_answered", refused=refused, sources=len(sources))
+        # After saving: the user has paid for the answer, so nothing may stop it now.
+        cost, is_estimate = await self._read_cost(user_id, execution_id)
+        done = done.model_copy(update={"cost_usd": cost, "cost_is_estimate": is_estimate})
+        logger.info(
+            "question_answered",
+            refused=refused,
+            sources=len(sources),
+            execution_id=execution_id,
+            cost_usd=None if cost is None else f"{cost:f}",
+        )
         if refused:
             yield ChatText(text=REFUSAL)
         yield done
+
+    async def _read_cost(self, user_id: UUID, execution_id: str) -> tuple[Decimal | None, bool]:
+        """Never raises. An answer without its cost is better than no answer."""
+        try:
+            async with self._session_factory() as session:
+                return await UsageRepository(session).cost_of_execution(user_id, execution_id)
+        except Exception:
+            logger.exception("cost_not_read", execution_id=execution_id)
+            return None, False
 
     async def _save(
         self,

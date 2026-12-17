@@ -548,10 +548,12 @@ class Evaluator:
     async def evaluate(self, question: Question) -> QuestionResult:
         """Raises AppError or StopError. Then the whole run is incomplete."""
         request_id = f"eval-{self._run_id}-{question.id}"
-        with bound_contextvars(request_id=request_id):  # marks the usage rows
+        with bound_contextvars(request_id=request_id):  # marks the usage row of the judge
             answer, done, latency_ms = await self._ask(question.question)
             verdict = await self._grade(question, answer, refused=done.refused)
-        costs = await read_costs(self._sessions, request_id)
+        if done.cost_usd is None:
+            raise StopError("the cost of an answer cannot be read")
+        judge = await read_costs(self._sessions, request_id)
         cited = [Place(file=s.filename, page=s.page or 0) for s in done.sources]
         retrieved = [Place(file=p.filename, page=p.page or 0) for p in self._retrieval.found]
         return QuestionResult(
@@ -570,9 +572,9 @@ class Evaluator:
             score=verdict.score if verdict else None,
             reason=verdict.reason if verdict else None,
             latency_ms=latency_ms,
-            app_cost_usd=costs.app,
-            judge_cost_usd=costs.judge,
-            cost_is_estimate=costs.is_estimate,
+            app_cost_usd=done.cost_usd,
+            judge_cost_usd=judge.total,
+            cost_is_estimate=done.cost_is_estimate or judge.is_estimate,
         )
 
     async def _ask(self, question: str) -> tuple[str, ChatDone, int]:
@@ -601,20 +603,18 @@ class Evaluator:
 
 @dataclass(frozen=True)
 class Costs:
-    app: Decimal
-    judge: Decimal
+    total: Decimal
     is_estimate: bool
 
 
 async def read_costs(sessions: Sessions, request_id: str) -> Costs:
+    """Not for answers of the chat: those have an ID of their own, and tell their cost."""
     async with sessions() as session:
         rows = (
             await session.scalars(select(UsageLog).where(UsageLog.request_id == request_id))
         ).all()
-    judge = sum((row.cost_usd for row in rows if row.operation == JUDGE_OPERATION), Decimal(0))
     return Costs(
-        app=sum((row.cost_usd for row in rows), Decimal(0)) - judge,
-        judge=judge,
+        total=sum((row.cost_usd for row in rows), Decimal(0)),
         is_estimate=any(row.is_estimate for row in rows),
     )
 
@@ -851,7 +851,7 @@ async def run_evals(arguments: argparse.Namespace, settings: Settings) -> bool:
             complete=failure is None,
             failure=failure,
             config=describe(documents),
-            index_cost_usd=(await read_costs(sessions, index_request)).app,
+            index_cost_usd=(await read_costs(sessions, index_request)).total,
             metrics=calculate_metrics(results) if failure is None else None,
             comparison=compare(arguments.compare_to.name, baseline.results, results)
             if baseline and failure is None

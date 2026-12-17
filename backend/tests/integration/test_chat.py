@@ -4,23 +4,33 @@ Most tests also replace the search, to choose the passages themselves.
 """
 
 import asyncio
+import json
+from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from decimal import Decimal
 from uuid import UUID, uuid4
 
 import httpx2
 import pytest
+from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncEngine
+from structlog.contextvars import bound_contextvars, get_contextvars
 
+from app.api.dependencies import get_chat_service
 from app.llm.base import LLMUnavailableError
 from app.llm.tracing import LLMTracer
+from app.main import create_app
 from app.models import ChatSession, Message, MessageRole, UsageLog, User, UserRole
+from app.repositories.usage import UsageRepository
 from app.schemas.chat import ChatDone, ChatText
-from app.services.chat import REFUSAL, ChatNotFoundError, ChatService
+from app.services.chat import REFUSAL, ChatNotFoundError, ChatService, mark_costs
 from app.services.cost_guard import CostGuard, DailyLimitError
 from app.services.llm import LLMService
 from app.services.retrieval import Passage, RetrievalService
+from tests.conftest import ReadLogs
 from tests.integration.conftest import Sessions
+from tests.integration.test_documents import login
 from tests.llm_fakes import FakeOpenAI, StreamedAnswer
 
 pytestmark = pytest.mark.integration
@@ -169,6 +179,7 @@ async def test_refusal_is_saved_and_nothing_else_is_shown(
     assert [m.content for m in await setup.messages()] == ["Why?", REFUSAL]
     [usage] = await setup.usage()
     assert (usage.operation, usage.cost_usd, usage.is_estimate) == ("chat", REAL_COST, False)
+    assert (done.cost_usd, done.cost_is_estimate) == (REAL_COST, False)  # a refusal costs, too
 
 
 async def test_without_passages_the_model_is_not_asked(setup: Setup, user: UUID) -> None:
@@ -180,6 +191,7 @@ async def test_without_passages_the_model_is_not_asked(setup: Setup, user: UUID)
     assert (text, done.refused) == (REFUSAL, True)
     assert openai.requests == []
     assert (await setup.messages())[1].model is None
+    assert (done.cost_usd, done.cost_is_estimate) == (Decimal(0), False)
 
 
 async def test_broken_answer_is_not_saved_but_charged(setup: Setup, user: UUID) -> None:
@@ -251,3 +263,123 @@ async def test_two_questions_in_one_conversation_stay_in_pairs(setup: Setup, use
 
     roles = [message.role for message in await setup.messages()]
     assert roles == [MessageRole.USER, MessageRole.ASSISTANT] * 5
+
+
+# --- What an answer cost ---
+
+
+@pytest.mark.parametrize(
+    "replies",
+    [
+        [StreamedAnswer("Cats [1].", usage=False).response()],
+        [httpx2.ReadError("lost"), StreamedAnswer("Cats [1].").response()],
+    ],
+    ids=["usage missing", "second attempt"],
+)
+async def test_uncertain_cost_is_an_estimate(
+    setup: Setup, user: UUID, replies: list[httpx2.Response | Exception]
+) -> None:
+    _, done = await ask(setup.service(FakeOpenAI(*replies)), user)
+
+    [usage] = await setup.usage()
+    assert (done.cost_usd, done.cost_is_estimate) == (usage.cost_usd, True)
+    assert usage.cost_usd > REAL_COST
+
+
+async def test_answer_arrives_even_if_its_cost_cannot_be_read(
+    setup: Setup, user: UUID, monkeypatch: pytest.MonkeyPatch, read_logs: ReadLogs
+) -> None:
+    async def fail(*_: object) -> None:
+        raise RuntimeError("no database")
+
+    monkeypatch.setattr(UsageRepository, "cost_of_execution", fail)
+
+    text, done = await ask(setup.service(FakeOpenAI(StreamedAnswer("Cats [1].").response())), user)
+
+    assert text == "Cats [1]."
+    assert (done.cost_usd, done.cost_is_estimate) == (None, False)
+    assert len(await setup.messages()) == 2
+    assert "cost_not_read" in [line["event"] for line in read_logs()]
+
+
+async def test_usage_row_and_log_lines_have_the_same_execution_id(
+    setup: Setup, user: UUID, read_logs: ReadLogs
+) -> None:
+    service = setup.service(FakeOpenAI(StreamedAnswer("Cats [1].").response()))
+
+    with bound_contextvars(request_id="from-the-client"):
+        await ask(service, user)
+        assert get_contextvars() == {"request_id": "from-the-client"}  # nothing is left behind
+
+    [usage] = await setup.usage()
+    assert usage.request_id is not None
+    assert len(usage.request_id) == 32
+    lines = {line["event"]: line for line in read_logs()}
+    for event in ("llm_stream_finished", "question_answered"):
+        assert lines[event]["execution_id"] == usage.request_id
+        assert lines[event]["request_id"] == "from-the-client"
+
+
+async def test_answers_read_in_turns_by_one_task_keep_their_ids() -> None:
+    """Here both share their context variables, which normal requests never do."""
+
+    async def show_id() -> AsyncGenerator[str]:
+        for _ in range(3):
+            yield get_contextvars()["execution_id"]
+
+    first, second = mark_costs(show_id(), "first"), mark_costs(show_id(), "second")
+
+    seen = [(await anext(first), await anext(second)) for _ in range(3)]
+
+    assert seen == [("first", "second")] * 3
+    assert "execution_id" not in get_contextvars()
+
+
+def read_done(response: Response) -> dict[str, object]:
+    last = response.text.strip().split("\n\n")[-1]
+    name, data = last.split("\n")
+    assert name == "event: done"
+    done: dict[str, object] = json.loads(data.removeprefix("data: "))
+    return done
+
+
+async def test_equal_request_ids_at_the_same_moment_never_mix_costs(
+    setup: Setup, engine: AsyncEngine
+) -> None:
+    """Two questions of one user and one of another, all with the request ID of the client."""
+    openai = FakeOpenAI(
+        StreamedAnswer("Cats [1].").response(),
+        StreamedAnswer("Cats [1].", usage=False).response(),  # costs more, and is an estimate
+        StreamedAnswer("Cats [1].").response(),
+    )
+    openai.may_answer.clear()
+    api = create_app()
+    api.state.engine, api.state.session_factory = engine, setup.sessions
+    api.dependency_overrides[get_chat_service] = lambda: setup.service(openai)
+    async with AsyncClient(transport=ASGITransport(app=api), base_url="http://test") as client:
+        alice = await login(client, "alice@example.com")
+        bob = await login(client, "bob@example.com")
+        questions = [
+            asyncio.create_task(
+                client.post(
+                    "/api/v1/chat",
+                    json={"question": "Why?"},
+                    headers={**user, "X-Request-ID": "the-same"},
+                )
+            )
+            for user in (alice, alice, bob)
+        ]
+        for _ in questions:  # all of them have reserved their cost and wait for OpenAI
+            await openai.arrived.acquire()
+        openai.may_answer.set()
+        responses = await asyncio.gather(*questions)
+
+    assert {response.headers["x-request-id"] for response in responses} == {"the-same"}
+    rows = await setup.usage()
+    assert len({row.request_id for row in rows}) == 3
+    recorded = sorted((f"{row.cost_usd:f}", row.is_estimate) for row in rows)
+    shown = sorted(
+        (done["cost_usd"], done["cost_is_estimate"]) for done in map(read_done, responses)
+    )
+    assert shown == recorded
+    assert [estimate for _, estimate in shown].count(True) == 1

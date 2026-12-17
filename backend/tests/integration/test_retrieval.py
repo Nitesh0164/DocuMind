@@ -222,6 +222,13 @@ async def test_question_is_answered_from_a_document(world: World, owner: UUID) -
     assert (source.document_id, source.filename, source.page) == (document.id, "report.pdf", 2)
     assert source.chunk_id in [row.id for row in await world.rows(document)]
     assert QUESTION in str(openai.requests[0]["messages"])
+    # The search for this question and its answer, but not the indexing of the document.
+    async with world.sessions() as session:
+        usage = (await session.scalars(select(UsageLog).order_by(UsageLog.created_at))).all()
+    assert [row.operation for row in usage] == ["embedding", "question_embedding", "chat"]
+    assert usage[1].request_id == usage[2].request_id != usage[0].request_id
+    assert done.cost_usd == usage[1].cost_usd + usage[2].cost_usd
+    assert not done.cost_is_estimate
 
 
 async def test_question_competes_with_a_document(world: World, owner: UUID) -> None:

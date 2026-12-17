@@ -1587,3 +1587,82 @@ tokens by itself. There is no chat and no upload yet: that is Phase 5.2.
 - **A disabled button loses the focus.** While sending, the button has `aria-disabled`, and the
   code ignores a second click.
 - **New npm packages need a new image:** `docker compose up -d --build frontend`.
+
+## 2026-12-17 — Phase 5.1b: Chat history and cost per answer (backend)
+
+**Built:** Two additions that the chat page needs. Saved conversations can be read, page by page.
+And each answer says at its end what it cost. The database schema has not changed.
+
+**Files:**
+- New: `services/chat_history.py`, `tests/integration/test_chat_history.py`
+- Changed: `api/v1/chat.py`, `api/dependencies.py`, `schemas/chat.py`, `services/chat.py`,
+  `repositories/chat.py`, `repositories/usage.py`, one line in `services/cost_guard.py`, a comment
+  in `models/usage.py`, `evals/run_evals.py`, and four test files
+
+**How it works:**
+1. `GET /api/v1/chat/sessions` lists your conversations, the last used first.
+   `GET /api/v1/chat/sessions/{id}` returns one, with its newest messages.
+2. Both send a `next_cursor`. Send it back as `cursor` to get the next page.
+3. For each question, the server makes a random `execution_id`. The cost guard writes it into the
+   usage rows of the search and of the answer.
+4. After the answer is saved, the chat adds up exactly these rows. The event `done` then has
+   `cost_usd` and `cost_is_estimate`.
+
+**Key concepts:**
+- **Correlation ID:** one ID on everything that belongs together. The `request_id` was not good
+  enough for costs, because a client may choose it (`X-Request-ID`), and two requests can have
+  the same one.
+- **Context variable:** a value that all code of one task can see, without passing it through
+  each function. Each request has its own.
+- **Cursor pagination:** "continue after this entry" instead of "page 3". New entries at the top
+  cannot shift the pages, so nothing appears twice.
+- **IDOR:** a user changes an ID in the address and sees the data of somebody else. Protection:
+  each query has the `user_id` in it, and a foreign ID gives the same 404 as an unknown one.
+
+**Decisions:**
+- **The `execution_id` is stored in the existing column `usage_logs.request_id`.** A column of its
+  own would need a migration. The log lines of an answer carry both IDs, so the logs can still be
+  found.
+- **One line of the cost guard had to change:** it prefers the `execution_id` as a label. Limits,
+  reservations and settling are the same. The alternative was to overwrite the `request_id`, but
+  then the logs would not match the error that the user sees.
+- **The cost is read after saving, and a problem there is only logged.** Then `cost_usd` is null.
+  The user has paid for the answer and must get it.
+- **`cost_usd` is text.** A JSON number can lose digits.
+- **The cursor for messages is a message ID.** The `sequence` would be easier, but it counts the
+  messages of all users.
+
+**Known limits:**
+- Old messages show no cost, because the database does not connect messages with usage rows.
+- The cost is calculated from tokens and list prices. It is not the invoice of OpenAI.
+- If a conversation is used again while somebody turns pages, it moves to the top. It is seen
+  there after the list is loaded again.
+- The eval runner compares only runs with the same code. The next experiment needs a new baseline
+  (about $0.007).
+
+**Commands:** `docker compose up -d --build api worker`, then
+http://localhost:8000/api/v1/docs
+
+**Verified:**
+- 413 targeted tests with a fake OpenAI and the real PostgreSQL and ChromaDB, ruff and mypy. The
+  full test suite was not run.
+- Three questions at the same moment, of two users, all with the same `X-Request-ID`: each answer
+  showed the cost of its own usage rows.
+- With two users: foreign conversations, messages and cursors give nothing away.
+- PostgreSQL uses the existing indexes for both queries.
+
+**Interview Q&A:**
+1. *Why not use the request ID to add up the costs?* The client can choose it. Two requests with
+   the same ID would show the sum of both. So the server makes its own random ID per answer.
+2. *Cursor or offset?* With an offset, an entry that moves to the top shifts all others, and one
+   appears twice. Also, the database must count all skipped rows. A cursor starts in the index.
+3. *How do you stop users from reading the chats of others?* The user ID comes from the token and
+   is part of every query. I tested it with two accounts, also with the cursors of the other one.
+
+**Gotchas:**
+- **A generator shares its context variables with its caller.** If an ID is set before a `yield`,
+  the caller sees it too, and two answers read in turns would mix. So it is set only while we wait
+  for the next piece.
+- **`str(Decimal("0.00000031"))` is `"3.1E-7"`.** Format it with `f"{value:f}"`.
+- **The eval runner looked for the costs by `request_id`** and would have found $0 for the app.
+  Now it takes the cost from `done`.

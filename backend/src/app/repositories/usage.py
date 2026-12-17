@@ -3,7 +3,7 @@
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy import delete, func, select, true, update
+from sqlalchemy import delete, false, func, select, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import UsageLog, User
@@ -34,6 +34,18 @@ class UsageRepository:
             )
         )
         return total or Decimal(0)
+
+    async def cost_of_execution(self, user_id: UUID, execution_id: str) -> tuple[Decimal, bool]:
+        """Add up what one chat answer cost. True means that a part of it is an estimate."""
+        row = (
+            await self._session.execute(
+                select(
+                    func.coalesce(func.sum(UsageLog.cost_usd), 0),
+                    func.coalesce(func.bool_or(UsageLog.is_estimate), false()),
+                ).where(UsageLog.user_id == user_id, UsageLog.request_id == execution_id)
+            )
+        ).one()
+        return Decimal(row[0]), row[1]
 
     async def add(self, usage: UsageLog) -> None:
         self._session.add(usage)
