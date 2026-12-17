@@ -21,11 +21,11 @@ from app.core.config import Settings
 from app.core.exceptions import AppError
 from app.core.logging import get_logger
 from app.core.threads import run_in_thread
-from app.models import ContentType, Document, DocumentStatus
+from app.models import PROCESSED_TYPES, ContentType, Document, DocumentStatus
 from app.repositories.document import DocumentRepository, DuplicateDocumentError
 from app.services.file_validation import HEAD_BYTES, check_format, check_video, clean_filename
 from app.services.job_queue import JobQueue
-from app.storage.base import Storage, StorageError
+from app.storage.base import Storage, StorageError, StoredFileMissingError, thumbnail_key
 
 logger = get_logger(__name__)
 
@@ -38,6 +38,13 @@ class DocumentNotFoundError(AppError):
 
     status_code = HTTPStatus.NOT_FOUND
     code = "document_not_found"
+
+
+class ThumbnailNotFoundError(AppError):
+    """The user's own document has no thumbnail: it is no image, or not processed yet."""
+
+    status_code = HTTPStatus.NOT_FOUND
+    code = "thumbnail_not_found"
 
 
 class FileTooLargeError(AppError):
@@ -99,6 +106,17 @@ class DocumentService:
             raise DocumentNotFoundError("Document not found")
         return document
 
+    async def read_thumbnail(self, owner_id: UUID, document_id: UUID) -> bytes:
+        """Return a JPEG. Raises DocumentNotFoundError or ThumbnailNotFoundError."""
+        document = await self.get(owner_id, document_id)
+        try:
+            with TemporaryDirectory(prefix="documind-") as folder:
+                path = Path(folder, "thumbnail")
+                await self._storage.load(thumbnail_key(document.storage_key), path)
+                return await run_in_thread(path.read_bytes)
+        except StoredFileMissingError:
+            raise ThumbnailNotFoundError("This document has no thumbnail") from None
+
     async def list_newest(self, owner_id: UUID) -> Sequence[Document]:
         async with self._session_factory() as session:
             return await DocumentRepository(session).list_newest(owner_id, MAX_LISTED)
@@ -142,7 +160,7 @@ class DocumentService:
         return saved, is_new
 
     async def _start_processing(self, document: Document) -> None:
-        if document.type is ContentType.PDF:  # the others follow in Phase 6
+        if document.type in PROCESSED_TYPES:
             await self._queue.ingest(document.owner_id, document.id)
 
     async def _restart_if_failed(self, document: Document, path: Path) -> Document:

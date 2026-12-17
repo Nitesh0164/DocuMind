@@ -27,12 +27,12 @@ function Welcome() {
   return (
     <div className="m-auto flex flex-col items-center gap-3 py-8 text-center">
       <h2 className="text-xl font-semibold">
-        {hasNone ? 'Upload your first PDF' : 'What do you want to know?'}
+        {hasNone ? 'Upload your first file' : 'What do you want to know?'}
       </h2>
       <p className="text-muted-foreground max-w-md">
         {hasNone
-          ? 'Then ask questions about it. The answers name the pages they come from.'
-          : 'Ask a question about your documents. The answers name the pages they come from.'}
+          ? 'A PDF, PNG or JPG. Then ask questions about it. The answers name their sources.'
+          : 'Ask a question about your documents. The answers name their sources.'}
       </p>
       {hasNone && (
         <Button variant="outline" size="medium" onClick={openFilePicker}>
@@ -203,7 +203,7 @@ export function Conversation({ chatId, isCurrent }: ConversationProps) {
           <UploadList />
           {isDraggingFiles && (
             <p className="bg-secondary rounded-xl border border-dashed py-3 text-center font-semibold">
-              Drop your PDF files now
+              Drop your files now
             </p>
           )}
           {/* A chat that could not be loaded may not exist, so there is nothing to ask. */}

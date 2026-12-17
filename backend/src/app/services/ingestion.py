@@ -1,9 +1,10 @@
-"""Processes a PDF: text -> chunks -> vectors in ChromaDB -> "ready" in PostgreSQL.
+"""Processes a PDF or an image: text -> chunks -> vectors in ChromaDB -> "ready" in PostgreSQL.
 
 A worker can crash or be stopped at any moment, and two can get the same document. So:
 
 1. Claim the document in PostgreSQL. Everything below is done under the ID of this claim.
-2. Read the file and split it into chunks.
+2. Read the file and split it into chunks. An image becomes one chunk: its description, which
+   is bought and saved by image_description.py.
 3. Buy vectors for the texts that no earlier attempt has saved, batch by batch. Each batch
    is saved at once, so another attempt does not pay for it again.
 4. Copy the vectors that already exist into our own index.
@@ -27,16 +28,21 @@ from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.logging import get_logger
+from app.core.threads import run_in_thread
+from app.ingestion.image import convert_image
 from app.ingestion.limits import PdfLimits
-from app.ingestion.pdf import PdfChunk, UnreadablePdfError, extract_chunks
+from app.ingestion.pdf import extract_chunks
+from app.ingestion.program import UnreadableFileError
 from app.llm.base import LLMError, LLMUnavailableError
-from app.models import Chunk, ContentType, Document, DocumentStatus
+from app.llm.tokenizer import load_tokenizer
+from app.models import PROCESSED_TYPES, Chunk, ContentType, Document, DocumentStatus
 from app.repositories.chunk import ChunkRepository
 from app.repositories.document import DocumentRepository
 from app.services.cost_guard import DailyLimitError, TooExpensiveError
 from app.services.embeddings import EmbeddingService
+from app.services.image_description import ImageDescriber
 from app.services.job_queue import JobQueue
-from app.storage.base import Storage, StoredFileMissingError
+from app.storage.base import Storage, StoredFileMissingError, thumbnail_key
 from app.vectorstore.chroma import ChromaStore, ChunkText, Index
 
 logger = get_logger(__name__)
@@ -95,15 +101,18 @@ class IngestionService:
         embeddings: EmbeddingService,
         vectors: ChromaStore,
         limits: PdfLimits,
+        describer: ImageDescriber | None = None,
     ) -> None:
+        """Without a describer, only PDFs can be processed. The evals need no more."""
         self._session_factory = session_factory
         self._storage = storage
         self._embeddings = embeddings
         self._vectors = vectors
         self._limits = limits
+        self._describer = describer
 
     async def requeue_waiting(self, queue: JobQueue) -> None:
-        """Queue every PDF that waits or was abandoned. Those already queued stay as they are."""
+        """Queue all that wait or were abandoned. Those already queued stay as they are."""
         async with self._session_factory() as session:
             waiting = await DocumentRepository(session).list_waiting(MAX_REQUEUED)
         for owner_id, document_id in waiting:
@@ -126,7 +135,7 @@ class IngestionService:
             raise
         except _ClaimLostError:
             logger.warning("claim_lost", claim_id=str(claim.id))
-        except UnreadablePdfError as error:
+        except UnreadableFileError as error:
             await self._fail(claim, str(error))
         except StoredFileMissingError:
             logger.error("stored_file_missing")
@@ -158,7 +167,7 @@ class IngestionService:
                 return None
             document, is_busy = row
             if (
-                document.type is not ContentType.PDF
+                document.type not in PROCESSED_TYPES
                 or document.status in (DocumentStatus.READY, DocumentStatus.FAILED)
                 or is_busy
             ):
@@ -224,9 +233,19 @@ class IngestionService:
 
     async def _process(self, document: Document, claim: _Claim) -> None:
         with TemporaryDirectory(prefix="documind-") as folder:
-            path = Path(folder, "document.pdf")
+            path = Path(folder, "document")
             await self._storage.load(document.storage_key, path)
-            pdf_chunks = await extract_chunks(path, self._limits)
+            if document.type is ContentType.IMAGE:
+                description = await self._describe_image(document, claim, path)
+                tokenize = await run_in_thread(load_tokenizer)
+                chunks = [ChunkText(0, None, description)]
+                tokens = [tokenize(description)]
+            else:
+                pdf_chunks = await extract_chunks(path, self._limits)
+                chunks = [
+                    ChunkText(i, chunk.page, chunk.text) for i, chunk in enumerate(pdf_chunks)
+                ]
+                tokens = [chunk.tokens for chunk in pdf_chunks]
 
         index = Index(
             id=claim.id,
@@ -236,21 +255,31 @@ class IngestionService:
             type=document.type.value,
             embedding_model=self._embeddings.model,
         )
-        chunks = [
-            ChunkText(position, chunk.page, chunk.text) for position, chunk in enumerate(pdf_chunks)
-        ]
-        old_indexes = await self._fill_index(index, claim, chunks, pdf_chunks)
+        old_indexes = await self._fill_index(index, claim, chunks, tokens)
         if not await self._vectors.is_complete(index, chunks):
             raise RuntimeError("The index in ChromaDB differs from the chunks")
-        await self._finish(index, claim, chunks, pdf_chunks)
+        await self._finish(index, claim, chunks, tokens)
         await self._remove_old_indexes(claim, old_indexes)
+
+    async def _describe_image(self, document: Document, claim: _Claim, path: Path) -> str:
+        if self._describer is None:
+            raise RuntimeError("There is no image describer")
+        image = await convert_image(path)
+        # Before anything is bought: if the storage is full, this attempt costs nothing.
+        key = thumbnail_key(document.storage_key)
+        if not await self._storage.exists(key):  # an earlier attempt may have saved it
+            thumbnail = path.with_name("thumbnail")
+            await run_in_thread(thumbnail.write_bytes, image.thumbnail)
+            await self._storage.save(key, thumbnail)
+        await self._check_claim(claim)  # a worker that was replaced must not spend money
+        return await self._describer.describe(claim.owner_id, claim.document_id, image)
 
     async def _fill_index(
         self,
         index: Index,
         claim: _Claim,
         chunks: Sequence[ChunkText],
-        pdf_chunks: Sequence[PdfChunk],
+        tokens: Sequence[list[int]],
     ) -> frozenset[UUID]:
         """Save all chunks with their vectors. Returns the indexes of earlier attempts."""
         existing = await self._vectors.find_existing(
@@ -268,7 +297,7 @@ class IngestionService:
                 to_buy.append(chunk)
 
         def tokens_of(chunk: ChunkText) -> list[int]:
-            return pdf_chunks[chunk.position].tokens
+            return tokens[chunk.position]
 
         if to_buy:
             await self._embeddings.check_budget(
@@ -296,7 +325,7 @@ class IngestionService:
         index: Index,
         claim: _Claim,
         chunks: Sequence[ChunkText],
-        pdf_chunks: Sequence[PdfChunk],
+        tokens: Sequence[list[int]],
     ) -> None:
         async with self._session_factory() as session:
             # First, because it locks the row: from here on nobody can take over.
@@ -311,9 +340,9 @@ class IngestionService:
                         id=index.chunk_id(chunk.position),
                         document_id=claim.document_id,
                         position=chunk.position,
-                        type=ContentType.PDF,
+                        type=ContentType(index.type),
                         page=chunk.page,
-                        token_count=len(pdf_chunks[chunk.position].tokens),
+                        token_count=len(tokens[chunk.position]),
                     )
                     for chunk in chunks
                 ],

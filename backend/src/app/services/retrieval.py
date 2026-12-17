@@ -15,6 +15,7 @@ from app.core.exceptions import AppError
 from app.core.logging import get_logger
 from app.core.threads import run_in_thread
 from app.llm.tokenizer import load_tokenizer
+from app.models import ContentType
 from app.repositories.chunk import ChunkRepository
 from app.repositories.document import DocumentRepository
 from app.services.embeddings import EmbeddingService
@@ -45,6 +46,7 @@ class Passage:
     filename: str
     page: int | None
     text: str = field(repr=False)
+    type: ContentType = ContentType.PDF
 
 
 class RetrievalService:
@@ -96,6 +98,7 @@ class RetrievalService:
                 filename=places[chunk.id].filename,
                 page=places[chunk.id].page,
                 text=chunk.text,
+                type=places[chunk.id].type,
             )
             for chunk in best
         ]

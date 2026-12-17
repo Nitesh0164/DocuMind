@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import type { ChatSource } from '@/api/types'
 import { BookIcon, CloseIcon } from '@/components/icons'
 import { Button } from '@/components/ui/button'
+import { Thumbnail } from '@/features/documents/Thumbnail'
 import { cn } from '@/lib/utils'
 
 interface SourceListProps {
@@ -42,6 +43,11 @@ function SourceCard({ source, isHighlighted }: { source: ChatSource; isHighlight
         <p className="text-[15px] font-semibold break-words">{source.filename}</p>
         {source.page !== null && (
           <p className="text-muted-foreground mt-0.5 text-[13px]">Page {source.page}</p>
+        )}
+        {source.type === 'image' && (
+          <div className="mt-2.5">
+            <Thumbnail documentId={source.document_id} filename={source.filename} />
+          </div>
         )}
       </div>
     </li>

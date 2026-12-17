@@ -8,7 +8,14 @@ import pytest
 from tenacity import wait_none
 
 from app.core.config import OpenAIModel, get_settings
-from app.llm.base import ChatMessage, LLMError, LLMProvider, LLMUnavailableError, TokenUsage
+from app.llm.base import (
+    ChatMessage,
+    ImageInput,
+    LLMError,
+    LLMProvider,
+    LLMUnavailableError,
+    TokenUsage,
+)
 from app.llm.openai_provider import OpenAIProvider, create_openai_client
 from tests.conftest import ReadLogs
 from tests.llm_fakes import ANSWER, API_KEY, PROMPT, FakeOpenAI, Reply, answer, error
@@ -51,6 +58,25 @@ async def test_request_fits_the_model(model: OpenAIModel, extra: dict[str, str])
             "max_completion_tokens": 50,
             **extra,
         }
+    ]
+
+
+async def test_image_is_sent_inside_the_request() -> None:
+    openai = FakeOpenAI(answer(), answer())
+    image = ImageInput(b"pixels", 64, 48)
+
+    for text in ("", "What is this?"):
+        await openai.provider().complete(
+            [ChatMessage("user", text, (image,))], max_output_tokens=50
+        )
+
+    part = {
+        "type": "image_url",
+        "image_url": {"url": "data:image/jpeg;base64,cGl4ZWxz", "detail": "high"},
+    }
+    assert [request["messages"] for request in openai.requests] == [
+        [{"role": "user", "content": [part]}],
+        [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, part]}],
     ]
 
 
@@ -174,4 +200,6 @@ async def test_logs_and_errors_hold_no_key_or_prompt_even_at_debug(read_logs: Re
 
 
 def test_private_text_is_not_in_repr() -> None:
-    assert PROMPT not in repr(ChatMessage("user", PROMPT))
+    message = ChatMessage("user", PROMPT, (ImageInput(b"private pixels", 1, 1),))
+    assert PROMPT not in repr(message)
+    assert "pixels" not in repr(message)

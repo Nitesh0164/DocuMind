@@ -122,6 +122,32 @@ for (const width of [320, 390, 768, 1203, 1204, 1440]) {
   })
 }
 
+for (const width of [320, 1440]) {
+  test(`shows the preview of an image at ${width} px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 700 })
+    await answerWith(page, 'The shop opens at nine [1].', {
+      sources: [{ ...aSource(1, 'sign.png'), type: 'image', page: null }],
+    })
+    // Four times as high as it is wide.
+    const picture = '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="1200"/>'
+    let login = ''
+    await page.route('**/api/v1/documents/d/thumbnail', (route) => {
+      login = route.request().headers()['authorization'] ?? ''
+      return route.fulfill({ contentType: 'image/svg+xml', body: picture })
+    })
+    await openLoggedIn(page, '/')
+    await ask(page)
+    await page.getByRole('button', { name: 'Source 1: sign.png' }).first().click()
+
+    const preview = page.getByRole('img', { name: 'Preview of sign.png' })
+    await expect(preview).toBeInViewport({ ratio: 1 })
+    expect((await preview.boundingBox())?.height).toBe(160)
+    expect(await preview.evaluate((image: HTMLImageElement) => image.naturalHeight)).toBe(1200)
+    expect(login).toBe('Bearer access')
+    expect(await getOverflow(page)).toBe(0)
+  })
+}
+
 test('loads and runs nothing that an answer contains', async ({ page }) => {
   const outside: string[] = []
   page.on('request', (request) => {

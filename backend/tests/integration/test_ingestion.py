@@ -153,7 +153,7 @@ async def test_images_and_documents_of_others_are_left_alone(
     assert (await world.read(document)).status is DocumentStatus.QUEUED
 
     async with world.sessions() as session:
-        await session.execute(update(Document).values(type=ContentType.IMAGE))
+        await session.execute(update(Document).values(type=ContentType.VIDEO))
         await session.commit()
     await world.run(document)
 
@@ -272,8 +272,8 @@ class FakeQueue(JobQueue):
 
 
 async def test_forgotten_and_abandoned_documents_are_found(world: World, owner: UUID) -> None:
-    waiting, abandoned, busy, ready, failed, image = [
-        await world.add_document(owner) for _ in range(6)
+    waiting, abandoned, busy, ready, failed, image, video = [
+        await world.add_document(owner) for _ in range(7)
     ]
     async with world.sessions() as session:
         for document, status, minutes in [
@@ -288,15 +288,16 @@ async def test_forgotten_and_abandoned_documents_are_found(world: World, owner: 
                 .where(Document.id == document.id)
                 .values(status=status, claim_id=uuid4(), claimed_until=until)
             )
-        await session.execute(
-            update(Document).where(Document.id == image.id).values(type=ContentType.IMAGE)
-        )
+        for document, content_type in [(image, ContentType.IMAGE), (video, ContentType.VIDEO)]:
+            await session.execute(
+                update(Document).where(Document.id == document.id).values(type=content_type)
+            )
         await session.commit()
     queue = FakeQueue()
 
     await world.worker().requeue_waiting(queue)
 
-    assert set(queue.queued) == {(owner, waiting.id), (owner, abandoned.id)}
+    assert set(queue.queued) == {(owner, d.id) for d in (waiting, abandoned, image)}
 
 
 async def test_stopping_the_worker_gives_the_document_back(

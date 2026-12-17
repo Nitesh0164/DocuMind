@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ApiError } from '@/api/client'
 import { uploadDocument } from '@/api/documents'
 import type { UserDocument } from '@/api/types'
-import { checkFile } from './file-check.ts'
+import { ACCEPTED_FILES, checkFile } from './file-check.ts'
 import { UploadContext, type Upload } from './upload-context.ts'
 import { DOCUMENTS_KEY } from './useDocuments.ts'
 import { useFileDrop } from './useFileDrop.ts'
@@ -14,9 +14,10 @@ interface Job {
 }
 
 function explain(error: unknown): string {
-  // The server lists all types that it knows. We offer only PDFs, so ours ends with ".pdf".
+  // We have checked the name, so the content is something else. Videos come with Phase 6.2,
+  // but the message of the server names them already.
   if (error instanceof ApiError && error.code === 'unsupported_file_type') {
-    return 'This is not a real PDF file.'
+    return 'This is not a real PDF, PNG or JPG file.'
   }
   return error instanceof Error ? error.message : 'The upload did not work.'
 }
@@ -117,7 +118,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
       <input
         ref={picker}
         type="file"
-        accept=".pdf,application/pdf"
+        accept={ACCEPTED_FILES}
         multiple
         hidden
         data-testid="file-picker"

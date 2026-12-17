@@ -1,10 +1,5 @@
 """Starts app/ingestion/extract.py and reads its answer, within strict limits."""
 
-import asyncio
-import json
-import os
-import sys
-from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -13,17 +8,20 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from app.core.logging import get_logger
 from app.core.threads import run_in_thread
 from app.ingestion.limits import CHUNK_TOKENS, PdfLimits
+from app.ingestion.program import (
+    ProgramTooSlowError,
+    TooMuchOutputError,
+    UnreadableFileError,
+    run_program,
+)
 
 logger = get_logger(__name__)
-
-_VARIABLES = ("PATH", "SYSTEMROOT", "LD_LIBRARY_PATH", "TEMP", "TMP")
-_READ_BYTES = 1024 * 1024
 
 Problem = Literal["damaged", "password", "too_many_pages", "too_much_text", "no_text"]
 
 
-class UnreadablePdfError(Exception):
-    """This PDF can never be processed. The message is for the user."""
+class UnreadablePdfError(UnreadableFileError):
+    pass
 
 
 class PdfChunk(BaseModel):
@@ -59,7 +57,13 @@ def _explain(problem: Problem, limits: PdfLimits) -> str:
 
 async def extract_chunks(path: Path, limits: PdfLimits) -> list[PdfChunk]:
     """Return the chunks of a PDF in reading order, or raise UnreadablePdfError."""
-    output = await _run_program(path, limits)
+    try:
+        output = await run_program("app.ingestion.extract", path, limits)
+    except ProgramTooSlowError:
+        logger.warning("pdf_program_too_slow")
+        raise UnreadablePdfError("Reading the PDF took too long. Split it into parts.") from None
+    except TooMuchOutputError:
+        raise UnreadablePdfError(_explain("too_much_text", limits)) from None
     try:
         # In a thread, because this can be many megabytes.
         answer = await run_in_thread(_Answer.model_validate_json, output)
@@ -79,35 +83,3 @@ async def extract_chunks(path: Path, limits: PdfLimits) -> list[PdfChunk]:
         pages_without_text=answer.pages_without_text,
     )
     return answer.chunks
-
-
-async def _run_program(path: Path, limits: PdfLimits) -> bytes:
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-I",  # ignore Python settings from outside
-        *("-m", "app.ingestion.extract", str(path), json.dumps(asdict(limits))),
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-        # Our own variables contain secrets. One thread for numpy, which otherwise reserves
-        # memory for every processor core.
-        env={name: os.environ[name] for name in _VARIABLES if name in os.environ}
-        | {"OPENBLAS_NUM_THREADS": "1"},
-    )
-    output = bytearray()
-    try:
-        async with asyncio.timeout(limits.seconds):
-            while process.stdout and (block := await process.stdout.read(_READ_BYTES)):
-                output += block
-                if len(output) > limits.max_output_bytes:
-                    raise UnreadablePdfError(_explain("too_much_text", limits))
-            await process.wait()
-    except TimeoutError:
-        logger.warning("pdf_program_too_slow")
-        raise UnreadablePdfError("Reading the PDF took too long. Split it into parts.") from None
-    finally:
-        if process.returncode is None:  # also after a cancellation
-            process.kill()
-            # Not wait(): it would never return while unread output is in the pipe.
-            await process.communicate()
-    return bytes(output) if process.returncode == 0 else b""

@@ -7,7 +7,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, StringConstraints
 
-from app.models import MessageRole
+from app.models import ContentType, MessageRole
 
 # As text, because a JSON number can lose digits. Without "f", a small one is "3.1E-7".
 ExactDecimal = Annotated[
@@ -37,6 +37,8 @@ class ChatSource(BaseModel):
     document_id: UUID
     chunk_id: UUID
     filename: str
+    # Answers from before images existed were saved without a type. Those are all PDFs.
+    type: ContentType = ContentType.PDF
     page: int | None
 
 

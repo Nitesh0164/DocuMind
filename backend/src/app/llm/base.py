@@ -12,9 +12,19 @@ DEFAULT_MAX_OUTPUT_TOKENS = 1000
 
 
 @dataclass(frozen=True)
+class ImageInput:
+    """A JPEG image. Its size decides what it costs, and not the number of bytes."""
+
+    jpeg: bytes = field(repr=False)
+    width: int
+    height: int
+
+
+@dataclass(frozen=True)
 class ChatMessage:
     role: Literal["system", "user", "assistant"]
     content: str = field(repr=False)  # private text must not reach a log by accident
+    images: tuple[ImageInput, ...] = ()  # only for the role "user"
 
 
 @dataclass(frozen=True)
@@ -91,6 +101,10 @@ class PaidModel(Protocol):
 
 class LLMProvider(PaidModel, Protocol):
     """A model we can ask. OpenAI now, the local model in Phase 7."""
+
+    def highest_image_tokens(self, image: ImageInput) -> int:
+        """A number of input tokens that this image cannot exceed."""
+        ...
 
     async def complete(
         self, messages: Sequence[ChatMessage], *, max_output_tokens: int

@@ -58,7 +58,7 @@ the working rules are in `CLAUDE.md`.
 
 ### Phase 6 — Multimodal
 
-- [ ] 6.1 Image understanding and indexing
+- [x] 6.1 Image understanding and indexing
 - [ ] 6.2 Video transcription, frames and timestamp citations
 
 ### Phase 7 — Fine-tuning
@@ -2124,3 +2124,237 @@ situations:
 - **One flaky test is often not alone.** After the first fix, I searched for other fixed waiting times
   in tests about the budget and found the chat test, which waited 0.3 seconds. It had passed
   in the last full run, but failed when I made one question 3 seconds late.
+
+## 2026-12-17 — Phase 6.1: Images
+
+**Built:** You can upload PNG and JPG files and ask questions about them. The AI model describes each
+image and copies its text, and this becomes one passage in the search. If an answer cites the image,
+the source card shows a preview. PDFs work exactly as before.
+
+**Files:**
+- New in `backend/src/app`: `ingestion/program.py`, `ingestion/convert_image.py`,
+  `ingestion/image.py`, `services/image_description.py`, `repositories/media_text.py`
+- New migration: `20261217_1500_create_media_texts.py`. New dependency in `pyproject.toml`: Pillow.
+  LlamaIndex had already installed it, but we should not rely on that.
+- Changed: `services/ingestion.py`, `services/documents.py`, `services/llm.py`, `services/chat.py`,
+  `services/retrieval.py`, `llm/base.py`, `llm/pricing.py`, `llm/prompts.py`,
+  `llm/openai_provider.py`, `vectorstore/chroma.py`, `repositories/chunk.py`,
+  `repositories/document.py`, `models/document.py`, `schemas/chat.py`, `storage/base.py`,
+  `ingestion/pdf.py`, `ingestion/extract.py`, `ingestion/limits.py`, `api/v1/documents.py`,
+  `worker.py`, `docs/data-lifecycle.md`
+- Frontend: new `features/documents/Thumbnail.tsx`. Changed: the source card, the upload checks, and
+  all texts that named only PDFs
+- Tests: new `test_image.py` and `integration/test_images.py`, and additions to existing files
+
+**How it works:**
+1. A separate program opens the upload with Pillow, the same way as for PDFs: limited time and memory,
+   none of our secrets, no files written. It turns the image as the camera says, shrinks it to at
+   most 1536 pixels, puts it on a white background and draws it into a **new** JPEG. It also makes a
+   preview of 480 pixels.
+2. The preview is saved next to the original, under `<storage key>-thumbnail`.
+3. `ImageDescriber` looks into the table `media_texts` first. If an earlier attempt has already paid
+   for this description, it is used again.
+4. Otherwise it checks the budget, reserves the highest possible cost, and sends the copy to
+   `gpt-6-luna` with the prompt `describe_image@1`. The answer is saved at once.
+5. From here on, the image is a document with one chunk, and takes the same way as a PDF: embedding,
+   ChromaDB, comparison, "ready".
+6. `GET /documents/{id}/thumbnail` gives the preview only to the owner. Everybody else gets the same
+   404 as for a document that does not exist.
+
+**Key concepts:**
+- **Describing images as text:** our search compares texts. So we turn the image into text once, and
+  search, citations and chat need no change. The price: what the description leaves out cannot be
+  found.
+- **Decompression bomb:** a file of a few kilobytes that unpacks to gigabytes. We read the size from
+  the first bytes of the file, and refuse more than 64 million pixels before unpacking anything.
+- **Metadata (EXIF):** a photo often contains the GPS position and the camera. Our copy is a new image,
+  so nothing of this reaches OpenAI or the browser. The uploaded original stays as it was.
+- **Image tokens:** OpenAI covers an image with squares of 32 × 32 pixels and charges tokens for each.
+  So the size in pixels decides the price, not the size of the file.
+- **Blob URL:** an `<img>` cannot send our login. So our code loads the file with the login and gives
+  the image a temporary address, which exists only in this browser tab.
+
+**Decisions:**
+- **The original is never sent or shown.** Rejected: passing the upload on. Hidden data would leave
+  with it, and a file that is an image and something else at the same time would reach the browser.
+- **Descriptions are saved under image + model + prompt version.** Rejected: one column in
+  `documents`. With a new prompt version, we could not tell which text belongs to it. Table and
+  columns are general, so Phase 6.2 can use them for video frames.
+- **Reservation with a factor of 2.5 tokens per square.** Rejected: 1.2, the factor of the other
+  current models. See "Uncertain costs".
+- **A refusal is not saved.** The prompt asks for an answer that starts with "Description:". Without
+  it, the document fails. Otherwise "Sorry, I can't help with that" could be cited as a fact.
+- **The preview is loaded with the login.** Rejected: an address with a secret in it. Addresses end up
+  in browser histories and logs.
+- **Left out on purpose:** start and end seconds in the sources. They come with videos in 6.2, and can
+  be added then without changing saved answers.
+
+**Uncertain costs (read this before using real images):**
+- **The factor for images of `gpt-6-luna` is not published.** OpenAI's table (checked on 2026-12-17)
+  lists 1.2 for all current models in it, and 2.46 as the highest for any. We reserve 2.5. What
+  we record in the end is the real number from OpenAI's answer. If it is ever above our reservation,
+  the log says `llm_tokens_underestimated`. No real call has been made yet, so this is still an
+  assumption.
+- Estimate for an image of 1536 × 1152 with factor 1.2 and 400 tokens of answer: about $0.0004.
+  Reserved for a moment: $0.0035, because three attempts with 1,000 tokens each are possible. So
+  the limit of $0.025 would be enough for about 50 such images per day, if the factor is right.
+- **An attempt that gets no answer may still be charged.** Then its highest cost stays in
+  `usage_logs`, marked with `is_estimate`. We rather count too much than too little.
+
+**What happens after a crash:**
+
+| The worker stops... | Paid again? |
+|---|---|
+| before the request to OpenAI | No, nothing was bought |
+| while OpenAI works, or before we could save the answer | **Yes, each time this happens** |
+| after the description was saved | No |
+| after the embedding was saved in ChromaDB | No |
+
+The second row cannot be closed completely: OpenAI and our database cannot share one transaction. A
+document gets three attempts if the worker crashes. A normal restart does not count as an attempt, so
+there only the daily limit stops repeated costs: each lost request stays in it with its full
+reservation.
+
+The document of a crashed worker is taken over after about six minutes. Until then it says
+"Processing". The lock of arq in Redis ends a little earlier, after 340 seconds.
+
+**Known limits:**
+- Very long screenshots become narrow when they are shrunk to 1536 pixels, and small text in them
+  can become unreadable. Upload them in parts.
+- The description is written by an AI model and can be wrong, above all for numbers in charts.
+  The answer cites the image, so check it there.
+- If some pixels are missing inside of a file that is otherwise correct, Pillow fills them with black
+  and gives no error. A file that is cut off is refused.
+- Only the first image of an animated PNG is used. HEIC, WebP and GIF are refused.
+- The daily limit, retries and the limit for uploads are the same as for PDFs. There is no separate
+  limit for images.
+
+**Commands:**
+- Order after an update: `make migrate`, then `docker compose up -d --build`. The old code works with
+  the new table, so this order is safe.
+- Tests: `uv run pytest tests/test_image.py`, and with the Docker stack
+  `uv run pytest -m integration tests/integration/test_images.py`
+- Go back: `uv run alembic downgrade e2b7d40c9a16` deletes the saved descriptions. Images that are
+  ready stay usable, because ChromaDB has their text.
+
+**Verified:**
+- Only targeted tests, with a fake OpenAI: 25 for the image program, 13 for the whole way of an image
+  with the real PostgreSQL and ChromaDB, 139 in the integration files that I changed, and 16 for the
+  chat. All passed. ruff and mypy are clean. The full backend suite was not run.
+- Frontend: 102 unit tests and 38 checks in Chrome passed. ESLint and the build are clean.
+- For the same PDF question, the request to OpenAI is the same byte for byte as on `main`. The
+  details saved in ChromaDB for a PDF are the same, too.
+- In a separate copy with the real API and worker, the worker was killed right after the
+  description had been saved. After the restart the document became ready, and the fake OpenAI had
+  got only one request for the image. I did this twice, once with the normal waiting time.
+- In the Linux container with the limit of 1 GB: PNG files with 64 million pixels and photos with 50
+  million take between 0.5 and 1.4 seconds.
+- The migration ran on the development database after a backup. All rows, files and vectors are the
+  same as before. **No paid calls, so the quality of real descriptions is not tested yet.**
+
+**Interview Q&A:**
+1. *How do you make images searchable in a RAG system?* Two ways: embed the image itself with a
+   multimodal model, or describe it as text. I describe it. Then one index and one prompt work for
+   everything, and the text of signs and screenshots can be found. The risk is that details get lost.
+2. *How do you avoid paying twice if the worker crashes?* Every paid result is saved immediately, under
+   a key of what was asked: hash of the image, model and prompt version. A new attempt looks there
+   first. Only the moment between OpenAI's answer and our commit remains, and I say so openly.
+3. *What is dangerous about an uploaded image?* It can unpack to gigabytes, attack the library that
+   reads it, contain private data, or pretend to be another type. So a limited separate program
+   reads it, and only a newly drawn copy goes on. Text in the image can also contain commands for the model: the
+   prompt treats it as data.
+
+**Gotchas:**
+- **Large transparent PNGs took more than 30 seconds under Linux.** Shrinking transparent pixels needs
+  several copies of the image in memory, close to our limit. Now the image is first put on white and
+  then shrunk: 1.3 seconds. On Windows there is no memory limit, so only the test in the container
+  showed it.
+- **One check in Chrome failed once:** the window for choosing files did not open within 30 seconds. It
+  passed in 16 repetitions, 8 of them with the old code, and in the next full run. I do not know
+  the cause. The computer was very busy at that time.
+- **Grey images with 16 bits became almost white.** Pillow cuts off everything above 255 instead of
+  scaling. We divide by 256 first.
+- **A JPEG comment survives a conversion.** Pillow copies it into the new file. Only a completely new
+  image is clean. A test hides words in EXIF, GPS and comments and looks for them afterwards.
+- **`gpt-4o-mini` counts images differently:** 2,833 tokens plus 5,667 per square of 512 pixels. An
+  image costs up to $0.004 there, about ten times as much as our estimate for Luna. So each model
+  has its own rule in `pricing.py`.
+
+## 2026-12-17 — Phase 6.1: First real image, measured costs
+
+**Built:** Nothing new in the code. I uploaded the cafeteria sign with the real `gpt-6-luna` and asked
+one question about it. This entry compares the recorded costs with our calculation. It replaces two
+statements in the entry above: "no real call has been made yet" and "the quality of real descriptions
+is not tested yet".
+
+**Files:** `NOTES.md`
+
+**Measured:** (image sent: 1536 × 1024 pixels)
+
+| Operation | Input tokens | Output tokens | Booked cost | `is_estimate` |
+|---|---|---|---|---|
+| `image_description` | 2,105 | 78 | $0.00030205 | false |
+| `embedding` of the description | 172 | 0 | $0.00000344 | **true** |
+| `question_embedding` | 24 | 0 | $0.00000048 | **true** |
+| `chat` | 1,506 | 23 | $0.00019968 | false |
+| Together | | | **$0.00050565** | |
+
+The description contains all the text of the sign without a mistake. The answer was correct (Friday,
+11:30 to 13:30) and cited the image. This is one simple image with large text, so it says little about
+photos, charts or small text.
+
+**How it works:**
+1. *Image cost.* 2,105 × $0.10 + 78 × $0.50 per million would be only $0.0002495. The rest is the price
+   for writing to OpenAI's cache: $0.125 instead of $0.10. `usage_logs` does not store how many tokens
+   were written, but only one number fits the recorded cost: 2,102. So 3 × $0.10 + 2,102 × $0.125 +
+   78 × $0.50 = $0.00030205 (per million tokens). The calculation is correct.
+2. *Estimate flags.* Both embeddings are marked correctly. The log shows attempts that got no answer
+   within 30 seconds: one for the description, two for the question. OpenAI may have charged them, and
+   we cannot find out. So we book each of them with its full price:
+   - description: 86 tokens × 2 attempts = 172 tokens
+   - question: 8 tokens × 3 attempts = 24 tokens
+3. If OpenAI did not charge the lost attempts, the real total is $0.00050361. The difference is
+   $0.00000204. The chat answer shows "≈" because the cost of its question is partly an estimate.
+
+**Key concepts:**
+- **`is_estimate`** does not mean that the price is guessed. It means that at least one attempt ended
+  without an answer, so the booked cost is an upper limit.
+- **Factor for images:** tokens per square of 32 × 32 pixels. This image has 48 × 32 = 1,536 squares.
+
+**Decisions:**
+- **The reservation stays at factor 2.5.** Rejected: lowering it to 1.2 now. One measurement is not a
+  published price. We reserved $0.00335 for this image and gave back all but $0.00030, so the high
+  factor costs nothing. It only matters when the daily budget is nearly used up.
+
+**What is still uncertain about prices for images:**
+- The factor is **about 1.2**, but this is calculated, not published. OpenAI reports only one number for
+  text and image together. The prompt has 252 tokens, and OpenAI adds a few more that we cannot
+  count. With 0 to 40 of them, the factor is between 1.18 and 1.21. Even if all 2,105 tokens
+  were for the image, it would be 1.37, far below 2.5.
+- Measured with one image of one size. Other sizes should follow the same rule, but this is not tested.
+- OpenAI can change the factor or the price. Then the log says `llm_tokens_underestimated`, but only if
+  the tokens are above our reservation. A new price per token would not be noticed at all.
+- These are our own calculations from the tokens that OpenAI reported. I have not compared them with
+  the bill of OpenAI.
+
+**Commands:** show the latest costs (free):
+`docker exec documind-postgres-1 psql -U documind -d documind -c "select operation, input_tokens, output_tokens, cost_usd, is_estimate from usage_logs order by created_at desc limit 4"`
+
+**Verified:** recalculated with the functions of `pricing.py`, and compared with the database and the
+logs. The existing tests for prices, estimate flags and the cost guard pass, with a fake OpenAI. No
+additional paid calls.
+
+**Interview Q&A:**
+1. *Your provider does not publish a price. How do you stay within a budget?* I reserve with a factor
+   above every published one, and then record the tokens from the answer. A log message warns
+   me if the reservation was ever too low. After the first real call, I compared both.
+2. *A request timed out. What did it cost?* Nobody knows: the provider may have finished it. I book the
+   highest possible cost and mark the row. So a user can never spend more than the limit, and reports
+   can separate measured costs from estimates.
+3. *Why was the cost higher than tokens times price?* Writing to the prompt cache costs 25% more for
+   this model. If you forget it, your numbers are too low.
+
+**Gotchas:**
+- **Three of five embedding requests timed out** (30 seconds each). The question waited 64 seconds
+  before the answer could start. The logs do not show whether OpenAI or the network was slow. The
+  retries worked as planned, and nothing was lost.

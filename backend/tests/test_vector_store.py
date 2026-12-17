@@ -4,6 +4,7 @@ tests/integration/test_ingestion.py covers the same class with the real server.
 """
 
 import asyncio
+from dataclasses import replace
 from typing import Any
 from uuid import uuid4
 
@@ -137,6 +138,20 @@ async def test_index_is_complete_only_if_everything_is_equal(
     assert not await store.is_complete(INDEX, CHUNKS[:1])
     assert not await store.is_complete(INDEX, [CHUNKS[0], ChunkText(1, 3, "Private dogs")])
     assert not await store.is_complete(INDEX, [CHUNKS[0], ChunkText(1, 2, "Other")])
+
+
+async def test_image_is_saved_without_a_page(
+    store: ChromaStore, collection: FakeCollection
+) -> None:
+    """ChromaDB refuses None. And nothing may change for PDFs, whose vectors exist already."""
+    await store.save(replace(INDEX, type="image"), [ChunkText(0, None, "A cat")], [[0.5]])
+    await store.save(INDEX, [ChunkText(0, 1, "A cat")], [[0.5]])
+
+    [image], [pdf] = (arguments["metadatas"] for _, arguments in collection.requests)
+    assert image == {name: value for name, value in pdf.items() if name != "page"} | {
+        "type": "image"
+    }
+    assert (pdf["type"], pdf["page"]) == ("pdf", 1)
 
 
 async def test_existing_vectors_count_only_for_the_same_model(

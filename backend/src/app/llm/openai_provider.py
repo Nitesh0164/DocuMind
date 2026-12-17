@@ -1,6 +1,7 @@
 """Asks OpenAI's chat models. It knows nothing about users, costs or the database."""
 
 import asyncio
+from base64 import b64encode
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from http import HTTPStatus
@@ -17,7 +18,13 @@ from openai import (
     omit,
 )
 from openai.types import CompletionUsage
-from openai.types.chat import ChatCompletion, ChatCompletionChunk, ChatCompletionMessageParam
+from openai.types.chat import (
+    ChatCompletion,
+    ChatCompletionChunk,
+    ChatCompletionContentPartImageParam,
+    ChatCompletionContentPartParam,
+    ChatCompletionMessageParam,
+)
 from openai.types.shared import ReasoningEffort
 from tenacity import (
     AsyncRetrying,
@@ -32,6 +39,7 @@ from app.core.config import OpenAIModel, Settings
 from app.core.logging import get_logger
 from app.llm.base import (
     ChatMessage,
+    ImageInput,
     LLMError,
     LLMResult,
     LLMUnavailableError,
@@ -40,7 +48,7 @@ from app.llm.base import (
     StreamStarted,
     TokenUsage,
 )
-from app.llm.pricing import PRICES
+from app.llm.pricing import HIGHEST_IMAGE_TOKENS, PRICES
 
 MAX_ATTEMPTS = 3
 ATTEMPT_TIMEOUT_SECONDS = 30.0  # for a stream: until the first text
@@ -149,11 +157,27 @@ async def ask_with_retries(
         ) from None
 
 
+def _to_image_part(image: ImageInput) -> ChatCompletionContentPartImageParam:
+    data = b64encode(image.jpeg).decode()
+    return {
+        "type": "image_url",
+        # Inside the request, so the image is never on a public address. "high" has an upper
+        # limit of its own, unlike the default.
+        "image_url": {"url": f"data:image/jpeg;base64,{data}", "detail": "high"},
+    }
+
+
 def _to_openai(message: ChatMessage) -> ChatCompletionMessageParam:
     # Written out per role, because the SDK has a separate type for each.
     match message.role:
         case "system":
             return {"role": "system", "content": message.content}
+        case "user" if message.images:
+            parts: list[ChatCompletionContentPartParam] = []
+            if message.content:
+                parts.append({"type": "text", "text": message.content})
+            parts += [_to_image_part(image) for image in message.images]
+            return {"role": "user", "content": parts}
         case "user":
             return {"role": "user", "content": message.content}
         case "assistant":
@@ -225,6 +249,9 @@ class OpenAIProvider:
     @property
     def max_attempts(self) -> int:
         return MAX_ATTEMPTS
+
+    def highest_image_tokens(self, image: ImageInput) -> int:
+        return HIGHEST_IMAGE_TOKENS[self._model](image)
 
     async def complete(
         self, messages: Sequence[ChatMessage], *, max_output_tokens: int

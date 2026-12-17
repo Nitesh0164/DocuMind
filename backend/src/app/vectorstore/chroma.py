@@ -55,7 +55,7 @@ class Index:
 @dataclass(frozen=True)
 class ChunkText:
     position: int  # 0, 1, 2... within the document
-    page: int
+    page: int | None  # PDFs only
     text: str = field(repr=False)
 
     @property
@@ -84,17 +84,19 @@ def collection_name(model: str) -> str:
 
 
 def _metadata(index: Index, chunk: ChunkText) -> dict[str, str | int]:
-    return {
+    metadata: dict[str, str | int] = {
         "owner_id": str(index.owner_id),
         "doc_id": str(index.document_id),
         "index_id": str(index.id),
         "filename": index.filename,
         "type": index.type,
-        "page": chunk.page,
         "position": chunk.position,
         "text_hash": chunk.text_hash,
         "embedding_model": index.embedding_model,
     }
+    if chunk.page is not None:  # ChromaDB cannot store "nothing"
+        metadata["page"] = chunk.page
+    return metadata
 
 
 def _one_of(index_ids: Collection[UUID]) -> Where:

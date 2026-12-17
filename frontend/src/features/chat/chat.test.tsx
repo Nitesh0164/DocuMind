@@ -10,8 +10,22 @@ const DONE: ChatDone = {
   message_id: 'message-1',
   refused: false,
   sources: [
-    { number: 1, document_id: 'd1', chunk_id: 'c1', filename: 'handbook.pdf', page: 3 },
-    { number: 2, document_id: 'd2', chunk_id: 'c2', filename: 'policy.pdf', page: null },
+    {
+      number: 1,
+      document_id: 'd1',
+      chunk_id: 'c1',
+      filename: 'handbook.pdf',
+      type: 'pdf',
+      page: 3,
+    },
+    {
+      number: 2,
+      document_id: 'd2',
+      chunk_id: 'c2',
+      filename: 'sign.png',
+      type: 'image',
+      page: null,
+    },
   ],
   cost_usd: '0.00031200',
   cost_is_estimate: false,
@@ -92,7 +106,7 @@ describe('an answer', () => {
 
     const inText = within(screen.getByText(/^See/))
     expect(inText.getByText('[7]').tagName).toBe('SPAN') // there is no source 7
-    await user.click(inText.getByRole('button', { name: 'Source 2: policy.pdf' }))
+    await user.click(inText.getByRole('button', { name: 'Source 2: sign.png' }))
 
     const panel = within(await screen.findByRole('dialog', { name: 'Sources & Citations' }))
     const [first, second] = panel.getAllByRole('listitem')
@@ -104,6 +118,49 @@ describe('an answer', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
+  it('shows the preview of an image, loaded with the login', async () => {
+    const createUrl = vi.fn(() => 'blob:preview')
+    const revokeUrl = vi.fn()
+    vi.stubGlobal(
+      'URL',
+      Object.assign(URL, { createObjectURL: createUrl, revokeObjectURL: revokeUrl }),
+    )
+    const requests = fakeApi((sent) => {
+      if (sent.path === '/chat') return answerWith('See [1] and [2].')
+      if (sent.path === '/documents/d2/thumbnail') return new Response('pixels')
+      return workingBackend(sent)
+    })
+    const user = openApp('/')
+    await user.type(await input(), 'Why?{Enter}')
+    await user.click(await within(await screen.findByText(/^See/)).findByText('[2]'))
+
+    const image = await screen.findByRole('img', { name: 'Preview of sign.png' })
+    expect(image).toHaveAttribute('src', 'blob:preview')
+    expect(createUrl).toHaveBeenCalledOnce()
+    const previews = requests.filter(({ path }) => path.endsWith('/thumbnail'))
+    expect(previews.map(({ path, token }) => [path, token])).toEqual([
+      ['/documents/d2/thumbnail', 'anna'],
+    ])
+
+    await user.click(screen.getByRole('button', { name: 'Close the sources' }))
+    expect(revokeUrl).toHaveBeenCalledExactlyOnceWith('blob:preview')
+  })
+
+  it('still shows the source if its preview is missing', async () => {
+    fakeApi((sent) => {
+      if (sent.path === '/chat') return answerWith('See [2].')
+      if (sent.path.endsWith('/thumbnail')) return apiError(404, 'thumbnail_not_found')
+      return workingBackend(sent)
+    })
+    const user = openApp('/')
+    await user.type(await input(), 'Why?{Enter}')
+    await user.click(await within(await screen.findByText(/^See/)).findByText('[2]'))
+
+    const panel = within(await screen.findByRole('dialog', { name: 'Sources & Citations' }))
+    await waitFor(() => expect(panel.getAllByRole('listitem')[1]).toHaveTextContent(/^2sign.png$/))
+    expect(panel.queryByRole('img')).not.toBeInTheDocument()
+  })
+
   it('can be copied together with its sources', async () => {
     backendWith(() => answerWith('30 days [1].'))
     const user = openApp('/')
@@ -113,7 +170,7 @@ describe('an answer', () => {
 
     expect(await screen.findByText('Copied')).toBeVisible()
     expect(await navigator.clipboard.readText()).toBe(
-      '30 days [1].\n\nSources:\n[1] handbook.pdf, page 3\n[2] policy.pdf',
+      '30 days [1].\n\nSources:\n[1] handbook.pdf, page 3\n[2] sign.png',
     )
   })
 

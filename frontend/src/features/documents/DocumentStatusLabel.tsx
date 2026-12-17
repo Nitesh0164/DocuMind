@@ -10,8 +10,8 @@ function describe(document: UserDocument): { dot: string; text: string; classNam
     case 'processing':
       return { dot: '◌', text: 'Processing…' }
     case 'queued':
-      // Images and videos can be uploaded through the API, but nothing processes them yet.
-      return document.type === 'pdf'
+      // Videos can be uploaded through the API, but nothing processes them yet.
+      return document.type !== 'video'
         ? { dot: '◌', text: 'Waiting…' }
         : { dot: '○', text: 'Not supported yet', className: 'text-muted-foreground' }
   }

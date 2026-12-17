@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.main import create_app
@@ -115,6 +115,22 @@ async def test_conversations_and_messages(
     # There is no such document. A source stays readable after its document is gone.
     assert (answer["sources"], answer["refused"]) == ([SOURCE.model_dump(mode="json")], False)
     assert await chats.everything() == before
+
+
+async def test_source_from_before_images_is_a_pdf(
+    client: AsyncClient, alice: Headers, chats: Chats, sessions: Sessions
+) -> None:
+    chat = await chats.add(alice, "Old")
+    old = {name: value for name, value in SOURCE.model_dump(mode="json").items() if name != "type"}
+    async with sessions() as session:
+        await session.execute(
+            update(Message).where(Message.role == "assistant").values(sources=[old])
+        )
+        await session.commit()
+
+    page = await client.get(f"{URL}/{chat.id}", headers=alice)
+
+    assert page.json()["messages"][1]["sources"] == [old | {"type": "pdf"}]
 
 
 async def test_answer_without_sources_is_a_refusal(

@@ -44,6 +44,8 @@ export interface ChatSource {
   document_id: string
   chunk_id: string
   filename: string
+  type: UserDocument['type']
+  /** Only PDFs have pages. */
   page: number | null
 }
 

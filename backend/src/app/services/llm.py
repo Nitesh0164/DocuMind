@@ -15,7 +15,7 @@ from app.llm.base import (
     StreamFinished,
     StreamStarted,
 )
-from app.llm.pricing import charge_for, highest_usage
+from app.llm.pricing import Charge, charge_for, highest_usage
 from app.llm.prompts import Prompt
 from app.llm.tracing import LLMTracer
 from app.services.cost_guard import CostGuard
@@ -37,6 +37,21 @@ class LLMService:
     def model(self) -> str:
         return self._provider.model
 
+    def _highest_charge(self, messages: Sequence[ChatMessage], max_output_tokens: int) -> Charge:
+        usage = highest_usage(messages, max_output_tokens, self._provider.highest_image_tokens)
+        return charge_for(self._provider.price, usage)
+
+    async def check_budget(
+        self,
+        user_id: UUID,
+        messages: Sequence[ChatMessage],
+        *,
+        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+    ) -> None:
+        """Raise TooExpensiveError if complete() could not reserve enough money today."""
+        highest = self._highest_charge(messages, max_output_tokens)
+        await self._guard.check_total(user_id, highest.times(self._provider.max_attempts).cost)
+
     async def complete(
         self,
         messages: Sequence[ChatMessage],
@@ -52,7 +67,7 @@ class LLMService:
         that `messages` were made from. Only its name and version are recorded.
         """
         price = self._provider.price
-        highest = charge_for(price, highest_usage(messages, max_output_tokens))  # per attempt
+        highest = self._highest_charge(messages, max_output_tokens)  # per attempt
         reservation = await self._guard.reserve(
             self._provider,
             highest.times(self._provider.max_attempts),
@@ -80,7 +95,14 @@ class LLMService:
         latency_ms = milliseconds_since(started_at)
         answered = charge_for(price, result.usage)
         trace.finish(result, answered.cost)
-
+        if answered.input_tokens > highest.input_tokens:
+            # Our rules for images are wrong. Correct them in app/llm/pricing.py.
+            logger.error(
+                "llm_tokens_underestimated",
+                model=self._provider.model,
+                expected=highest.input_tokens,
+                billed=answered.input_tokens,
+            )
         logger.info(
             "llm_call_finished",
             operation=operation,
@@ -116,7 +138,7 @@ class LLMService:
         each attempt that was made is charged.
         """
         price = self._provider.price
-        highest = charge_for(price, highest_usage(messages, max_output_tokens))  # per attempt
+        highest = self._highest_charge(messages, max_output_tokens)  # per attempt
         reservation = await self._guard.reserve(
             self._provider,
             highest.times(self._provider.max_attempts),

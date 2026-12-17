@@ -3,7 +3,11 @@
 import os
 from collections.abc import Sequence
 from importlib import import_module
+from io import BytesIO
 from pathlib import Path
+from typing import Any
+
+from PIL import Image
 
 PDF = b"%PDF-1.7\n%small test file\n%%EOF\n"
 PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 20
@@ -34,3 +38,12 @@ def make_pdf(pages: Sequence[str], **options: object) -> bytes:
             document.new_page().insert_textbox((50, 50, 550, 800), text, fontsize=8)
         content: bytes = document.tobytes(deflate=True, **options)
     return content
+
+
+def make_image(kind: str = "PNG", size: tuple[int, int] = (64, 48), **options: Any) -> bytes:  # noqa: ANN401
+    """A real image: the left half is red, the right half is blue."""
+    image = Image.new("RGB", size, "blue")
+    image.paste("red", (0, 0, size[0] // 2, size[1]))
+    output = BytesIO()
+    image.save(output, kind, **options)
+    return output.getvalue()

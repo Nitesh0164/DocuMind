@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -17,11 +17,13 @@ from app.llm.tracing import LLMTracer
 from app.models import Chunk, ContentType, Document, DocumentStatus, UsageLog, User, UserRole
 from app.services.cost_guard import CostGuard
 from app.services.embeddings import EmbeddingService
+from app.services.image_description import ImageDescriber
 from app.services.ingestion import IngestionService
+from app.services.llm import LLMService
 from app.storage.local import LocalStorage
 from app.vectorstore.chroma import ChromaStore
 from tests.integration.conftest import Sessions
-from tests.llm_fakes import FakeEmbeddings, fake_vector
+from tests.llm_fakes import FakeEmbeddings, FakeOpenAI, fake_vector
 
 CHROMA_URL = HttpUrl("http://127.0.0.1:8001")
 
@@ -50,6 +52,7 @@ class World:
     pdf: list[PdfChunk] | Exception  # what the PDF program answers
     limit: Decimal = Decimal(1)
     chroma_url: HttpUrl = CHROMA_URL
+    vision: FakeOpenAI = field(default_factory=FakeOpenAI)  # describes images
 
     def store(self) -> ChromaStore:
         return ChromaStore(self.chroma_url, self.collection.name)
@@ -64,6 +67,7 @@ class World:
             EmbeddingService(self.openai.embeddings(), tracer, guard),
             store or self.store(),
             PdfLimits(max_pages=20),
+            ImageDescriber(self.sessions, LLMService(self.vision.provider(), tracer, guard)),
         )
 
     async def run(self, document: Document, store: ChromaStore | None = None) -> None:
@@ -76,13 +80,15 @@ class World:
             await session.commit()
         return user.id
 
-    async def add_document(self, owner_id: UUID, content: bytes = b"%PDF-") -> Document:
+    async def add_document(
+        self, owner_id: UUID, content: bytes = b"%PDF-", type: ContentType = ContentType.PDF
+    ) -> Document:
         document_id = uuid4()
         document = Document(
             id=document_id,
             owner_id=owner_id,
-            filename="report.pdf",
-            type=ContentType.PDF,
+            filename="report.pdf" if type is ContentType.PDF else "photo.png",
+            type=type,
             size_bytes=len(content),
             file_hash=uuid4().hex * 2,
             storage_key=f"{owner_id}/{document_id}",

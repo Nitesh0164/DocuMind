@@ -1,5 +1,6 @@
-"""How much work one PDF may cause."""
+"""How much work one file may cause."""
 
+import sys
 from dataclasses import dataclass
 
 CHUNK_TOKENS = 512
@@ -15,3 +16,29 @@ class PdfLimits:
     max_output_bytes: int = 32 * MEGABYTE  # text, token numbers and JSON together
     memory_bytes: int = 1024 * MEGABYTE
     seconds: int = 60
+
+
+@dataclass(frozen=True)
+class ImageLimits:
+    # A file of a few kilobytes can unpack to gigabytes. Phones take up to 50 million pixels.
+    max_pixels: int = 64_000_000
+    # The longest side of the copy for the AI model. More pixels would cost more tokens.
+    max_side: int = 1536
+    thumbnail_side: int = 480  # sharp at 240 px on a screen with double density
+    max_output_bytes: int = 16 * MEGABYTE
+    memory_bytes: int = 1024 * MEGABYTE
+    seconds: int = 30
+
+
+def limit_resources(limits: PdfLimits | ImageLimits) -> None:
+    """Ask the operating system to stop us. Windows cannot, but the worker runs on Linux."""
+    if sys.platform != "win32":
+        import resource
+
+        for kind, amount in (
+            (resource.RLIMIT_AS, limits.memory_bytes),
+            (resource.RLIMIT_CPU, limits.seconds),
+            (resource.RLIMIT_FSIZE, 0),  # write no files
+            (resource.RLIMIT_CORE, 0),
+        ):
+            resource.setrlimit(kind, (amount, amount))

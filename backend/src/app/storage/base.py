@@ -21,6 +21,11 @@ class StoredFileMissingError(Exception):
     """There is no file under this key."""
 
 
+def thumbnail_key(storage_key: str) -> str:
+    """Where the small copy of an image is, next to its original."""
+    return f"{storage_key}-thumbnail"
+
+
 class Storage(Protocol):
     """Keeps files under a key, such as "owner/document"."""
 

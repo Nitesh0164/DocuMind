@@ -42,7 +42,7 @@ function Documents() {
         <div className="py-6 text-center">
           <h2 className="font-semibold">You have no documents yet</h2>
           <p className="text-muted-foreground mt-1 text-sm">
-            Upload your first PDF. Its status changes to “Ready” when it has been read.
+            Upload your first file. Its status changes to “Ready” when it has been read.
           </p>
         </div>
       )}

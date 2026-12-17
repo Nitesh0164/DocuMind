@@ -15,12 +15,14 @@ from app.core.database import create_engine, create_session_factory
 from app.core.logging import build_log_config, configure_logging
 from app.ingestion.limits import PdfLimits
 from app.llm.openai_embeddings import EMBEDDING_MODEL, OpenAIEmbeddings
-from app.llm.openai_provider import create_openai_client
+from app.llm.openai_provider import OpenAIProvider, create_openai_client
 from app.llm.tracing import LLMTracer, create_langfuse_client
 from app.services.cost_guard import CostGuard
 from app.services.embeddings import EmbeddingService
+from app.services.image_description import ImageDescriber
 from app.services.ingestion import JOB_DURATION, IngestionService, RetryLaterError
 from app.services.job_queue import INGEST_JOB, JobQueue
+from app.services.llm import LLMService
 from app.storage.local import LocalStorage
 from app.vectorstore.chroma import ChromaStore, collection_name
 
@@ -44,7 +46,7 @@ async def ping(ctx: Context) -> str:
 async def ingest_document(
     ctx: Context, owner_id: str, document_id: str, request_id: str | None = None
 ) -> None:
-    """Process an uploaded PDF. `request_id` is the one of the upload, for the logs."""
+    """Process an uploaded PDF or image. `request_id` is the one of the upload, for the logs."""
     bind_contextvars(document_id=document_id, user_id=owner_id)
     if request_id:
         bind_contextvars(request_id=request_id)
@@ -70,16 +72,15 @@ async def start(ctx: Context) -> None:
     ctx["tracer"] = LLMTracer(
         create_langfuse_client(settings), capture_content=settings.langfuse_capture_content
     )
+    guard = CostGuard(sessions, settings.daily_cost_limit_usd)
+    llm = LLMService(OpenAIProvider(ctx["openai"], settings.openai_model), ctx["tracer"], guard)
     ctx["ingestion"] = IngestionService(
         sessions,
         LocalStorage(settings.upload_dir),
-        EmbeddingService(
-            OpenAIEmbeddings(ctx["openai"]),
-            ctx["tracer"],
-            CostGuard(sessions, settings.daily_cost_limit_usd),
-        ),
+        EmbeddingService(OpenAIEmbeddings(ctx["openai"]), ctx["tracer"], guard),
         ChromaStore(settings.chroma_url, collection_name(EMBEDDING_MODEL)),
         PdfLimits(max_pages=settings.max_pdf_pages),
+        ImageDescriber(sessions, llm),
     )
 
 
@@ -121,7 +122,7 @@ class WorkerSettings:
     redis_settings = RedisSettings.from_dsn(str(get_settings().redis_url))
     # A job with the same ID cannot be queued while an old result exists. So keep none.
     keep_result = 0
-    # Reading a PDF may need up to 1 GB of memory, so only two at a time.
+    # Reading a file may need up to 1 GB of memory, so only two at a time.
     max_jobs = 2
     # Seconds between heartbeats in Redis. `arq --check` fails once they stop.
     health_check_interval = 15

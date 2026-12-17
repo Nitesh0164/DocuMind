@@ -28,6 +28,10 @@ class ContentType(StrEnum):
     VIDEO = "video"
 
 
+# What the worker can process. Videos follow in Phase 6.2, and wait until then.
+PROCESSED_TYPES = (ContentType.PDF, ContentType.IMAGE)
+
+
 class DocumentStatus(StrEnum):
     QUEUED = "queued"
     PROCESSING = "processing"
@@ -104,3 +108,28 @@ class Chunk(IdMixin, CreatedAtMixin, Base):
     start_seconds: Mapped[float | None]  # videos only
     end_seconds: Mapped[float | None]
     token_count: Mapped[int]
+
+
+class MediaText(IdMixin, CreatedAtMixin, Base):
+    """A text that an AI model has written about an image, and that we have paid for.
+
+    It is saved the moment it arrives. If the worker crashes after that, the next attempt
+    finds it here and does not buy it again.
+
+    There is no owner_id here: join `documents` and filter by its owner.
+    """
+
+    __tablename__ = "media_texts"
+    __table_args__ = (
+        # The same question to the same model has one answer. Another wording is another
+        # question, so a new version of the prompt does not get the old text.
+        UniqueConstraint("document_id", "input_hash", "model", "prompt"),
+        CheckConstraint("input_hash ~ '^[0-9a-f]{64}$'", name="input_hash_sha256"),
+        CheckConstraint("content <> ''", name="content_not_empty"),
+    )
+
+    document_id: Mapped[UUID] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"))
+    input_hash: Mapped[str] = mapped_column(String(64))  # SHA-256 of what the model got
+    model: Mapped[str] = mapped_column(String(100))
+    prompt: Mapped[str] = mapped_column(String(100))  # name and version: "describe_image@1"
+    content: Mapped[str] = mapped_column(Text)

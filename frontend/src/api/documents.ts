@@ -1,4 +1,4 @@
-import { request, requestAnswer } from './client.ts'
+import { request, requestAndRead, requestAnswer } from './client.ts'
 import type { UserDocument } from './types.ts'
 
 // The server allows 5 minutes. A little more here, so that its own answer still arrives.
@@ -7,6 +7,13 @@ const UPLOAD_TIMEOUT_MS = 330_000
 /** The newest first, at most 100. */
 export async function listDocuments(signal: AbortSignal): Promise<UserDocument[]> {
   return (await request<{ items: UserDocument[] }>('/documents', { signal })).items
+}
+
+/** The small preview of an image. */
+export function loadThumbnail(documentId: string, signal: AbortSignal): Promise<Blob> {
+  return requestAndRead(`/documents/${documentId}/thumbnail`, { signal }, (response) =>
+    response.blob(),
+  )
 }
 
 export interface UploadResult {

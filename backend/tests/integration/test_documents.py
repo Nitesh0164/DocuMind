@@ -26,7 +26,7 @@ from app.services import documents
 from app.services.documents import DocumentService
 from app.services.file_validation import check_video
 from app.services.job_queue import JobQueue
-from app.storage.base import StorageError
+from app.storage.base import StorageError, thumbnail_key
 from app.storage.local import LocalStorage
 from tests.conftest import ReadLogs
 from tests.files import JPEG, MP4, PDF, PNG, all_files
@@ -203,14 +203,17 @@ async def test_same_file_again_returns_the_first_document(
 # --- Processing ---
 
 
-async def test_only_new_pdfs_are_queued(
-    client: AsyncClient, alice: Headers, queue: FakeQueue
+async def test_only_new_files_that_can_be_processed_are_queued(
+    client: AsyncClient, alice: Headers, queue: FakeQueue, tmp_path: Path
 ) -> None:
     pdf = (await upload(client, alice)).json()["id"]
     await upload(client, alice)  # the same again
-    await upload(client, alice, PNG, "a.png")  # waits for Phase 6
+    image = (await upload(client, alice, PNG, "a.png")).json()["id"]
+    assert (
+        await upload(client, alice, make_video(tmp_path / "a.mp4", 1).read_bytes(), "a.mp4")
+    ).status_code == 201  # Phase 6.2
 
-    assert queue.queued == [UUID(pdf)]
+    assert queue.queued == [UUID(pdf), UUID(image)]
 
 
 async def set_failed(sessions: Sessions) -> None:
@@ -307,6 +310,37 @@ async def test_users_never_see_documents_of_others(
         assert foreign.json()[field] == missing.json()[field]
 
 
+async def test_thumbnail_is_only_for_its_owner(
+    client: AsyncClient,
+    alice: Headers,
+    bob: Headers,
+    storage: LocalStorage,
+    sessions: Sessions,
+    tmp_path: Path,
+) -> None:
+    image = (await upload(client, alice, PNG, "a.png")).json()["id"]
+    url = f"{URL}/{image}/thumbnail"
+    early = await client.get(url, headers=alice)
+    assert (early.status_code, early.json()["code"]) == (404, "thumbnail_not_found")
+
+    [row] = await read_rows(sessions)
+    small_copy = tmp_path / "small.jpg"
+    small_copy.write_bytes(JPEG)
+    await storage.save(thumbnail_key(row.storage_key), small_copy)
+
+    mine = await client.get(url, headers=alice)
+    assert (mine.status_code, mine.content) == (200, JPEG)
+    assert mine.headers["content-type"] == "image/jpeg"
+    assert mine.headers["x-content-type-options"] == "nosniff"
+    assert mine.headers["cache-control"] == "private, no-store"
+
+    foreign = await client.get(url, headers=bob)
+    missing = await client.get(f"{URL}/{uuid4()}/thumbnail", headers=bob)
+    for answer in (foreign, missing):
+        assert (answer.status_code, answer.json()["code"]) == (404, "document_not_found")
+    assert foreign.json()["message"] == missing.json()["message"]
+
+
 async def test_all_routes_need_a_login(
     client: AsyncClient, alice: Headers, sessions: Sessions, upload_dir: Path
 ) -> None:
@@ -315,6 +349,7 @@ async def test_all_routes_need_a_login(
             (await upload(client, headers)).status_code,
             (await client.get(URL, headers=headers)).status_code,
             (await client.get(f"{URL}/{uuid4()}", headers=headers)).status_code,
+            (await client.get(f"{URL}/{uuid4()}/thumbnail", headers=headers)).status_code,
         }
 
     assert await statuses({}) == {401}

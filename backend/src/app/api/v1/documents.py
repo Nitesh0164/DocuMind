@@ -62,3 +62,27 @@ async def get_document(
     document_id: UUID, user: CurrentUser, service: DocumentServiceDep
 ) -> Document:
     return await service.get(user.id, document_id)
+
+
+@router.get(
+    "/{document_id}/thumbnail",
+    response_class=Response,
+    responses={
+        200: {"content": {"image/jpeg": {}}, "description": "A small copy of your image"},
+        **errors(HTTPStatus.UNAUTHORIZED, HTTPStatus.NOT_FOUND, HTTPStatus.UNPROCESSABLE_ENTITY),
+    },
+)
+async def get_thumbnail(
+    document_id: UUID, user: CurrentUser, service: DocumentServiceDep
+) -> Response:
+    """Return the preview of an uploaded PNG or JPG, once it has been processed."""
+    return Response(
+        await service.read_thumbnail(user.id, document_id),
+        media_type="image/jpeg",
+        headers={
+            # The next user of the same browser must not find it in the browser's cache.
+            "Cache-Control": "private, no-store",
+            # Whatever the bytes look like, the browser may only treat them as an image.
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

@@ -1,11 +1,18 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { startSession } from '@/api/session'
-import type { SavedChat, SavedMessage } from '@/api/types'
+import type { ChatSource, SavedChat, SavedMessage } from '@/api/types'
 import { openApp, tokensFor, workingBackend } from '@/test/app'
 import { apiError, deferred, fakeApi, json, type FakeRequest } from '@/test/fakeApi'
 
-const SOURCE = { number: 1, document_id: 'd', chunk_id: 'c', filename: 'handbook.pdf', page: 3 }
+const SOURCE: ChatSource = {
+  number: 1,
+  document_id: 'd',
+  chunk_id: 'c',
+  filename: 'handbook.pdf',
+  type: 'pdf',
+  page: 3,
+}
 
 function aChat(id: string, title = `Title of ${id}`): SavedChat {
   return { id, title, created_at: '2026-01-05T10:00:00Z', updated_at: '2026-01-05T10:00:00Z' }
