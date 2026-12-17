@@ -2492,3 +2492,141 @@ So with $0.025 per day, only one long video fits. If the budget is too small, no
   Read the last lines of pytest, not only the exit code.
 - **A file that was cut off in the middle was accepted,** and only its first part was searchable. Now we
   compare the real with the stated length and refuse it.
+
+## 2026-12-17 — Phase 6.2: First real video, measured costs
+
+**Built:** Nothing new in the code. I uploaded `onboarding.mp4` (62 seconds, two slides, a computer voice)
+with the real models and asked one question about it. This entry replaces two statements of the entry
+above: "no real call yet" and "the quality is not tested with real calls".
+
+**Files:** `NOTES.md`
+
+**Measured:**
+
+| Operation | Usage | Booked cost | `is_estimate` |
+|---|---|---|---|
+| `transcription`, part 1 (30.8 s) | 31 seconds | $0.00232500 | false |
+| `transcription`, part 2 (31.3 s) | 32 seconds | $0.00240000 | false |
+| `video_description`, part 1 (2 pictures) | 1,133 input, 117 output tokens | $0.00020005 | false |
+| `video_description`, part 2 (1 picture) | 725 input, 73 output tokens | $0.00010900 | false |
+| `embedding` of both passages | 349 tokens | $0.00000698 | false |
+| `question_embedding` | 9 tokens | $0.00000018 | false |
+| `chat` | 870 input, 17 output tokens | $0.00009550 | false |
+| Together | **63 seconds of sound** | **$0.00513671** | |
+
+Processing the video cost $0.00504103, and the question $0.00009568. Transcription is 92% of the total.
+
+**How it works:**
+1. *Why 63 seconds for a video of 62.1?* We send two sounds, and the recorded seconds are whole numbers:
+   30.8 became 31, and 31.3 became 32. So each request seems to be rounded **up**. 63 / 60 × $0.0045 =
+   $0.004725. Our reservation covers this, because it counts one second more than the rounded length.
+2. *Was the estimate good?* Before the first call, the log said `expected_usd` 0.00532775 for the four
+   texts. They cost $0.00503405, which is 5.5% less. The check asked for $0.009735 of free budget.
+3. *Factor for pictures.* Each picture has 768 × 432 pixels, so 24 × 14 = 336 squares. The two requests
+   use the same prompt and differ by one picture: 1,133 - 725 = 408 tokens, about 5 of them for the
+   longer list of times. (408 - 5) / 336 = **1.20 tokens per square**. This confirms the 1.18 to 1.21 from
+   the first image, and here the unknown size of the prompt cancels out.
+4. *Writing to the cache.* Only the first description paid for it: 1,130 tokens at $0.125 fit the booked
+   cost exactly. The other two requests were below 1,024 tokens and fit the normal price.
+
+**Quality:** Both transcripts have the same words as the text I had given to the computer voice. Numbers
+are written as digits ("140 euros"). The descriptions contain all the text of both slides. The answer was
+correct and cited 0:30 to 1:02. This is an easy video: one clear voice, no noise, large text.
+
+**Key concepts:**
+- **Comparing two requests** that differ in only one thing is a simple way to measure a price that nobody
+  publishes. Everything that is equal in both disappears in the subtraction.
+
+**Decisions:**
+- **Estimate factor 1.25 and reservation factor 2.5 stay.** Two measurements agree on 1.20, but they are
+  still not a published price. Rejected: lowering the reservation now. Most of the price of a video is
+  speech, so it would hardly help.
+
+**Remaining limitations of images and videos:**
+- **A healthy video was refused once.** The first upload got 422 "The video is damaged or cannot be read".
+  The log shows `TimeoutExpired`: `ffprobe` did not answer within 10 seconds. The second upload, 22
+  seconds later, worked. Probably the program was loaded from the slow disk for the first time, but I have
+  not proved that. No money was lost. **Not fixed yet:** the message is wrong for a timeout. It should say
+  "try again", and the limit could be longer.
+- **Rounding up is seen in two requests, not documented.** Estimates do not round up, so they are up to one
+  second per part too low. For 3 minutes that is at most $0.00045.
+- **Not tested with real calls:** real voices, accents, noise, music, several speakers, other languages,
+  photos, charts, small text, and a video of 3 minutes.
+- **Precision:** a citation points to a part of about 30 seconds. Something visible for less than 5
+  seconds can be missed. The answer cannot say who is speaking.
+- **Budget:** $0.025 per day is enough for one video of 3 minutes, not for two.
+- **Playback:** the whole file is loaded first, and HEVC does not play in every browser.
+- **Crash:** the one call that was running can be paid twice.
+- These are our own calculations from the usage that OpenAI reported. I have not compared them with the bill.
+
+**Commands:** show the costs (free):
+`docker exec documind-postgres-1 psql -U documind -d documind -c "select operation, audio_seconds, input_tokens, output_tokens, cost_usd, is_estimate from usage_logs order by created_at desc limit 7"`
+
+**Verified:** the seven rows and their sum in the database, the plan and the timeout in the logs, and the
+saved texts against the text of the voice. All `is_estimate = false` are correct: no call had an attempt
+without an answer. No additional paid calls, no change of code, and so no new test run.
+
+**Interview Q&A:**
+1. *What does one minute of video cost in your system?* About half a cent. Transcription is over 90% of
+   it, because it is paid per minute, while only pictures that differ are sent to the vision model.
+2. *Why is the recorded length longer than the video?* Each part is a request of its own and was rounded up
+   to a full second. More parts mean more rounding, which is one reason against very short parts.
+3. *How did you check an image price that is not published?* I subtracted two requests that differ by one
+   picture. The result, 1.20 tokens per square, agrees with an earlier measurement with another size.
+
+**Gotchas:**
+- **A timeout looked like a damaged file.** The user sees the same message for both. Only `error_type` in
+  the log told the difference. A check that ran out of time has not proved anything about the file.
+
+## 2026-12-17 — Phase 6.2: Fix for healthy videos that were refused
+
+**Built:** If checking an uploaded video takes too long, DocuMind no longer says that the file is damaged.
+It asks the user to upload it again. The check also has more time: 30 seconds instead of 10. This
+replaces the point "A healthy video was refused once" in the limitations above.
+
+**Files:** `services/file_validation.py`, `test_file_validation.py`, `integration/test_documents.py`, `NOTES.md`
+
+**How it works:**
+1. `ffprobe` reads the length and the tracks of the video. It usually needs well under a second.
+2. After 30 seconds, `subprocess.run()` kills it, waits for its end, and raises `TimeoutExpired`.
+3. We turn that into our own error: status 503, code `video_check_timeout`, and the message "Checking the
+   video took too long. This does not mean that it is damaged. Please upload it again."
+4. Nothing is kept: no row, no file, no job. So the next upload starts from the beginning.
+
+| What happened | Status | Code |
+|---|---|---|
+| `ffprobe` did not finish in time | 503 | `video_check_timeout` |
+| `ffprobe` cannot read the file, no video in it, or too long | 422 | `invalid_video` |
+
+**Key concepts:**
+- **4xx or 5xx:** 4xx means "your request is wrong, change it". 5xx means "the problem is on our side". A
+  timeout proves nothing about the file, so it must be 5xx.
+- **Killing and waiting:** a killed program stays in the list of processes until its parent has asked for its
+  result. `subprocess.run()` does both, so no extra code was needed, only a test that proves it.
+
+**Decisions:**
+- **The user uploads again.** Rejected: trying again by ourselves. A video that makes `ffprobe` hang on
+  purpose would then block a thread for 60 seconds instead of 30.
+- Size, length, allowed formats and the protection of `ffprobe` (no network, no secrets) are unchanged.
+
+**Commands:** `cd backend && uv run pytest tests/test_file_validation.py` and
+`uv run pytest -m integration tests/integration/test_video_check.py tests/integration/test_documents.py`
+
+**Verified:** 60 unit tests and 44 integration tests of the changed parts passed, ruff and mypy are clean.
+One test starts a real program that hangs, and checks that it has ended. In the Linux container, the real
+`ffprobe` waited for a file that never sends data: after 30 seconds came the new error, and no
+`ffprobe` was left. No paid calls. The other tests were not run again.
+
+**Interview Q&A:**
+1. *Why 503 and not 422 for a timeout?* 422 blames the file, and the user would convert a healthy video for
+   nothing. 503 says that we could not finish, and that trying again can help.
+2. *Why have a timeout at all?* The file comes from a stranger. Without a limit, a few prepared videos could
+   hold all threads of the API forever.
+
+**Gotchas:**
+- **`TimeoutExpired` is a kind of `SubprocessError`.** The old code caught only the general one, so both
+  cases looked the same. The special error must be caught first.
+- **An old test had fixed the wrong behaviour:** it listed the timeout among the damaged files. A test shows
+  that the code does what we wrote down, not that what we wrote down is right.
+- The cause of the slow check is still not proved. Probably `ffprobe` was loaded from a slow disk for the
+  first time. If it takes even longer than 30 seconds, the user now at least sees the right message.

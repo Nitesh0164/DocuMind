@@ -22,7 +22,7 @@ from app.core.config import get_settings
 from app.main import create_app
 from app.models import ContentType, Document, DocumentStatus, User
 from app.repositories.document import DocumentRepository
-from app.services import documents
+from app.services import documents, file_validation
 from app.services.documents import DocumentService
 from app.services.file_validation import check_video
 from app.services.job_queue import JobQueue
@@ -389,6 +389,29 @@ async def test_all_routes_need_a_login(
 
 
 # --- Bad files ---
+
+
+async def test_video_can_be_uploaded_again_after_a_slow_check(
+    client: AsyncClient,
+    alice: Headers,
+    queue: FakeQueue,
+    upload_dir: Path,
+    temp_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    film = make_video(tmp_path / "a.mp4", 1).read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(file_validation, "_FFPROBE_TIMEOUT_SECONDS", 0)
+        slow = await upload(client, alice, film, "a.mp4")
+
+    assert (slow.status_code, slow.json()["code"]) == (503, "video_check_timeout")
+    assert "upload it again" in slow.json()["message"]
+    assert (await client.get(URL, headers=alice)).json()["items"] == []
+    assert queue.queued == all_files(upload_dir) == all_files(temp_dir) == []
+
+    assert (await upload(client, alice, film, "a.mp4")).status_code == 201
+    assert len(queue.queued) == 1
 
 
 @pytest.mark.parametrize(
