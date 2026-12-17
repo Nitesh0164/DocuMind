@@ -244,8 +244,14 @@ async def test_questions_at_the_same_moment_share_one_budget(setup: Setup, user:
     limited = setup.service(openai, limit=reserved * Decimal("2.5"))
 
     others = [asyncio.create_task(ask(limited, user)) for _ in range(4)]
-    await asyncio.wait(others, return_when=asyncio.FIRST_EXCEPTION)
-    await asyncio.sleep(0.3)
+    # OpenAI does not answer yet, so each question either waits there or was refused. Both
+    # count as arrived. A question that asks after the answers could really fit into the budget.
+    for other in others:
+        other.add_done_callback(lambda _: openai.arrived.release())
+    for _ in others:
+        await openai.arrived.acquire()
+    assert len(openai.requests) == 3
+    assert sum(other.done() for other in others) == 3
     openai.may_answer.set()
     results = await asyncio.gather(first, *others, return_exceptions=True)
 
