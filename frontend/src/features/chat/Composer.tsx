@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, type FormEvent, type KeyboardEvent } from 'react'
+import type { ChatModel, ModelChoice } from '@/api/types'
 import { PaperclipIcon, SendIcon, StopIcon } from '@/components/icons'
 import { Button } from '@/components/ui/button'
 import { useUploads } from '@/features/documents/upload-context'
@@ -6,9 +7,54 @@ import { useMediaQuery } from '@/lib/useMediaQuery'
 import { useChat } from './chat-context.ts'
 import { canBeAsked, countExcess, MAX_QUESTION_LENGTH } from './question.ts'
 
+interface ModelPickerProps {
+  models: ChatModel[]
+  value: ModelChoice
+  onChange: (model: ModelChoice) => void
+}
+
+function describe({ name, local, experimental }: ChatModel): string {
+  if (experimental) return `${name} (experimental)`
+  return local ? `${name} (on this server, free, slower)` : name
+}
+
+/**
+ * A plain <select>: the browser gives it the keyboard, the screen reader and the phone UI.
+ *
+ * The server decides who gets which model. This only shows what it offers.
+ */
+function ModelPicker({ models, value, onChange }: ModelPickerProps) {
+  const isExperimental = models.some(({ id, experimental }) => id === value && experimental)
+  return (
+    <div className="text-muted-foreground mt-2 text-center text-[13px]">
+      <label className="flex items-center justify-center gap-2">
+        Model
+        <select
+          value={value}
+          onChange={(event) => onChange(event.target.value as ModelChoice)}
+          aria-describedby={isExperimental ? 'model-warning' : undefined}
+          className="bg-card text-foreground max-w-full rounded-md border px-2 py-1"
+        >
+          {models.map((model) => (
+            <option key={model.id} value={model.id}>
+              {describe(model)}
+            </option>
+          ))}
+        </select>
+      </label>
+      {isExperimental && (
+        <p id="model-warning" className="text-destructive mt-1 font-medium">
+          Experimental, for developers: this model has not passed the quality check. It is slow,
+          and its answers and citations can be wrong.
+        </p>
+      )}
+    </div>
+  )
+}
+
 /** The input at the bottom. */
 export function Composer({ chatId, isCurrent }: { chatId: string | null; isCurrent: boolean }) {
-  const { current, draft, setDraft, ask, stop, isAnswering } = useChat()
+  const { current, draft, setDraft, models, model, setModel, ask, stop, isAnswering } = useChat()
   /** An answer is being written in another chat. */
   const mustWait = isAnswering && !isCurrent
   const { openFilePicker } = useUploads()
@@ -100,6 +146,8 @@ export function Composer({ chatId, isCurrent }: { chatId: string | null; isCurre
           'Each answer ignores your earlier questions.'
         )}
       </p>
+      {/* Only if the server offers more than one. Else nobody has to think about models. */}
+      {models.length > 1 && <ModelPicker models={models} value={model} onChange={setModel} />}
     </form>
   )
 }

@@ -17,7 +17,7 @@ from app.api.event_stream import EventStream
 from app.core.exceptions import AppError
 from app.llm.base import LLMError, LLMUnavailableError
 from app.main import create_app
-from app.models import User
+from app.models import User, UserRole
 from app.schemas.chat import ChatDone, ChatModel, ChatText, ModelChoice
 from app.services.chat import ChatNotFoundError, ModelNotAvailableError
 from app.services.cost_guard import DailyLimitError
@@ -44,17 +44,25 @@ class FakeService:
         self.steps: list[Step] = [ChatText(text="Hello\n\nthere"), DONE]
         self.questions: list[tuple[UUID, str, UUID | None]] = []
         self.models_asked: list[ModelChoice] = []
+        self.roles: list[UserRole | None] = []
         self.offered = [ChatModel(id="default", name="gpt-6-luna", local=False)]
         self.closed = False
 
-    def models(self) -> list[ChatModel]:
+    def models(self, role: UserRole | None = None) -> list[ChatModel]:
+        self.roles.append(role)
         return self.offered
 
     async def answer(
-        self, user_id: UUID, question: str, session_id: UUID | None, model: ModelChoice = "default"
+        self,
+        user_id: UUID,
+        question: str,
+        session_id: UUID | None,
+        model: ModelChoice = "default",
+        role: UserRole | None = None,
     ) -> AsyncGenerator[ChatText | ChatDone]:
         self.questions.append((user_id, question, session_id))
         self.models_asked.append(model)
+        self.roles.append(role)
         try:
             for step in self.steps:
                 if isinstance(step, Exception):
@@ -133,17 +141,33 @@ async def test_the_chosen_model_reaches_the_service(
 
 async def test_models_are_listed(app: FastAPI, client: AsyncClient, service: FakeService) -> None:
     app.dependency_overrides[get_current_user] = lambda: User(id=USER_ID)
-    service.offered.append(ChatModel(id="local", name="documind-test", local=True))
+    service.offered.append(
+        ChatModel(id="local", name="documind-test", local=True, experimental=True)
+    )
 
     response = await client.get(f"{URL}/models")
 
     assert response.status_code == 200
     assert response.json() == {
         "items": [
-            {"id": "default", "name": "gpt-6-luna", "local": False},
-            {"id": "local", "name": "documind-test", "local": True},
+            {"id": "default", "name": "gpt-6-luna", "local": False, "experimental": False},
+            {"id": "local", "name": "documind-test", "local": True, "experimental": True},
         ]
     }
+
+
+@pytest.mark.parametrize("role", [UserRole.USER, UserRole.ADMIN])
+async def test_the_role_of_the_user_reaches_the_service(
+    app: FastAPI, client: AsyncClient, service: FakeService, role: UserRole
+) -> None:
+    """The service decides with it who may use an experimental model. The route does not."""
+    app.dependency_overrides[get_uploading_user] = lambda: User(id=USER_ID, role=role)
+    app.dependency_overrides[get_current_user] = lambda: User(id=USER_ID, role=role)
+
+    await client.post(URL, json={"question": "Why?", "model": "local"})
+    await client.get(f"{URL}/models")
+
+    assert service.roles == [role, role]
 
 
 async def test_models_need_a_login(app: FastAPI, client: AsyncClient) -> None:

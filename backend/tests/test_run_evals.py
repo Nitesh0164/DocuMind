@@ -32,6 +32,7 @@ from app.llm.local_provider import LocalProvider
 from app.llm.openai_embeddings import EMBEDDING_MODEL
 from app.llm.pricing import EMBEDDING_PRICES, calculate_cost
 from app.llm.tokenizer import load_tokenizer
+from app.models import UserRole
 from app.schemas.chat import ChatDone, ChatSource, ChatText, ModelChoice
 from app.services.chat import ChatService
 from app.services.retrieval import Passage
@@ -246,7 +247,12 @@ class FakeChat(ChatService):
         self.asked: list[ModelChoice] = []
 
     async def answer(
-        self, user_id: UUID, question: str, session_id: UUID | None, model: ModelChoice = "default"
+        self,
+        user_id: UUID,
+        question: str,
+        session_id: UUID | None,
+        model: ModelChoice = "default",
+        role: UserRole | None = None,
     ) -> AsyncGenerator[ChatText | ChatDone]:
         self.asked.append(model)
         yield ChatText(text="I do not know.")

@@ -16,7 +16,8 @@ ExactDecimal = Annotated[
 
 
 # Which model answers. "default" is the model of OPENAI_MODEL. "local" is the fine-tuned model
-# on this computer, and only exists if LOCAL_MODEL_ENABLED is on.
+# on this computer. It exists for everybody if LOCAL_MODEL_ENABLED is on, and for admins only
+# if LOCAL_MODEL_EXPERIMENTAL is on.
 ModelChoice = Literal["default", "local"]
 
 
@@ -79,6 +80,8 @@ class ChatModel(BaseModel):
     id: ModelChoice  # send this as "model" in a question
     name: str
     local: bool  # true if it runs on this computer and costs nothing
+    # true if it has not passed the quality gate. Then only admins are offered it.
+    experimental: bool = False
 
 
 class ChatModelsResponse(BaseModel):

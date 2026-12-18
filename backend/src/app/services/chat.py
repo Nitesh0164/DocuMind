@@ -23,7 +23,7 @@ from app.core.exceptions import AppError
 from app.core.logging import get_logger
 from app.llm.base import ChatMessage
 from app.llm.prompts import ANSWER, get_prompt
-from app.models import ChatSession, Message, MessageRole
+from app.models import ChatSession, Message, MessageRole, UserRole
 from app.repositories.chat import ChatRepository
 from app.repositories.usage import UsageRepository
 from app.schemas.chat import ChatDone, ChatModel, ChatSource, ChatText, ModelChoice
@@ -119,35 +119,66 @@ class ChatService:
         retrieval: RetrievalService,
         llm: LLMService,
         local: LLMService | None = None,
+        *,
+        local_is_experimental: bool = False,
     ) -> None:
         self._session_factory = session_factory
         self._retrieval = retrieval
         self._llm = llm  # the default
         self._local = local  # None if the local model is switched off
+        # True: the local model has not passed the quality gate, so only admins may use it.
+        self._local_is_experimental = local_is_experimental
 
-    def models(self) -> list[ChatModel]:
-        """What a user can choose, the default first."""
-        models = [ChatModel(id="default", name=self._llm.model, local=False)]
-        if self._local is not None:
-            models.append(ChatModel(id="local", name=self._local.model, local=True))
-        return models
+    def _local_for(self, role: UserRole | None) -> LLMService | None:
+        """The local model, if a user with this role may use it.
 
-    def _choose(self, model: ModelChoice) -> LLMService:
-        """Exactly the model that was asked for, or an error. Never another one."""
-        if model == "default":
-            return self._llm
-        if self._local is None:
-            raise ModelNotAvailableError
+        Decided here and not in the browser: a hidden button stops nobody.
+        """
+        if self._local_is_experimental and role is not UserRole.ADMIN:
+            return None
         return self._local
 
+    def models(self, role: UserRole | None = None) -> list[ChatModel]:
+        """What a user with this role can choose, the default first."""
+        models = [ChatModel(id="default", name=self._llm.model, local=False)]
+        if (local := self._local_for(role)) is not None:
+            models.append(
+                ChatModel(
+                    id="local",
+                    name=local.model,
+                    local=True,
+                    experimental=self._local_is_experimental,
+                )
+            )
+        return models
+
+    def _choose(self, model: ModelChoice, role: UserRole | None) -> LLMService:
+        """Exactly the model that was asked for, or an error. Never another one.
+
+        The error is the same for "switched off" and "not for you", so nobody learns from it
+        that an experiment is running.
+        """
+        if model == "default":
+            return self._llm
+        if (local := self._local_for(role)) is None:
+            raise ModelNotAvailableError
+        return local
+
     async def answer(
-        self, user_id: UUID, question: str, session_id: UUID | None, model: ModelChoice = "default"
+        self,
+        user_id: UUID,
+        question: str,
+        session_id: UUID | None,
+        model: ModelChoice = "default",
+        role: UserRole | None = None,
     ) -> AsyncGenerator[ChatText | ChatDone]:
         """Yield pieces of the answer, then ChatDone. Use it with aclosing().
 
         Problems that are known before the first text are raised before the first event.
+        `role` is the role of the user. Without it, an experimental model is refused.
         """
-        llm = self._choose(model)  # first: a search that nobody can answer would cost money
+        # First: a search that nobody can answer would cost money.
+        llm = self._choose(model, role)
         if session_id is not None:
             async with self._session_factory() as session:
                 if not await ChatRepository(session).exists(user_id, session_id):

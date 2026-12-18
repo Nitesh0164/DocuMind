@@ -107,13 +107,35 @@ numbers are a careful judgement and not a measurement.
 ## Limitations
 
 - 40 test questions, one document, one training run. One question is 2.5 points.
-- The numbers above are from the 4-bit model on Colab. The GGUF files were written and checksummed, but
-  their answers were not measured.
+- The numbers above are from the 4-bit model on Colab. The GGUF files were written and checksummed. Only
+  the Q8_0 file was asked afterwards, and only 8 questions: see "In the DocuMind app" below. The Q4_K_M
+  file was never loaded or measured.
 - The model learned a form, not knowledge. It knows nothing about your documents.
 - It was trained and tested on English text from US government publications only.
 - It expects exactly the prompt of the DocuMind app: the rules as the system message, and one JSON object
   with `passages` and `question` as the user message. With another prompt it was never tested.
 - Do not use it where a wrong answer can hurt someone. Its citations are not a proof.
+
+## In the DocuMind app (2026-12-18, incomplete)
+
+The Q8_0 file answered questions of the app's own eval set through llama-server, on a laptop CPU. The run
+stopped after 8 of 20 questions, because llama-server got too slow and the app gave up waiting. It was not
+repeated.
+
+| Of the 8 answered questions (all need one fact from one page) | This model, Q8_0 | gpt-6-luna |
+|---|---|---|
+| Good answers (score 4 or 5 from the judge) | 4 | 8 |
+| Every expected page cited | 5 | 8 |
+| Refused although the passages had the answer | 2 | 0 |
+| Time for one answer | 20.2 to 123.6 s | 1.4 to 6.3 s |
+
+- The app's quality gate needs at least 12 good answers of 15 and at most 1 false refusal. With these 8
+  answers the model cannot reach either any more, so it is **switched off for users**.
+- The untrained model was not asked these questions, so this table does not say if training helped here.
+- Questions with other words than the document, with two pages, and without an answer were not asked.
+- A developer can still choose it in the app, marked as experimental (`LOCAL_MODEL_EXPERIMENTAL`).
+
+The files with all answers are `evals/results/2026-12-18-local-tuned-incomplete-*.json` in the repository.
 
 ## Files
 

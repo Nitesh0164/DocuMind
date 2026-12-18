@@ -49,7 +49,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # One budget for everything a user does: questions, answers and documents.
     guard = CostGuard(app.state.session_factory, settings.daily_cost_limit_usd)
     # Only if it is switched on. Otherwise nobody can choose it, and nothing connects to it.
-    local_client = create_local_client(settings) if settings.local_model_enabled else None
+    # LOCAL_MODEL_ENABLED offers it to everybody. LOCAL_MODEL_EXPERIMENTAL alone offers it to
+    # admins only, because the model has not passed the quality gate.
+    offers_local = settings.local_model_enabled or settings.local_model_experimental
+    local_client = create_local_client(settings) if offers_local else None
     local_llm = None
     if local_client is not None:
         local_provider = LocalProvider(
@@ -68,6 +71,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         ),
         LLMService(OpenAIProvider(openai_client, settings.openai_model), tracer, guard),
         local=local_llm,
+        local_is_experimental=not settings.local_model_enabled,
     )
     try:
         yield

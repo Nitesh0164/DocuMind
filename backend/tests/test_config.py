@@ -143,15 +143,17 @@ def test_docker_opens_every_port_only_to_this_machine() -> None:
 def test_the_local_model_is_off_and_openai_is_the_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    for name in ("LOCAL_MODEL_ENABLED", "OPENAI_MODEL"):
+    for name in ("LOCAL_MODEL_ENABLED", "LOCAL_MODEL_EXPERIMENTAL", "OPENAI_MODEL"):
         monkeypatch.delenv(name, raising=False)
 
     settings = Settings(_env_file=None)
 
     assert settings.local_model_enabled is False
+    assert settings.local_model_experimental is False
     assert settings.openai_model == "gpt-6-luna"
     assert settings.local_model_url.host == "127.0.0.1"  # never a public address by default
     assert Settings(_env_file=ENV_EXAMPLE).local_model_enabled is False
+    assert Settings(_env_file=ENV_EXAMPLE).local_model_experimental is False
 
 
 @pytest.mark.parametrize(
@@ -181,3 +183,4 @@ def test_the_local_model_starts_only_when_asked_for() -> None:
     assert 'profiles: ["local"]' in llama
     assert "./models:/models:ro" in llama
     assert "LOCAL_MODEL_ENABLED: ${LOCAL_MODEL_ENABLED:-false}" in compose
+    assert "LOCAL_MODEL_EXPERIMENTAL: ${LOCAL_MODEL_EXPERIMENTAL:-false}" in compose

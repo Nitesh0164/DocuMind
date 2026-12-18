@@ -284,8 +284,14 @@ in the same order every time. The seed, the data and the settings are the same.
 ## Phase 7.3: Run the model on this computer
 
 The app can ask the model through `llama-server` (llama.cpp), which speaks the API of OpenAI. OpenAI stays
-the default. The local model can only be chosen if `LOCAL_MODEL_ENABLED=true`, and that switch stays `false`
-until the model has passed the gate in `evals/compare_models.py`.
+the default. Two switches in `.env` decide who can choose the local model, and both are `false`:
+
+| Switch | Who can choose the local model | When to switch it on |
+|---|---|---|
+| `LOCAL_MODEL_ENABLED` | Every user | Only after the model has passed the gate in `evals/compare_models.py`. It has not |
+| `LOCAL_MODEL_EXPERIMENTAL` | Only users with the role `admin`, and the model is marked "experimental" | On your own computer, to try the model |
+
+With both switches off, nothing connects to llama-server and nobody sees a model selector.
 
 ### Step 1: Put the GGUF files into `models/`
 
@@ -293,38 +299,111 @@ The folder `models/` in the repository root is not in Git.
 
 | File | From | SHA-256 |
 |---|---|---|
-| `documind-qwen2.5-1.5b.Q8_0.gguf` | your Google Drive, `documind-finetune/train-run-1`, or your private Hugging Face repository | in `model.sha256` |
+| `documind-qwen2.5-1.5b.Q4_K_M.gguf` (0.99 GB) | your Google Drive, `documind-finetune/train-run-1`, or your private Hugging Face repository | in `model.sha256` |
+| `documind-qwen2.5-1.5b.Q8_0.gguf` (1.65 GB) | the same places | in `model.sha256` |
 | `qwen2.5-1.5b-instruct-q8_0.gguf` | `Qwen/Qwen2.5-1.5B-Instruct-GGUF` on Hugging Face, revision `91cad51170dc346986eccefdc2dd33a9da36ead9` | `d7efb072e7724d25048a4fda0a3e10b04bdef5d06b1403a1c93bd9f1240a63c8` |
 
-The second file is the untrained model, for the comparison. It is the official file of Qwen and has
+Q4_K_M and Q8_0 are the same fine-tuned model in two sizes. Q4_K_M stores most weights in about 4 bits. It
+is smaller and less exact, and it is the one to try on a laptop with little free memory. Q8_0 is the file
+that the eval run of 2026-12-18 used. **The Q4_K_M file was never loaded or measured**, on no machine: on
+2026-12-18 it was only in Google Drive.
+
+The third file is the untrained model, for the comparison. It is the official file of Qwen and has
 1,894,532,128 bytes. Our own Q8_0 file is smaller (1,646,572,832 bytes), because Unsloth and Qwen do not
 store every part of the model in the same way. Both are 8-bit files of the same base model.
 
-Check the fine-tuned file before you use it:
+Check the fine-tuned files before you use them:
 
 ```
 cd models && sha256sum -c ../finetune/model.sha256
 ```
 
-It must say OK for the Q8_0 file. The other two lines fail, because those files are not in this folder.
+It must say OK for each GGUF file that is in the folder. The line of `training_report.json` fails here,
+because that file is in `finetune/outputs/`.
 
-### Step 2: Start llama-server
+### Step 2: Start and stop llama-server (Q4_K_M)
+
+**Before you start it, check the memory.** llama-server reads the whole file into memory and adds the
+memory for 8,192 tokens of context. For the Q4_K_M file that is about 1.5 GB. This number is an estimate
+from the file size and was not measured. Start it only if Windows has at least 4 GB of free memory, so that
+Docker, the browser and Windows itself keep enough.
 
 ```
-LOCAL_MODEL_FILE=documind-qwen2.5-1.5b.Q8_0.gguf LOCAL_MODEL_NAME=documind-qwen2.5-1.5b-q8_0 docker compose --profile local up -d llama
-curl http://127.0.0.1:8081/health
+# PowerShell: free memory of Windows in GB, and what the containers use
+(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1MB
+docker stats --no-stream
 ```
 
-`/health` answers 503 with "Loading model" until the file is in memory. On Windows this needed nearly
-5 minutes for the 1.9 GB file. Then it answers `{"status":"ok"}`. The port is 8081 and only open to this
-machine. `make up` does not start this service, and `docker compose --profile local stop llama` stops it.
+If it is less, close programs first (the browser and the editor use the most), or do not start it.
 
-On 16 CPU cores without a GPU, an answer to a prompt of about 2,900 tokens needed 25 to 80 seconds.
+Set these three values in `.env` (the first two are already there, with the Q8_0 names). Docker Compose
+reads them for llama-server and for the API, so both use the same name:
 
-### Step 3: Measure, then decide
+```
+LOCAL_MODEL_FILE=documind-qwen2.5-1.5b.Q4_K_M.gguf
+LOCAL_MODEL_NAME=documind-qwen2.5-1.5b-q4_k_m
+LOCAL_MODEL_EXPERIMENTAL=true
+```
 
-`evals/README.md` explains the run with `--answer-model local` and the gate. Only if every line of the gate
-passes, set `LOCAL_MODEL_ENABLED=true` in `.env` and start the API again.
+Start, from the repository root:
+
+```
+docker compose --profile local up -d llama
+docker compose --profile local ps llama
+curl.exe http://127.0.0.1:8081/health
+docker compose up -d api
+```
+
+- `/health` answers 503 with "Loading model" until the file is in memory, and then `{"status":"ok"}`. The
+  Q8_0 file of 1.9 GB needed nearly 5 minutes on Windows. The Q4_K_M file was not timed.
+- `docker compose up -d api` creates the API container again with the new values of `.env`. Without it, the
+  API still has the old switch.
+- In PowerShell, write `curl.exe`: plain `curl` is another program there.
+- The port is 8081 and only open to this machine. `make up` does not start this service.
+
+Stop, and switch the experiment off again:
+
+```
+docker compose --profile local stop llama
+```
+
+Then set `LOCAL_MODEL_EXPERIMENTAL=false` in `.env` and run `docker compose up -d api`. `stop` gives the
+memory back and keeps the container. `docker compose --profile local rm -f llama` also removes it. The
+model file stays in `models/`.
+
+If the laptop gets slow while the model runs, stop llama-server first. An answer that needs more than 120
+seconds ends with the error "llm_unavailable", and no other model answers in its place.
+
+### Step 3: Try the model as a developer
+
+`LOCAL_MODEL_EXPERIMENTAL=true` offers the model only to users with the role `admin`. The app has no page
+for roles yet (that is Phase 9.2), so give your own account the role in the database:
+
+```
+docker compose exec postgres psql -U documind -d documind -c "UPDATE users SET role = 'admin' WHERE email = 'you@example.com';"
+```
+
+Then load the app again. Below the question field there is now a selector "Model". It shows OpenAI first
+and selected, and the local model with "(experimental)". If you choose it, a red line says that the model
+has not passed the quality check. Each answer names the model that wrote it.
+
+What the switch does not change:
+
+- Other users see no selector. If they send `"model": "local"` to the API themselves, they get the error
+  409 `model_not_available`, the same as with the switch off. The server decides this, not the browser.
+- OpenAI stays the default for admins too. The local model answers only a question for which it was chosen.
+- The gate and `LOCAL_MODEL_ENABLED` stay as they are.
+
+To take the role away again: the same command with `role = 'user'`.
+
+On 16 CPU cores without a GPU, the Q8_0 file needed 20 to 124 seconds for one answer in the eval run of
+2026-12-18. Speed and quality of the Q4_K_M file are not measured.
+
+### Step 4: Measure, then decide
+
+`evals/README.md` explains the run with `--answer-model local`, the gate, and the result of 2026-12-18:
+the run stopped after 8 of 20 questions, and the gate is not passed. Only if every line of the gate passes
+in a complete run, set `LOCAL_MODEL_ENABLED=true` in `.env` and start the API again.
 
 ## Sources
 

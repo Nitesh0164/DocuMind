@@ -2,9 +2,10 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ANSWER_INTERRUPTED, askQuestion } from '@/api/chat'
 import { ApiError } from '@/api/client'
+import type { ModelChoice } from '@/api/types'
 import { ChatContext, type CurrentChat, type Exchange } from './chat-context.ts'
 import { canBeAsked } from './question.ts'
-import { chatKey, CHATS_KEY } from './useChats.ts'
+import { chatKey, CHATS_KEY, useChatModels } from './useChats.ts'
 
 function explain(error: unknown, hasText: boolean): string {
   if (!(error instanceof ApiError)) return 'Something went wrong. Please try again later.'
@@ -29,6 +30,10 @@ export function ChatProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient()
   const [current, setCurrent] = useState(() => newChat(0))
   const [draft, setDraft] = useState('')
+  const models = useChatModels().data?.items ?? []
+  const [wanted, setModel] = useState<ModelChoice>('default')
+  // Never send a choice that the server does not offer (any more): it would only refuse it.
+  const model = models.some(({ id }) => id === wanted) ? wanted : 'default'
   const nextNumber = useRef(1)
   /** The answer that is written right now. */
   const running = useRef<AbortController | null>(null)
@@ -62,7 +67,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
     })
     const startedAt = performance.now()
     try {
-      const done = await askQuestion(question, chatId, controller.signal, (text) => {
+      const done = await askQuestion(question, chatId, model, controller.signal, (text) => {
         answer += text
         change({ answer })
       })
@@ -71,6 +76,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
         answeredAt: new Date(),
         refused: done.refused,
         sources: done.sources,
+        model: done.model,
         metrics: {
           latencyMs: performance.now() - startedAt,
           costUsd: done.cost_usd,
@@ -105,6 +111,9 @@ export function ChatProvider({ children }: { children: ReactNode }) {
         isAnswering: current.exchanges.at(-1)?.status === 'running',
         draft,
         setDraft,
+        models,
+        model,
+        setModel,
         ask: (chatId) => void ask(chatId),
         stop: () => running.current?.abort(),
         startNew,

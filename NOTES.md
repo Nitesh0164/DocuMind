@@ -65,7 +65,7 @@ the working rules are in `CLAUDE.md`.
 
 - [x] 7.1 Dataset generation
 - [x] 7.2 Colab training notebook (a finished experiment, not a model for production: see 2026-12-18)
-- [ ] 7.3 LocalProvider, model toggle and comparison evals
+- [x] 7.3 LocalProvider, model toggle and comparison evals (the provider and a developer-only selector are done; the eval comparison is incomplete and the gate is not passed: see 2026-12-18, step B)
 
 ### Phase 8 — Agent
 
@@ -3654,3 +3654,129 @@ LOCAL_MODEL_NAME=qwen2.5-1.5b-instruct-q8_0 uv run python ../evals/run_evals.py 
 **Still open in 7.3:** the fine-tuned GGUF file must be copied from Drive into `models/`, the code must be
 committed, and the judge run (about $0.002 for both models) needs an approval. Then: the two eval runs, the
 reading of the citations, the decision of the gate, and the model selector in the UI.
+
+## 2026-12-18 — Phase 7.3 (step B): Incomplete eval run, developer-only model selector, end of Phase 7
+
+**Built:** The eval run of the fine-tuned model stopped after 8 of 20 questions, and it was not repeated. The
+8 answers already show that the model cannot pass the gate, so it stays switched off for users. A second
+switch, `LOCAL_MODEL_EXPERIMENTAL`, lets only admins choose the model in the chat, marked as experimental.
+The README now says how to start and stop the smaller Q4_K_M file. OpenAI is still the default, and the gate
+is unchanged. Phase 7 ends here.
+
+**Files:**
+- Backend: `core/config.py`, `schemas/chat.py`, `services/chat.py`, `api/v1/chat.py`, `main.py`.
+- Backend tests: `test_chat_routes.py`, `test_config.py`, `test_main.py`, `test_run_evals.py`,
+  `integration/test_chat.py`.
+- Frontend: `api/chat.ts`, `api/types.ts`, `features/chat/ChatProvider.tsx`, `Composer.tsx`,
+  `ExchangeView.tsx`, `chat-context.ts`, `saved-chat.ts`, `useChats.ts`, and the tests `chat.test.tsx`,
+  `history.test.tsx`, `App.test.tsx`, `test/app.tsx`.
+- Other: `docker-compose.yml`, `.env.example`, `finetune/README.md`, `finetune/MODEL_CARD.md`,
+  `evals/README.md`, `NOTES.md`.
+- New, as they were written by the runner: `evals/results/2026-12-18-local-tuned-incomplete-19815b5c.json`
+  and `...-22021286.json`.
+
+**How it works:**
+1. There are now two switches. `LOCAL_MODEL_ENABLED` offers the local model to every user, and only the
+   gate may switch it on. `LOCAL_MODEL_EXPERIMENTAL` offers it to admins only. Both are `false`.
+2. `main.py` builds the local provider if one of the two is on. It tells `ChatService` whether the model is
+   experimental: that is the case when `LOCAL_MODEL_ENABLED` is off.
+3. The routes pass the role of the logged-in user to the service. `ChatService._local_for(role)` returns
+   the local model, or nothing if the model is experimental and the user is not an admin.
+4. `GET /api/v1/chat/models` and `POST /api/v1/chat` both use that one function. So the list never offers
+   a model that the question would be refused for.
+5. A user who is not an admin and sends `"model": "local"` gets 409 `model_not_available`, before the
+   search. That is the same error as with the switch off.
+6. The frontend has no rule about roles. It shows the selector if the server offers more than one model,
+   writes "(experimental)" behind such a model, and shows a red warning while it is chosen.
+
+**Measured (from the two result files, nothing was run again):**
+
+| Of the 8 answered questions (q01 to q08, type `single`) | Fine-tuned Qwen, Q8_0 | gpt-6-luna, 2026-12-16 |
+|---|---|---|
+| Good answers (score 4 or 5) | 4 | 8 |
+| Citation hits | 5 | 8 |
+| Retrieval hits | 8 | 8 |
+| False refusals | 2 (q01, q04) | 0 |
+| Time for one answer | 20.2 to 123.6 s | 1.4 to 6.3 s |
+
+- The first run stopped at q01, the second at q09, both with `llm_unavailable`.
+- The judge cost $0.00026410 for the 8 answers, and the search $0.00000286.
+- For all 8 questions the search gave both models the same pages.
+- q06 and q07 say "The passages do not say ..." and cite the page that says it. q02 is right but cites the
+  wrong page.
+- Two lines of the gate cannot pass any more: 2 false refusals (bar: at most 1), and at most 4 + 7 = 11
+  good answers (bar: at least 12). This is my arithmetic on the incomplete file. `compare_models.py` refuses
+  incomplete runs, so there is no gate report.
+
+**Limits:**
+- 8 of 20 questions. No `reworded`, `multi` or `unanswerable` question was asked.
+- The untrained model was never asked the 20 questions. So nobody knows if training helped on them.
+- No person counted the unsupported citations.
+- The Q4_K_M file was never loaded or measured, on no machine. On 2026-12-18 it was only in Google Drive.
+- Why the run got slow is not proven. The log of llama-server shows the speed falling (reading: about 100
+  tokens per second, then 12; writing: 17, then 1). Too little free memory would fit, but nobody measured it.
+- The new selector was tested with fakes only. It was not tried in a browser with a real llama-server,
+  because llama-server was not started: Windows had 2.2 to 2.7 GB of 15.7 GB free.
+
+**Key concepts:**
+- **Authorization on the server:** hiding a button in the browser is comfort, not protection. Anybody can
+  send a request by hand. So the server checks the role, and the browser only shows what the server offers.
+- **Role-based access control (RBAC):** a user has a role (`user` or `admin`), and a rule says what each
+  role may do. The role is read from the database for every request, so a change works at once.
+- **Two feature flags with different owners:** one flag belongs to the quality gate, the other to the
+  developer. If one flag did both jobs, trying the model would look like releasing it.
+- **Quantization (Q8_0, Q4_K_M):** storing each weight with fewer bits. Q4_K_M uses about 4 bits for most
+  weights. The file gets smaller and needs less memory, and the answers get a little less exact.
+- **An incomplete result is still a result:** it cannot give a score for 20 questions. But a bar of "at
+  most 1" is broken by 2, however the rest ends.
+- **Same error for "off" and "not for you":** then the error tells nobody that an experiment is running.
+
+**Decisions:**
+- **A second switch, checked with the role on the server.** Rejected: showing the selector only in the
+  development build of the frontend. The API would still answer `"model": "local"` for everybody. Also
+  rejected: switching `LOCAL_MODEL_ENABLED` on for myself. That switch means "passed the gate".
+- **Admin is the developer role.** Rejected: a third role `developer`. That needs a migration, and the app
+  has no page for roles before Phase 9.2.
+- **If both switches are on, `LOCAL_MODEL_ENABLED` wins** and the model is for everybody. It can only be
+  on after the gate, and then nothing is experimental about the model.
+- **The eval run was not repeated.** Rejected: running the other 12 questions. The result is decided, and
+  each run costs judge money and loads a laptop that was already too slow.
+- **llama-server was not started.** It needs about 1.5 GB (an estimate), and Windows had under 3 GB free.
+
+**Commands:**
+```
+cd backend
+uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run pytest
+uv run pytest -m integration tests/integration/test_chat.py tests/integration/test_chat_history.py tests/integration/test_retrieval.py
+cd ../frontend
+npm run lint && npm test && npm run build
+```
+Starting and stopping the Q4_K_M model, and giving yourself the role `admin`: `finetune/README.md`,
+"Phase 7.3", steps 2 and 3.
+
+**Verified:** ruff, ruff format and mypy (162 files) are clean. The unit suite passed: 1,112 tests, 2
+skipped. The 64 integration tests for chat, search and chat history passed; the others were not run. In the
+frontend, ESLint is clean, 109 tests passed and the build worked. `docker compose config` gives
+llama-server the Q4_K_M file and name. All six containers were healthy.
+
+**Interview Q&A:**
+1. *How did you make a feature visible to developers only?* With a flag and a role, both checked on the
+   server. The list of models and the chat route ask the same function, so the UI can never offer what the
+   API refuses. The frontend has no role logic at all.
+2. *Your eval run broke off. What can you still say?* Only what the numbers force. Two false refusals
+   break a bar of one, and 4 good answers plus 7 open questions cannot reach 12. I cannot say anything
+   about refusals of unanswerable questions, because none was asked.
+3. *Why did you not just run it again?* The decision would be the same. And repeating a run until it
+   passes is the same mistake as moving the bar afterwards. A new run is honest only as a new experiment,
+   with a new model or more memory, and with its number written down too.
+
+**Gotchas:**
+- **Three frontend tests failed after the selector was added.** The fake backend of `history.test.tsx`
+  matches paths by their start, so `/chat/models` took the answer that was prepared for `/chat`. A
+  `Response` can be read only once, so the real question got an empty one. Now `/chat/models` has its own
+  line there.
+- **Exit code 137 of the llama container looked like a kill for memory.** `docker inspect` says
+  `OOMKilled=false`, and the log ends with "cleaning up before exit". It was stopped from outside.
+- **`User(id=...)` in a test has the role `None`.** The default is set when the row is inserted. The
+  service treats `None` like a normal user, so a missing role can never open the experiment.
+- **`curl` in PowerShell is not curl.** It is another command with other options. `curl.exe` is the real one.

@@ -66,9 +66,17 @@ class Setup:
         self.retrieval = FakeRetrieval(PASSAGES)
 
     def service(
-        self, openai: FakeOpenAI, limit: Decimal = Decimal(1), llama: FakeOpenAI | None = None
+        self,
+        openai: FakeOpenAI,
+        limit: Decimal = Decimal(1),
+        llama: FakeOpenAI | None = None,
+        *,
+        experimental: bool = False,
     ) -> ChatService:
-        """`llama` is the fake llama-server. Without it, the local model is switched off."""
+        """`llama` is the fake llama-server. Without it, the local model is switched off.
+
+        `experimental`: as with LOCAL_MODEL_EXPERIMENTAL, so only admins may use it.
+        """
         tracer = LLMTracer(None, capture_content=False)
         guard = CostGuard(self.sessions, limit)
         local = None
@@ -76,7 +84,11 @@ class Setup:
             provider = LocalProvider(llama.client, LOCAL_MODEL, timeout=5, max_concurrent=1)
             local = LLMService(provider, tracer, guard)
         return ChatService(
-            self.sessions, self.retrieval, LLMService(openai.provider(), tracer, guard), local
+            self.sessions,
+            self.retrieval,
+            LLMService(openai.provider(), tracer, guard),
+            local,
+            local_is_experimental=experimental,
         )
 
     async def add_user(self, email: str) -> UUID:
@@ -115,10 +127,11 @@ async def ask(
     question: str = "Why?",
     session_id: UUID | None = None,
     model: ModelChoice = "default",
+    role: UserRole | None = None,
 ) -> tuple[str, ChatDone]:
     text = ""
     done = None
-    async with aclosing(service.answer(user, question, session_id, model)) as events:
+    async with aclosing(service.answer(user, question, session_id, model, role)) as events:
         async for event in events:
             match event:
                 case ChatText():
@@ -217,6 +230,51 @@ async def test_local_model_that_is_switched_off_is_refused_before_anything_is_do
     assert setup.retrieval.searches == 0  # the search costs money
     assert await setup.messages() == []
     assert await setup.usage() == []
+
+
+@pytest.mark.parametrize("role", [UserRole.USER, None])
+async def test_experimental_local_model_is_refused_to_everybody_but_admins(
+    setup: Setup, user: UUID, role: UserRole | None
+) -> None:
+    openai = FakeOpenAI(StreamedAnswer("Cats [1].").response())
+    llama = FakeOpenAI(StreamedAnswer("Cats [1].").response())
+    service = setup.service(openai, llama=llama, experimental=True)
+
+    with pytest.raises(ModelNotAvailableError):
+        await ask(service, user, model="local", role=role)
+
+    assert service.models(role) == [ChatModel(id="default", name="gpt-6-luna", local=False)]
+    assert (llama.requests, openai.requests) == ([], [])  # and never OpenAI instead
+    assert setup.retrieval.searches == 0
+    assert await setup.messages() == []
+
+    _, done = await ask(service, user, role=role)  # the default works as always
+
+    assert done.model == "gpt-6-luna"
+    assert llama.requests == []
+
+
+async def test_experimental_local_model_answers_an_admin_who_chooses_it(
+    setup: Setup, user: UUID
+) -> None:
+    openai = FakeOpenAI(StreamedAnswer("Cats [1].").response())
+    llama = FakeOpenAI(StreamedAnswer("Cats sleep [1].").response())
+    service = setup.service(openai, llama=llama, experimental=True)
+
+    assert service.models(UserRole.ADMIN) == [
+        ChatModel(id="default", name="gpt-6-luna", local=False),
+        ChatModel(id="local", name=LOCAL_MODEL, local=True, experimental=True),
+    ]
+
+    _, default = await ask(service, user, role=UserRole.ADMIN)
+
+    assert default.model == "gpt-6-luna"  # an admin who chooses nothing gets OpenAI too
+    assert llama.requests == []
+
+    text, done = await ask(service, user, model="local", role=UserRole.ADMIN)
+
+    assert (text, done.model) == ("Cats sleep [1].", LOCAL_MODEL)
+    assert len(openai.requests) == 1  # only the first question
 
 
 async def test_local_model_that_fails_is_an_error_and_openai_does_not_step_in(

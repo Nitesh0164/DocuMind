@@ -1,0 +1,463 @@
+{
+  "name": "local-tuned",
+  "started_at": "2026-12-18T12:46:47.952091Z",
+  "trial": false,
+  "complete": false,
+  "failure": "q09: llm_unavailable",
+  "config": {
+    "answer_model": "documind-qwen2.5-1.5b-q8_0",
+    "judge_model": "gpt-6-luna",
+    "embedding_model": "text-embedding-3-small",
+    "answer_prompt": "answer@1",
+    "judge_prompt": "judge@1",
+    "top_k": 5,
+    "chunk_tokens": 512,
+    "overlap_tokens": 64,
+    "questions_sha256": "e8ac70d4a535f5ce505f667dee44d131a640f401c5cafef0c15eac551aa91808",
+    "documents": [
+      {
+        "file": "employee-handbook.pdf",
+        "sha256": "53e1beb9279a3471402594732458b4e7ccd811fa4f3bc2cdd00e407b484c35c5",
+        "chunks": 17,
+        "index_id": "23dc19b7-2a3e-4118-be49-d382ade09a23"
+      },
+      {
+        "file": "product-manual.pdf",
+        "sha256": "29340cf612b6fb9bb868a2217ef6bbbe517634f5a80202495878ab9a97bf4b0a",
+        "chunks": 16,
+        "index_id": "1ff1e002-b519-4fb2-9c03-0e6582d7885e"
+      },
+      {
+        "file": "security-policy.pdf",
+        "sha256": "3eba5114f2b74d63f083b8d9f65ec0018ca53c53409fa822fd323b82c49344d2",
+        "chunks": 12,
+        "index_id": "9196ff83-2bcc-45db-83a7-fafd987a4d55"
+      }
+    ],
+    "git_commit": "36924ca98b7110fe6009e30081c30599754c567a",
+    "git_dirty": false
+  },
+  "index_cost_usd": "0",
+  "metrics": null,
+  "comparison": null,
+  "results": [
+    {
+      "id": "q01",
+      "type": "single",
+      "question": "How much notice must an employee give when resigning after six years at the company?",
+      "expected_answer": "Three months.",
+      "expected_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 10
+        }
+      ],
+      "answer": "I could not find the answer in your documents.",
+      "refused": true,
+      "refusal_correct": false,
+      "retrieved_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 3
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 5
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 10
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 9
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 4
+        }
+      ],
+      "cited_pages": [],
+      "cited_texts": [],
+      "retrieval_hit": true,
+      "citation_hit": false,
+      "score": 1,
+      "reason": "Refused, although the documents have the answer.",
+      "latency_ms": 20202,
+      "app_cost_usd": "3.4E-7",
+      "judge_cost_usd": "0",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q02",
+      "type": "single",
+      "question": "How many days of annual leave can be moved to the next year without giving a reason, and by when must they be used?",
+      "expected_answer": "Up to six days. They must be used by 31 March.",
+      "expected_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 4
+        }
+      ],
+      "answer": "Up to six days may be moved to the next year without giving a reason. They must be used by 31 March. [2]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 4
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 5
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 9
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 10
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 3
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 5
+        }
+      ],
+      "cited_texts": [
+        "Death of a spouse, partner or child\n5\nDeath of a parent or sibling\n3\nDeath of a grandparent or parent-in-law\n1\nMoving house, once in any three-year period\n1\nWork anniversary of 25 years\n2\n3.5 Unpaid leave and sabbaticals\nAfter three years of employment, you can ask for a sabbatical of two to six months. You can\nsave for it by receiving a reduced salary in advance, for example 80 percent of your salary\nfor 15 months, followed by three months off with the same pay. Requests must be submitted\nat least nine months before the planned start. Shorter unpaid leave of up to four weeks can\nbe agreed directly with your manager.\n3.6 Volunteering\nEvery employee may spend two paid days per year working for a charitable organisation.\nThese days cannot be carried over. Political parties and activities that are paid by someone\nelse are excluded.\n4. Illness and accidents\n4.1 Reporting sick\nIf you cannot work, tell your manager before 9:00 on the first day. Shift workers must call the\nshift supervisor at least one hour before their shift starts, so that a replacement can be\nfound. A text message to a colleague is not enough. Say how long you expect to be absent.\nYou do not have to name the illness.\nIf you are ill for more than three calendar days, a medical certificate is required from the\nfourth day. The People Team may ask for an earlier certificate in individual cases, but will\nexplain the reason in writing. Employees who fall ill during annual leave get these days back\nif they hand in a certificate that covers them.\n4.2 Pay during illness\nYour full salary is paid for the first six weeks of an illness. After that, the statutory sickness\nbenefit applies. Employees with more than five years of service receive a supplement from\nthe company that brings the benefit to 90 percent of their net salary, for a maximum of 13\nfurther weeks.\n4.3 Returning after a long absence\nAfter more than six weeks of absence within twelve months, the People Team invites you to\na voluntary conversation about your return. Possible measures are a gradual increase in\nhours, a different workplace, or technical aids. What you say is treated as confidential and is\nnot added to your personnel file without your consent."
+      ],
+      "retrieval_hit": true,
+      "citation_hit": false,
+      "score": 5,
+      "reason": "The answer gives both the six-day limit and the 31 March deadline.",
+      "latency_ms": 23463,
+      "app_cost_usd": "5.2E-7",
+      "judge_cost_usd": "0.00004500",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q03",
+      "type": "single",
+      "question": "What is the maximum hotel price per night for a business trip to a large city in our own country?",
+      "expected_answer": "145 euros.",
+      "expected_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 9
+        }
+      ],
+      "answer": "The maximum hotel price per night for a business trip to a large city in our own country is 145 euros. [2]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 8
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 9
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 8
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 6
+        },
+        {
+          "file": "employee-handbook.pdf",
+          "page": 7
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "employee-handbook.pdf",
+          "page": 9
+        }
+      ],
+      "cited_texts": [
+        "public transport would take considerably longer, and are reimbursed with 0.38 euros per\nkilometre.\n8.2 Hotels and meals\nPlease book hotels through the travel portal. The limits below include taxes but not\nbreakfast. If no suitable room is available within the limit, for example during a trade fair,\nFinance Operations can approve a higher price before the booking is made.\nDestination\nHotel per night,\nmaximum\nDaily allowance for meals, full\nday\nTravel\nday\nDomestic, smaller\ntowns\n115 euros\n28 euros\n14 euros\nDomestic, large cities\n145 euros\n28 euros\n14 euros\nEurope, all other\ncountries\n170 euros\n42 euros\n28 euros\nOutside Europe\n220 euros\n55 euros\n36 euros\nIf a meal is provided, for example by a customer or as part of a conference, the allowance is\nreduced by 20 percent for breakfast and 40 percent each for lunch and dinner.\n8.3 Claiming expenses\nSubmit your claim in the expense tool within 30 days after the end of the trip. Receipts are\nrequired for every item above 15 euros. Claims that arrive more than three months late are\nnot paid. Finance Operations transfers the money within ten working days. Alcoholic drinks\nand fines for traffic offences are never reimbursed.\n8.4 Theft and loss on a trip\nIf company property is stolen while you are travelling, report it to the local police within 24\nhours and ask for a written confirmation. Send it to Finance Operations within one week of\nyour return. Without it, the insurer does not pay, and the cost is charged to your department.\nThe company also has separate and shorter deadlines for informing the Service Desk about\ndevices, which are described in the security policy.\nYour own luggage is insured up to 2,000 euros during approved trips. Cash, jewellery and\ndevices that you have brought for private use are excluded.\n9. Leaving the company\n9.1 Notice periods\nA resignation must be in writing and signed by hand. Emails are not valid. Notice always\nends on the last day of a calendar month, except during the probation period. The notice\nperiods depend on your length of service:\nTavrel Instruments  |  Employee Handbook, version 7.2  |  Page 9"
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 5,
+      "reason": "The answer gives the maximum price as 145 euros per night, matching the expected answer.",
+      "latency_ms": 23482,
+      "app_cost_usd": "4.2E-7",
+      "judge_cost_usd": "0.00004470",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q04",
+      "type": "single",
+      "question": "How long does a new battery last in a CL-410 that records every 5 minutes at 20 °C?",
+      "expected_answer": "13 months.",
+      "expected_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        }
+      ],
+      "answer": "I could not find the answer in your documents.",
+      "refused": true,
+      "refusal_correct": false,
+      "retrieved_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 6
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 2
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 6
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 10
+        }
+      ],
+      "cited_pages": [],
+      "cited_texts": [],
+      "retrieval_hit": true,
+      "citation_hit": false,
+      "score": 1,
+      "reason": "Refused, although the documents have the answer.",
+      "latency_ms": 32991,
+      "app_cost_usd": "4.8E-7",
+      "judge_cost_usd": "0",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q05",
+      "type": "single",
+      "question": "What does error code E17 mean, and what should I do?",
+      "expected_answer": "There is moisture in the housing. Stop using the device, remove the battery and send it to the service centre.",
+      "expected_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 8
+        }
+      ],
+      "answer": "Error code E17 means moisture in the housing. Stop using the device, remove the battery, and send it to the service centre. [2]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 7
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 8
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 6
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 5
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 9
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 8
+        }
+      ],
+      "cited_texts": [
+        "E11\nMemory error\nExport the data, then format the memory under\n\"Service\"\nE14\nNo connection to the gateway for\nmore than 24 hours\nCheck the power supply of the gateway, and\nreduce the distance\nE17\nMoisture in the housing\nStop using the device, remove the battery and\nsend it to the service centre\nE18\nDifference between the two probes of\nmore than 1.5 °C\nPlace both probes next to each other for one hour\nand compare them\nE21\nFirmware update failed\nRepeat the update with a cable instead of the\nradio\nE23\nBattery voltage too low for\ntransmitting\nReplace the battery within two days\n7.2 Frequent questions\nReadings differ from another thermometer. Compare both devices at the same place for at\nleast two hours, and consider the accuracy of both. A difference of up to 0.8 °C between two\ncorrect devices is possible. Thermometers that are built into refrigerators often show the\ntemperature of the air at the cooling element.\nThere are gaps in the portal. Gaps usually close by themselves when the connection\nreturns. If a gap remains after one day, connect the monitor with a cable and import the\nCSV file into the portal. Gaps in the memory of the device itself occur only if the battery was\nempty or an update was installed.\nThe alarm sounds each morning. Often, goods are delivered at this time and the door stays\nopen. Use the glycol bottle, or agree on a different procedure for deliveries. Increase the\ndelay only if the manufacturer of the goods permits it.\nThe battery is empty too soon. Check the recording interval and the radio connection. A\nmonitor at the edge of the radio range sends each reading several times. Moving the\ngateway by a few metres is often sufficient.\n7.3 Resetting the device\nA restart does not delete anything. Press the left and the right button together for eight\nseconds. The factory reset under \"Service\" deletes the settings and the readings, but not\nthe audit trail. It requires the PIN of an administrator. If the PIN has been lost, the service\ncentre can reset the device after it has received a written request from the operator.\n8."
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 5,
+      "reason": "The answer correctly explains E17 and gives all the required actions.",
+      "latency_ms": 50714,
+      "app_cost_usd": "2.8E-7",
+      "judge_cost_usd": "0.00004390",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q06",
+      "type": "single",
+      "question": "For how long does the GW-2 gateway store readings if the network connection fails?",
+      "expected_answer": "For up to 14 days. It sends them later.",
+      "expected_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        }
+      ],
+      "answer": "The passages do not say how long the GW-2 gateway stores readings if the network connection fails. [1]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 8
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 8
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 5
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        }
+      ],
+      "cited_texts": [
+        "and can be extended to a maximum of 10 metres. Longer cables falsify the measurement.\n3.4 Connecting the gateway\nThe GW-2 gateway receives the readings by radio and sends them to the customer portal.\nOne gateway supports up to 60 monitors. In buildings, the range is about 80 metres, and\noutdoors up to 600 metres. Metal doors and reinforced concrete reduce the range\nconsiderably.\nConnect the gateway to the network and the power supply. Open \"Settings\", \"Radio\", \"Pair\"\non the monitor, and press the button on the gateway within two minutes. The radio symbol\nstops flashing when the connection is established.\nIf the network connection fails, the gateway stores the readings of all monitors for up to 14\ndays and sends them later. If the gateway itself has no power, the monitors keep the\nreadings in their own memory. No reading is lost in either case, as long as the memory of\nthe monitor is not full.\n4. Recording\n4.1 Recording interval\nThe interval defines how often a reading is stored. The factory setting is ten minutes. A\nshorter interval shows changes in more detail, but it uses more energy and fills the memory\nfaster. For transport, we recommend five minutes, and for storage rooms 15 or 30 minutes.\nThe monitor always measures once per minute in order to recognise alarms, regardless of\nthe interval.\nThe table shows how long a new battery lasts at an ambient temperature of 20 °C, with one\ngateway in range.\nRecording interval\nCL-400\nCL-410\nCL-420\n1 minute\n7 months\n5 months\n4 months\n5 minutes\n16 months\n13 months\n10 months\n10 minutes\n25 months\n21 months\n17 months\n30 minutes\n36 months\n31 months\n26 months\n60 minutes\n41 months\n37 months\n30 months\nIf the housing is permanently below -10 °C, the battery life is reduced by about one third. If\nno gateway is in range, the monitor searches for one every hour, which reduces it by a\nfurther ten percent. Turn off the radio if you do not use a gateway.\n4.2 When the memory is full\nWhen 90 percent of the memory is used, a warning appears. You can choose what happens\nafterwards. In the setting \"Ring\", the oldest readings are overwritten."
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 1,
+      "reason": "The answer says the duration is not specified, while the expected answer says readings are stored for up to 14 days and sent later.",
+      "latency_ms": 117570,
+      "app_cost_usd": "3.4E-7",
+      "judge_cost_usd": "0.00004940",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q07",
+      "type": "single",
+      "question": "What is the minimum password length for an administrator account?",
+      "expected_answer": "18 characters.",
+      "expected_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 3
+        }
+      ],
+      "answer": "The passages do not say what the minimum password length for an administrator account is. [1]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 3
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 2
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 4
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 5
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 7
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 3
+        }
+      ],
+      "cited_texts": [
+        "2.2 Password rules\nPasswords must not contain your name, the name of the company or a year. They must not\nbe used for any other service, and in particular not for private ones. We do not require\nregular changes for personal accounts, because people then tend to choose weaker\npasswords. A password must be changed immediately if there is any suspicion that\nsomebody else knows it.\nType of account\nMinimum length\nChange required\nPersonal account\n14 characters\nOnly after suspicion\nAdministrator account\n18 characters\nEvery 180 days\nService account, used by software\n32 characters, random\nEvery 12 months\nSupplier account for remote access\n16 characters\nEvery 90 days\nTelephone or tablet, code\n8 digits\nOnly after suspicion\nAll employees receive a licence for the password manager. Store passwords there and\nnowhere else. Browsers, spreadsheets and notes on paper are not permitted. The master\npassword is the only one that you have to remember.\n2.3 Second factor\nA second factor is required for every sign-in from outside the company network, and for\nadministrator accounts in all cases. Approved methods are the authenticator app and the\nhardware key. Codes by text message are no longer accepted. If you receive a request to\nconfirm a sign-in that you did not start, reject it and inform the Service Desk immediately.\n2.4 Locked accounts\nAfter eight failed attempts, an account is locked for 30 minutes. The Service Desk can\nunlock it earlier, after it has called you back on the telephone number in the personnel\nsystem. It will never ask for your password. Anyone who asks for it, even in the name of the\nService Desk or the board, is trying to deceive you.\n3. Access rights\n3.1 Principle\nUsers receive only the rights that they need for their current tasks. Rights are requested\nthrough the Service Desk portal, approved by the system owner and recorded. Managers\ncannot approve access for themselves.\n3.2 Changes and departures\nWhen an employee changes to another department, the old rights are removed no later than\nfour weeks after the move. This gives enough time for a proper handover. When somebody\nleaves the company, all accounts are disabled by 18:00 on the last working day."
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 1,
+      "reason": "It fails to provide the stated minimum of 18 characters.",
+      "latency_ms": 123551,
+      "app_cost_usd": "2.2E-7",
+      "judge_cost_usd": "0.00004000",
+      "cost_is_estimate": false
+    },
+    {
+      "id": "q08",
+      "type": "single",
+      "question": "After how many days must video recordings of the entrances be deleted?",
+      "expected_answer": "After 21 days.",
+      "expected_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 6
+        }
+      ],
+      "answer": "Video recordings of the entrances must be deleted after 21 days. [1]",
+      "refused": false,
+      "refusal_correct": true,
+      "retrieved_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 6
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 7
+        },
+        {
+          "file": "product-manual.pdf",
+          "page": 4
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 3
+        },
+        {
+          "file": "security-policy.pdf",
+          "page": 4
+        }
+      ],
+      "cited_pages": [
+        {
+          "file": "security-policy.pdf",
+          "page": 6
+        }
+      ],
+      "cited_texts": [
+        "Tailgating is the most common way for strangers to enter a building. If an unknown person\nwithout a visible badge comes in behind you, speak to them politely, ask whom they are\nvisiting and accompany them to the reception. If you do not feel safe doing this, do not\nconfront the person. Call the reception on extension 4100 instead.\n5.3 Visitors\nVisitors register at the reception, show an identity document and receive a visitor badge that\nis valid for one day. They must be accompanied at all times in the yellow and red zones.\nThe host is responsible for making sure that the badge is returned. Visits to the red zone\nmust be announced to the Security Team two working days in advance.\n5.4 Cameras\nCameras monitor the entrances, the loading bays and the corridor in front of the server\nrooms. There are no cameras in offices, break rooms or changing rooms. Signs at the\nentrances point out the recording. The recordings are only viewed if there is a specific\nreason, in the presence of the Data Protection Officer.\n5.5 Deliveries\nParcels are accepted at the loading bay, not at the reception. Drivers do not enter the\nbuilding. Deliveries for the red zone are opened and checked in a separate room before\nthey are brought inside. Unexpected parcels without a sender are not opened. The Security\nTeam decides what happens to them.\n6. Storing and deleting data\n6.1 Personal data\nPersonal data is processed according to the General Data Protection Regulation (GDPR).\nCollect only what you need, and use it only for the purpose for which it was collected. New\nsystems that process personal data must be entered in the register of processing activities\nbefore they are used. Requests from people who want to know what we have stored about\nthem must be forwarded to the Data Protection Officer within two working days.\n6.2 Retention periods\nData must be deleted when its retention period ends. The periods begin at the end of the\nevent that is named in the table.\nData\nRetention period\nBegins with\nVideo recordings of the entrances\n21 days\nRecording\nEntries recorded by badge readers\n90 days\nEntry\nVisitor register\n6 months\nVisit\nDocuments of unsuccessful applicants\n6 months\nRejection\nLog files of servers\n12 months\nLog entry\nTavrel Instruments  |  Information Security Policy, version 4.1  |  Page 6"
+      ],
+      "retrieval_hit": true,
+      "citation_hit": true,
+      "score": 5,
+      "reason": "The answer correctly states that recordings must be deleted after 21 days.",
+      "latency_ms": 94129,
+      "app_cost_usd": "2.6E-7",
+      "judge_cost_usd": "0.00004110",
+      "cost_is_estimate": false
+    }
+  ]
+}

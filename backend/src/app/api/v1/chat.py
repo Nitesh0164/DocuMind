@@ -42,19 +42,22 @@ async def ask(request: ChatRequest, user: ChatUser, service: ChatServiceDep) -> 
     - `done`: the IDs, if the answer was refused, the cited sources, the cost and the model
     - `error`: like every other error. The answer is incomplete and was not saved.
 
-    `model` chooses who answers. If that model is switched off or does not answer, you get an
-    error (409, 502 or 503). No other model answers in its place.
+    `model` chooses who answers. If that model is switched off, is not offered to you or does
+    not answer, you get an error (409, 502 or 503). No other model answers in its place.
     """
     return EventStream(
-        service.answer(user.id, request.question, request.session_id, request.model),
+        service.answer(user.id, request.question, request.session_id, request.model, user.role),
         names={ChatText: "text", ChatDone: "done"},
     )
 
 
 @router.get("/models", responses=errors(HTTPStatus.UNAUTHORIZED))
 async def list_models(user: CurrentUser, service: ChatServiceDep) -> ChatModelsResponse:
-    """Return the models you can choose for an answer, the default first."""
-    return ChatModelsResponse(items=service.models())
+    """Return the models you can choose for an answer, the default first.
+
+    A model with `experimental: true` has not passed the quality gate. Only admins get it.
+    """
+    return ChatModelsResponse(items=service.models(user.role))
 
 
 def keep_private(response: Response) -> None:

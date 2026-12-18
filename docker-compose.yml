@@ -30,6 +30,8 @@ x-backend: &backend
     # The fine-tuned model in the service "llama". Off unless .env switches it on, and then
     # start that service too: `docker compose --profile local up -d`.
     LOCAL_MODEL_ENABLED: ${LOCAL_MODEL_ENABLED:-false}
+    # For developers: admins can choose the model although it has not passed the gate.
+    LOCAL_MODEL_EXPERIMENTAL: ${LOCAL_MODEL_EXPERIMENTAL:-false}
     LOCAL_MODEL_URL: http://llama:8080
     LOCAL_MODEL_NAME: ${LOCAL_MODEL_NAME:-documind-qwen2.5-1.5b-q8_0}
     LOCAL_MODEL_TIMEOUT_SECONDS: ${LOCAL_MODEL_TIMEOUT_SECONDS:-120}

@@ -52,6 +52,24 @@ export interface ChatSource {
   end_seconds: number | null
 }
 
+/** What the user can choose for an answer. "local" runs on the server's own machine. */
+export type ModelChoice = 'default' | 'local'
+
+export interface ChatModel {
+  id: ModelChoice
+  /** The name of the model, for example "gpt-6-luna". */
+  name: string
+  /** True if it runs on the server's own machine and costs nothing. */
+  local: boolean
+  /** True if it has not passed the quality check. The server offers it to developers only. */
+  experimental?: boolean
+}
+
+/** The default is the first one. */
+export interface ChatModelList {
+  items: ChatModel[]
+}
+
 /** The end of an answer, which is now complete and saved. */
 export interface ChatDone {
   session_id: string
@@ -62,6 +80,8 @@ export interface ChatDone {
   /** As text, because a JSON number can lose digits. null if it could not be read. */
   cost_usd: string | null
   cost_is_estimate: boolean
+  /** The model that wrote the answer. Missing from servers before Phase 7.3. */
+  model?: string | null
 }
 
 /** A list that comes in pages. `next_cursor` leads to the next one. null on the last one. */
@@ -88,6 +108,8 @@ export interface SavedMessage {
   content: string
   sources: ChatSource[]
   refused: boolean
+  /** The model that wrote an answer. null for questions. */
+  model?: string | null
   created_at: string
 }
 

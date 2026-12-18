@@ -92,6 +92,9 @@ class Settings(BaseSettings):
     # The fine-tuned model on this computer, in llama-server. Off: users can only choose it
     # after it has passed the quality gate of the evals. OpenAI stays the default either way.
     local_model_enabled: bool = False
+    # For developers, while the model has not passed the gate: only admins can choose it, and
+    # it is marked as experimental. It changes nothing for other users and nothing at the gate.
+    local_model_experimental: bool = False
     # Like Chroma, llama-server has no login and must never be reachable from outside.
     local_model_url: HttpUrl = HttpUrl("http://127.0.0.1:8081")
     # The name in usage rows and next to an answer. llama-server itself ignores it.

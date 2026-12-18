@@ -1,8 +1,15 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { logOut, startSession } from '@/api/session'
-import type { ChatDone } from '@/api/types'
-import { openApp, tokensFor, workingBackend } from '@/test/app'
+import type { ChatDone, ChatModel } from '@/api/types'
+import {
+  DEFAULT_MODEL,
+  EXPERIMENTAL_MODEL,
+  LOCAL_MODEL,
+  openApp,
+  tokensFor,
+  workingBackend,
+} from '@/test/app'
 import { apiError, fakeApi, json, type FakeRequest } from '@/test/fakeApi'
 
 const DONE: ChatDone = {
@@ -86,7 +93,11 @@ describe('an answer', () => {
     await user.type(await input(), '  How many days?  {Enter}')
     expect(await screen.findByText('Searching your documents…')).toBeVisible()
     expect(await input()).toHaveValue('')
-    expect(chatsIn(requests)[0]?.body).toEqual({ question: 'How many days?', session_id: null })
+    expect(chatsIn(requests)[0]?.body).toEqual({
+      question: 'How many days?',
+      session_id: null,
+      model: 'default',
+    })
 
     answer.write('You get **30')
     expect(await screen.findByText('You get **30')).toBeVisible()
@@ -295,6 +306,99 @@ describe('an answer', () => {
     const user = openApp('/')
     await user.type(await input(), 'Why?{Enter}')
     expect(await screen.findByText('Cost not available')).toBeVisible()
+  })
+})
+
+describe('the model', () => {
+  /** A server on which the local model is switched on. */
+  function backendWithLocal(
+    onChat: (request: FakeRequest) => Response | Promise<Response>,
+    local: ChatModel = LOCAL_MODEL,
+  ) {
+    return fakeApi((sent) => {
+      if (sent.path === '/chat/models') return json(200, { items: [DEFAULT_MODEL, local] })
+      return sent.path === '/chat' ? onChat(sent) : workingBackend(sent)
+    })
+  }
+  const picker = () => screen.findByRole('combobox', { name: 'Model' })
+
+  it('cannot be chosen if the server offers only one', async () => {
+    const requests = backendWith(() => answerWith('Yes.', { model: 'gpt-6-luna' }))
+    const user = openApp('/')
+
+    await user.type(await input(), 'Why?{Enter}')
+
+    await screen.findByText(COMPLETE)
+    expect(screen.queryByRole('combobox')).not.toBeInTheDocument()
+    expect(chatsIn(requests)[0]?.body).toMatchObject({ model: 'default' })
+    expect(screen.getByText('gpt-6-luna')).toBeVisible() // who wrote the answer
+  })
+
+  it('is the default until the user chooses the local one, which the answer then names', async () => {
+    const requests = backendWithLocal(() =>
+      answerWith('Yes [1].', { model: LOCAL_MODEL.name, cost_usd: '0.00000200' }),
+    )
+    const user = openApp('/')
+
+    expect(await picker()).toHaveValue('default')
+    await user.selectOptions(await picker(), 'documind-qwen (on this server, free, slower)')
+    await user.type(await input(), 'Why?{Enter}')
+
+    await screen.findByText(COMPLETE)
+    expect(chatsIn(requests)[0]?.body).toMatchObject({ model: 'local' })
+    expect(within(conversation()).getByText('documind-qwen')).toBeVisible()
+    expect(screen.getByText('$0.000002')).toBeVisible() // the search still costs a little
+    expect(await picker()).toHaveValue('local') // stays for the next question
+  })
+
+  it('warns a developer who chooses an experimental one, and never chooses it by itself', async () => {
+    const requests = backendWithLocal(
+      () => answerWith('Yes [1].', { model: EXPERIMENTAL_MODEL.name }),
+      EXPERIMENTAL_MODEL,
+    )
+    const user = openApp('/')
+    const warning = /^Experimental, for developers: this model has not passed the quality check/
+
+    expect(await picker()).toHaveValue('default')
+    expect(screen.queryByText(warning)).not.toBeInTheDocument()
+    await user.selectOptions(await picker(), 'documind-qwen (experimental)')
+
+    expect(screen.getByText(warning)).toBeVisible()
+    expect(await picker()).toHaveAccessibleDescription(warning)
+    await user.type(await input(), 'Why?{Enter}')
+    await screen.findByText(COMPLETE)
+    expect(chatsIn(requests)[0]?.body).toMatchObject({ model: 'local' })
+
+    await user.selectOptions(await picker(), 'default')
+    expect(screen.queryByText(warning)).not.toBeInTheDocument()
+  })
+
+  it('never asks another model if the local one fails', async () => {
+    const requests = backendWithLocal(() =>
+      apiError(503, 'llm_unavailable', 'The local model is busy. Please try again in a moment.'),
+    )
+    const user = openApp('/')
+
+    await user.selectOptions(await picker(), 'local')
+    await user.type(await input(), 'Why?{Enter}')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('The local model is busy.')
+    expect(chatsIn(requests)).toHaveLength(1)
+    expect(chatsIn(requests)[0]?.body).toMatchObject({ model: 'local' })
+  })
+
+  it('stays the default if the list of models cannot be read', async () => {
+    const requests = fakeApi((sent) => {
+      if (sent.path === '/chat/models') return apiError(404, 'not_found')
+      return sent.path === '/chat' ? answerWith('Yes.') : workingBackend(sent)
+    })
+    const user = openApp('/')
+
+    await user.type(await input(), 'Why?{Enter}')
+
+    await screen.findByText(COMPLETE)
+    expect(screen.queryByRole('combobox')).not.toBeInTheDocument()
+    expect(chatsIn(requests)[0]?.body).toMatchObject({ model: 'default' })
   })
 })
 
