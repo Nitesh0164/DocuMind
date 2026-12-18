@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Callable
 
 import httpx2
 import pytest
@@ -15,10 +16,21 @@ from app.llm.base import (
     LLMProvider,
     LLMUnavailableError,
     TokenUsage,
+    ToolCall,
 )
 from app.llm.openai_provider import OpenAIProvider, create_openai_client
 from tests.conftest import ReadLogs
-from tests.llm_fakes import ANSWER, API_KEY, PROMPT, FakeOpenAI, Reply, answer, error
+from tests.llm_fakes import (
+    ANSWER,
+    API_KEY,
+    PROMPT,
+    SEARCH_TOOL,
+    FakeOpenAI,
+    Reply,
+    answer,
+    error,
+    tool_call_answer,
+)
 
 MESSAGES = [
     ChatMessage("system", "Be brief."),
@@ -203,3 +215,108 @@ def test_private_text_is_not_in_repr() -> None:
     message = ChatMessage("user", PROMPT, (ImageInput(b"private pixels", 1, 1),))
     assert PROMPT not in repr(message)
     assert "pixels" not in repr(message)
+
+
+# --- Tools (Phase 8). test_request_fits_the_model proves that nothing changes without them.
+
+
+async def test_tools_are_described_to_the_model_and_it_may_ask_for_one_at_a_time() -> None:
+    openai = FakeOpenAI(answer())
+
+    result = await openai.provider().complete(MESSAGES, max_output_tokens=50, tools=[SEARCH_TOOL])
+
+    [request] = openai.requests
+    assert request["tools"] == [
+        {
+            "type": "function",
+            "function": {
+                "name": "search_documents",
+                "description": SEARCH_TOOL.description,
+                "parameters": SEARCH_TOOL.parameters,
+            },
+        }
+    ]
+    assert request["parallel_tool_calls"] is False
+    assert "tool_choice" not in request  # the model decides if it needs a tool
+    assert request["reasoning_effort"] == "none"  # Luna can only call tools without reasoning
+    assert (result.text, result.tool_calls) == (ANSWER, ())  # it may also just answer
+
+
+async def test_what_the_model_asks_for_is_returned_and_nothing_is_run() -> None:
+    openai = FakeOpenAI(tool_call_answer(("search_documents", '{"query": "notice period"}')))
+
+    result = await openai.provider().complete(MESSAGES, max_output_tokens=50, tools=[SEARCH_TOOL])
+
+    assert result.tool_calls == (
+        ToolCall("call_1", "search_documents", '{"query": "notice period"}'),
+    )
+    assert (result.text, result.finish_reason) == ("", "tool_calls")
+    assert result.usage.input_tokens == 2000  # a request for a tool is paid like an answer
+    assert len(openai.requests) == 1
+
+
+async def test_arguments_are_passed_on_as_the_model_wrote_them_even_if_they_are_broken() -> None:
+    """The provider does not judge them. The agent must check them before it runs a tool."""
+    openai = FakeOpenAI(tool_call_answer(("delete_everything", '{"query": '), ("b", "{}")))
+
+    result = await openai.provider().complete(MESSAGES, max_output_tokens=50, tools=[SEARCH_TOOL])
+
+    assert [(call.id, call.name, call.arguments) for call in result.tool_calls] == [
+        ("call_1", "delete_everything", '{"query": '),
+        ("call_2", "b", "{}"),
+    ]
+
+
+async def test_call_of_a_kind_that_we_never_offer_is_left_out() -> None:
+    openai = FakeOpenAI(tool_call_answer(("shell", "rm -rf /"), kind="custom"))
+
+    result = await openai.provider().complete(MESSAGES, max_output_tokens=50, tools=[SEARCH_TOOL])
+
+    assert result.tool_calls == ()
+
+
+async def test_earlier_call_and_its_result_are_sent_back_in_the_format_of_openai() -> None:
+    openai = FakeOpenAI(answer())
+    call = ToolCall("call_1", "search_documents", '{"query": "notice"}')
+    messages = [
+        ChatMessage("user", "How long is the notice period?"),
+        ChatMessage("assistant", "", tool_calls=(call,)),
+        ChatMessage("tool", '{"passages": []}', tool_call_id="call_1"),
+    ]
+
+    await openai.provider().complete(messages, max_output_tokens=50, tools=[SEARCH_TOOL])
+
+    assert openai.requests[0]["messages"][1:] == [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "search_documents", "arguments": '{"query": "notice"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": '{"passages": []}'},
+    ]
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    [
+        lambda: ChatMessage("tool", "result"),  # a result must say which call it answers
+        lambda: ChatMessage("user", "Hello", tool_call_id="call_1"),
+        lambda: ChatMessage("user", "Hello", tool_calls=(ToolCall("call_1", "a", "{}"),)),
+    ],
+)
+def test_message_with_a_wrong_combination_of_fields_is_refused(wrong: Callable[[], object]) -> None:
+    with pytest.raises(ValueError, match="role"):
+        wrong()
+
+
+def test_arguments_of_a_call_are_not_in_repr() -> None:
+    call = ToolCall("call_1", "search_documents", '{"query": "private words"}')
+
+    assert "private words" not in repr(call)
+    assert "private words" not in repr(ChatMessage("assistant", "", tool_calls=(call,)))

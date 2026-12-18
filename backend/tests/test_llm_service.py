@@ -23,7 +23,17 @@ from app.llm.tracing import LLMTracer, create_langfuse_client
 from app.services.cost_guard import CostGuard, DailyLimitError
 from app.services.llm import LLMService
 from tests.conftest import ReadLogs
-from tests.llm_fakes import ANSWER, API_KEY, PROMPT, FakeOpenAI, Reply, answer, error
+from tests.llm_fakes import (
+    ANSWER,
+    API_KEY,
+    PROMPT,
+    SEARCH_TOOL,
+    FakeOpenAI,
+    Reply,
+    answer,
+    error,
+    tool_call_answer,
+)
 
 MESSAGES = [ChatMessage("user", PROMPT)]
 USER_ID = uuid4()
@@ -98,6 +108,63 @@ async def test_call_is_reserved_then_settled_with_the_real_cost(guard: FakeGuard
     assert guard.steps == ["reserve", "settle"]
     assert guard.reserved == HIGHEST.times(3)  # one for each attempt
     assert guard.settled == (Charge(2000, 100, Decimal("0.00017")), False)
+
+
+async def test_call_with_tools_reserves_them_too_and_returns_what_the_model_asks_for(
+    guard: FakeGuard,
+) -> None:
+    openai = FakeOpenAI(tool_call_answer(("search_documents", '{"query": "notice"}')))
+    service = make_service(openai, guard)
+    estimate = service.estimate(MESSAGES, 1000, [SEARCH_TOOL])
+
+    result = await service.complete(
+        MESSAGES, operation="agent", user_id=USER_ID, tools=[SEARCH_TOOL]
+    )
+
+    assert [call.name for call in result.tool_calls] == ["search_documents"]
+    assert openai.requests[0]["tools"][0]["function"]["name"] == "search_documents"
+    highest = charge_for(PRICES["gpt-6-luna"], highest_usage(MESSAGES, 1000, tools=[SEARCH_TOOL]))
+    assert guard.reserved == highest.times(3)
+    assert guard.reserved.cost > HIGHEST.times(3).cost  # more than without the tool
+    # The agent can know before a call what it will reserve, and stop in time.
+    assert estimate.reserved == guard.reserved.cost
+    assert estimate.expected < estimate.reserved
+    assert guard.steps == ["reserve", "settle"]
+    assert guard.settled == (Charge(2000, 100, Decimal("0.00017")), False)
+
+
+async def test_names_of_asked_tools_are_in_log_and_trace_but_never_their_arguments(
+    guard: FakeGuard, read_logs: ReadLogs
+) -> None:
+    langfuse = FakeLangfuse()
+    tracer = LLMTracer(langfuse.client, capture_content=False)
+    openai = FakeOpenAI(tool_call_answer(("search_documents", '{"query": "private words"}')))
+
+    await make_service(openai, guard, tracer).complete(
+        MESSAGES, operation="agent", user_id=USER_ID, tools=[SEARCH_TOOL]
+    )
+
+    lines = read_logs()
+    (line,) = [line for line in lines if line["event"] == "llm_call_finished"]
+    assert line["tools_asked"] == ["search_documents"]
+    trace = str(langfuse.read_one())
+    assert "search_documents" in trace
+    assert "private words" not in trace
+    assert "private words" not in str(lines)
+
+
+async def test_call_without_tools_asks_for_none(guard: FakeGuard, read_logs: ReadLogs) -> None:
+    """The normal chat, the judge and the descriptions of images must stay as they were."""
+    openai = FakeOpenAI(answer())
+
+    result = await make_service(openai, guard).complete(MESSAGES, operation="chat", user_id=None)
+
+    assert "tools" not in openai.requests[0]
+    assert "parallel_tool_calls" not in openai.requests[0]
+    assert result.tool_calls == ()
+    assert guard.reserved == HIGHEST.times(3)  # the reservation is the one from before Phase 8
+    (line,) = [line for line in read_logs() if line["event"] == "llm_call_finished"]
+    assert line["tools_asked"] == []
 
 
 async def test_output_is_limited_by_default(guard: FakeGuard) -> None:

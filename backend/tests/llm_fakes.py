@@ -11,11 +11,23 @@ from openai import AsyncOpenAI
 from tenacity import wait_none
 
 from app.core.config import OpenAIModel
+from app.llm.base import ToolSpec
 from app.llm.openai_embeddings import DIMENSIONS, OpenAIEmbeddings
 from app.llm.openai_provider import OpenAIProvider
 from app.llm.openai_transcription import OpenAITranscription
 
 API_KEY = "sk-fake-key-1234"
+# A tool as the agent will offer it. Nothing in these tests runs it.
+SEARCH_TOOL = ToolSpec(
+    name="search_documents",
+    description="Find passages in the documents of the user.",
+    parameters={
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+        "additionalProperties": False,
+    },
+)
 PROMPT = "private prompt text"
 ANSWER = "private answer text"
 
@@ -44,6 +56,22 @@ def answer(**changes: object) -> httpx2.Response:
         },
     }
     return httpx2.Response(200, json=body | changes)
+
+
+def tool_call_answer(*calls: tuple[str, str], kind: str = "function") -> httpx2.Response:
+    """The model asks for tools instead of answering. Each call is (name, arguments).
+
+    The tokens are the ones of answer(). The IDs are call_1, call_2 and so on.
+    """
+    message = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {"id": f"call_{number}", "type": kind, kind: {"name": name, "arguments": arguments}}
+            for number, (name, arguments) in enumerate(calls, start=1)
+        ],
+    }
+    return answer(choices=[{"index": 0, "finish_reason": "tool_calls", "message": message}])
 
 
 def error(status: int, code: str | None = None) -> httpx2.Response:

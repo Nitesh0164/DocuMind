@@ -25,6 +25,7 @@ from app.llm.base import (
     Price,
     StreamFinished,
     StreamStarted,
+    ToolSpec,
 )
 from app.llm.openai_provider import ChatCompletionsProvider, _to_openai
 
@@ -100,8 +101,15 @@ class LocalProvider(ChatCompletionsProvider):
             self._places.release()
 
     async def complete(
-        self, messages: Sequence[ChatMessage], *, max_output_tokens: int
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        max_output_tokens: int,
+        tools: Sequence[ToolSpec] = (),
     ) -> LLMResult:
+        if tools:
+            # It was never trained or tested with tools. Refused before anything is sent.
+            raise LLMError("The local model cannot use tools.", uncertain_attempts=0)
         async with self._place():
             return await super().complete(messages, max_output_tokens=max_output_tokens)
 
@@ -116,8 +124,9 @@ class LocalProvider(ChatCompletionsProvider):
                     yield event
 
     async def _ask_once(
-        self, messages: Sequence[ChatMessage], max_output_tokens: int
+        self, messages: Sequence[ChatMessage], max_output_tokens: int, tools: Sequence[ToolSpec]
     ) -> ChatCompletion:
+        # `tools` is always empty here: complete() refuses them.
         return await self._client.chat.completions.create(
             model=self._model,
             messages=[_to_openai(message) for message in messages],

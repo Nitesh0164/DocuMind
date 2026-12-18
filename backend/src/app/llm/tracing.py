@@ -50,7 +50,11 @@ class LLMTrace:
         usage = result.usage
         self._end(
             output=result.text if self._capture_content else None,
-            metadata={"finish_reason": result.finish_reason},
+            metadata={
+                "finish_reason": result.finish_reason,
+                # Only the names. The arguments can hold private text.
+                "tools_asked": [call.name for call in result.tool_calls],
+            },
             # Langfuse adds these up, so each token may be in only one group.
             usage_details={
                 "input": usage.input_tokens - usage.cached_tokens - usage.cache_write_tokens,

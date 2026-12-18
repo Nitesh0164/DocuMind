@@ -23,6 +23,9 @@ from openai.types.chat import (
     ChatCompletionChunk,
     ChatCompletionContentPartImageParam,
     ChatCompletionContentPartParam,
+    ChatCompletionFunctionToolParam,
+    ChatCompletionMessageFunctionToolCall,
+    ChatCompletionMessageFunctionToolCallParam,
     ChatCompletionMessageParam,
 )
 from openai.types.shared import ReasoningEffort
@@ -47,6 +50,8 @@ from app.llm.base import (
     StreamFinished,
     StreamStarted,
     TokenUsage,
+    ToolCall,
+    ToolSpec,
 )
 from app.llm.pricing import EXPECTED_IMAGE_TOKENS, HIGHEST_IMAGE_TOKENS, PRICES
 
@@ -172,6 +177,25 @@ def _to_image_part(image: ImageInput) -> ChatCompletionContentPartImageParam:
     }
 
 
+def _to_tool(tool: ToolSpec) -> ChatCompletionFunctionToolParam:
+    return {
+        "type": "function",
+        "function": {
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": dict(tool.parameters),
+        },
+    }
+
+
+def _to_tool_call(call: ToolCall) -> ChatCompletionMessageFunctionToolCallParam:
+    return {
+        "id": call.id,
+        "type": "function",
+        "function": {"name": call.name, "arguments": call.arguments},
+    }
+
+
 def _to_openai(message: ChatMessage) -> ChatCompletionMessageParam:
     # Written out per role, because the SDK has a separate type for each.
     match message.role:
@@ -185,8 +209,21 @@ def _to_openai(message: ChatMessage) -> ChatCompletionMessageParam:
             return {"role": "user", "content": parts}
         case "user":
             return {"role": "user", "content": message.content}
+        case "assistant" if message.tool_calls:
+            # The model must see its own earlier calls, or it cannot place their results.
+            return {
+                "role": "assistant",
+                "content": message.content or None,  # it often writes no text with a call
+                "tool_calls": [_to_tool_call(call) for call in message.tool_calls],
+            }
         case "assistant":
             return {"role": "assistant", "content": message.content}
+        case "tool":
+            return {
+                "role": "tool",
+                "tool_call_id": message.tool_call_id or "",  # ChatMessage has checked it
+                "content": message.content,
+            }
 
 
 def _to_usage(usage: CompletionUsage) -> TokenUsage:
@@ -215,11 +252,18 @@ def _to_result(completion: ChatCompletion, uncertain_attempts: int) -> LLMResult
         )
     choice = completion.choices[0]
     return LLMResult(
-        # A refusal comes in its own field. Text can also be missing if the limit was hit.
+        # A refusal comes in its own field. Text can also be missing if the limit was hit,
+        # or if the model asks for a tool.
         text=choice.message.content or choice.message.refusal or "",
         usage=_to_usage(completion.usage),
         finish_reason=choice.finish_reason,
         uncertain_attempts=uncertain_attempts,
+        # Only calls of functions: that is the only kind of tool that we offer.
+        tool_calls=tuple(
+            ToolCall(call.id, call.function.name, call.function.arguments)
+            for call in choice.message.tool_calls or []
+            if isinstance(call, ChatCompletionMessageFunctionToolCall)
+        ),
     )
 
 
@@ -256,7 +300,7 @@ class ChatCompletionsProvider:
         return self._attempts
 
     async def _ask_once(
-        self, messages: Sequence[ChatMessage], max_output_tokens: int
+        self, messages: Sequence[ChatMessage], max_output_tokens: int, tools: Sequence[ToolSpec]
     ) -> ChatCompletion:
         raise NotImplementedError
 
@@ -266,10 +310,14 @@ class ChatCompletionsProvider:
         raise NotImplementedError
 
     async def complete(
-        self, messages: Sequence[ChatMessage], *, max_output_tokens: int
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        max_output_tokens: int,
+        tools: Sequence[ToolSpec] = (),
     ) -> LLMResult:
         completion, uncertain_attempts = await ask_with_retries(
-            lambda: self._ask_once(messages, max_output_tokens),
+            lambda: self._ask_once(messages, max_output_tokens, tools),
             model=self._model,
             attempt_timeout=self._attempt_timeout,
             wait=self._wait,
@@ -367,13 +415,18 @@ class OpenAIProvider(ChatCompletionsProvider):
         return EXPECTED_IMAGE_TOKENS[self._openai_model](image)
 
     async def _ask_once(
-        self, messages: Sequence[ChatMessage], max_output_tokens: int
+        self, messages: Sequence[ChatMessage], max_output_tokens: int, tools: Sequence[ToolSpec]
     ) -> ChatCompletion:
         return await self._client.chat.completions.create(
             model=self._openai_model,
             messages=[_to_openai(message) for message in messages],
             max_completion_tokens=max_output_tokens,
             reasoning_effort=_REASONING[self._openai_model],
+            # Without tools, both are left out: the request is the same as before Phase 8.
+            tools=[_to_tool(tool) for tool in tools] if tools else omit,
+            # At most one call per answer. So one step of the agent is one tool, and the
+            # limits on steps and cost are easy to check.
+            parallel_tool_calls=False if tools else omit,
         )
 
     async def _start_stream(

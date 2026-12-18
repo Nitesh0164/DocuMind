@@ -27,7 +27,16 @@ from app.llm.base import (
 from app.llm.local_provider import MAX_OUTPUT_TOKENS, LocalProvider, create_local_client
 from app.llm.prompts import Prompt
 from app.services.llm import LLMService
-from tests.llm_fakes import ANSWER, PROMPT, FakeOpenAI, Reply, StreamedAnswer, answer, error
+from tests.llm_fakes import (
+    ANSWER,
+    PROMPT,
+    SEARCH_TOOL,
+    FakeOpenAI,
+    Reply,
+    StreamedAnswer,
+    answer,
+    error,
+)
 from tests.test_llm_service import NO_TRACING, FakeGuard
 
 MODEL = "documind-test"
@@ -87,6 +96,17 @@ def test_images_are_refused() -> None:
     for count in (provider.highest_image_tokens, provider.expected_image_tokens):
         with pytest.raises(LLMError):
             count(ImageInput(b"pixels", 64, 48))
+
+
+async def test_tools_are_refused_before_anything_is_sent() -> None:
+    """The model was never trained or tested with tools. The agent uses the default model."""
+    llama = FakeOpenAI()
+
+    with pytest.raises(LLMError, match="cannot use tools") as refused:
+        await local(llama).complete(MESSAGES, max_output_tokens=50, tools=[SEARCH_TOOL])
+
+    assert refused.value.uncertain_attempts == 0  # so the cost guard keeps nothing reserved
+    assert llama.requests == []
 
 
 @pytest.mark.parametrize(

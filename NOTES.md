@@ -3780,3 +3780,97 @@ llama-server the Q4_K_M file and name. All six containers were healthy.
 - **`User(id=...)` in a test has the role `None`.** The default is set when the row is inserted. The
   service treats `None` like a normal user, so a missing role can never open the experiment.
 - **`curl` in PowerShell is not curl.** It is another command with other options. `curl.exe` is the real one.
+
+## 2026-12-18 — Phase 8.1a: Tool calling in the LLM layer
+
+**Built:** The LLM layer can now offer tools to the model and return what the model asks for. Nothing runs
+a tool yet: that is the agent loop of step 8.1c. A call without tools sends exactly the same request as
+before, so the normal chat, the judge and the image descriptions are unchanged.
+
+**Files:**
+- Changed: `backend/src/app/llm/base.py`, `llm/openai_provider.py`, `llm/local_provider.py`,
+  `llm/pricing.py`, `llm/tracing.py`, `services/llm.py`.
+- Tests: `tests/llm_fakes.py`, `test_openai_provider.py`, `test_local_provider.py`, `test_llm_pricing.py`,
+  `test_llm_service.py`.
+
+**How it works:**
+1. `ToolSpec` describes a tool: a name, a description and a JSON Schema of its arguments. We send these
+   with the request, and the model reads them like a part of the prompt.
+2. The model then either answers with text, or it answers with a `ToolCall`: an ID, the name of a tool and
+   the arguments as JSON text. The model runs nothing. It only asks.
+3. `LLMResult.tool_calls` holds these requests. `OpenAIProvider` copies them as the model wrote them, also
+   if the name is unknown or the JSON is broken. Checking them is the job of the agent.
+4. To go on, the caller sends two more messages: the assistant message with its `tool_calls`, and a message
+   with the role `tool`, the same ID and the result. `ChatMessage` got the fields for both.
+5. `parallel_tool_calls=False` tells the model to ask for one tool at a time.
+6. `highest_usage` now also counts the bytes of the tool descriptions and of earlier calls. So the cost
+   guard reserves money for them too.
+7. `LLMService.complete(..., tools=...)` is the same call as before, with the same reservation, cost row,
+   retries and trace. `LLMService.estimate(..., tools)` says beforehand what that call will reserve.
+8. `LocalProvider` refuses tools before it sends anything.
+
+**Key concepts:**
+- **Function calling (tool calling):** the model gets a list of functions it may ask for. Its answer can be
+  "call this function with these arguments". Our code decides if it does that, and sends the result back.
+- **The model never executes anything:** a tool call is only text from a model. It can name a tool that
+  does not exist, or give arguments that are wrong or harmful. It must be checked like input from a user.
+- **JSON Schema:** a standard way to describe the shape of JSON: which fields, which types, which are
+  required. The model uses it to write arguments that fit.
+- **Tool descriptions cost input tokens:** they are sent again with every call of a run. Five calls pay
+  for them five times.
+- **Upper bound for a reservation:** a token is at least one byte, so the bytes of all text that we send
+  are never fewer than its tokens. That keeps the reservation above the bill.
+- **Backward compatibility by omission:** without tools, the two new request fields are left out
+  completely. A test compares the whole request, so an accident would be seen.
+
+**Decisions:**
+- **Tools go through the existing `complete()`, with one new argument.** Rejected: a second method only
+  for the agent. It would need its own copy of the reservation, the settlement and the trace, and the
+  copies would drift apart.
+- **One tool per answer of the model.** Rejected: parallel calls. With one call, a step of the agent is
+  one tool, and the limits on steps and on cost are easy to count and to test.
+- **No `strict` mode for the schemas.** We could not test without a paid call if Luna accepts it. Our own
+  check of the arguments is needed in both cases, because a model can still ask for a wrong tool.
+- **Streaming stays without tools.** The agent will use `complete()` for every step (approved decision 1).
+- **Only the names of asked tools go into logs and traces.** The arguments can quote private documents.
+
+**Commands:**
+```
+cd backend
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+uv run pytest tests/test_openai_provider.py tests/test_local_provider.py tests/test_llm_pricing.py tests/test_llm_service.py
+uv run pytest
+uv run pytest -m integration tests/integration/test_chat.py tests/integration/test_cost_guard.py tests/integration/test_retrieval.py
+```
+
+**Verified:** ruff, ruff format and mypy (162 files) are clean. The unit suite passed: 1,127 tests, 2
+skipped (15 are new). The 51 integration tests for chat, the cost guard and the search passed; the other
+integration tests were not run. No frontend file changed, so the frontend checks were not run. No call to
+OpenAI or Tavily was made, and llama-server was not started.
+
+**Not verified:** that the real gpt-6-luna accepts this request and returns tool calls in this form. The
+tests use a fake server with the format of the installed SDK (openai 3.70.0). Also not verified: that
+"bytes of the JSON description" is really above the tokens that OpenAI counts for a tool. The first real
+run in step 8.1g will show both, and the log line `llm_tokens_underestimated` reports the second.
+
+**Interview Q&A:**
+1. *How does function calling work?* I send the model a list of tools with JSON Schemas. It answers with
+   text, or with the name of a tool and arguments. My code checks and runs the tool and sends the result
+   back as a message with the role `tool`. Then the model goes on. The model never runs code itself.
+2. *Why do you not trust the arguments of a tool call?* They are output of a model, and the model has read
+   documents that anybody could have written. A hidden command in a document can make it ask for
+   something else. So the name must be on my list and the arguments must pass my own validation.
+3. *How did you add tools without risking the existing chat?* The new argument has an empty default, and
+   with it the request has no new field. An old test compares the complete request, and a new one checks
+   that the reservation is the same as before.
+
+**Gotchas:**
+- **The SDK has two kinds of tool calls now: function and custom.** `tool_calls` is a union of both. We
+  only offer functions, so calls of the other kind are left out, and mypy needs `isinstance` for that.
+- **`content` of an assistant message with a tool call is `null`, not `""`.** The model often writes no
+  text with a call, and the API expects null then.
+- **One expected number in a new test was wrong, not the code.** I had added 191 up to 195 by hand.
+
+**Open for step 8.1c:** the approved limits do not fit together yet. The cost ceiling of a run is $0.01
+"including reservations", but a call with 32 KB of context reserves about $0.0135 for its three attempts.
+The loop needs a smaller context limit, fewer attempts for agent calls, or both.
