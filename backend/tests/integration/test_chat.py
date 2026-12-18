@@ -19,19 +19,26 @@ from structlog.contextvars import bound_contextvars, get_contextvars
 
 from app.api.dependencies import get_chat_service
 from app.llm.base import LLMUnavailableError
+from app.llm.local_provider import LocalProvider
 from app.llm.tracing import LLMTracer
 from app.main import create_app
 from app.models import ChatSession, Message, MessageRole, UsageLog, User, UserRole
 from app.repositories.usage import UsageRepository
-from app.schemas.chat import ChatDone, ChatText
-from app.services.chat import REFUSAL, ChatNotFoundError, ChatService, mark_costs
+from app.schemas.chat import ChatDone, ChatModel, ChatText, ModelChoice
+from app.services.chat import (
+    REFUSAL,
+    ChatNotFoundError,
+    ChatService,
+    ModelNotAvailableError,
+    mark_costs,
+)
 from app.services.cost_guard import CostGuard, DailyLimitError
 from app.services.llm import LLMService
 from app.services.retrieval import Passage, RetrievalService
 from tests.conftest import ReadLogs
 from tests.integration.conftest import Sessions
 from tests.integration.test_documents import login
-from tests.llm_fakes import FakeOpenAI, StreamedAnswer
+from tests.llm_fakes import FakeOpenAI, StreamedAnswer, error
 
 pytestmark = pytest.mark.integration
 
@@ -40,6 +47,7 @@ PASSAGES = [
     Passage(uuid4(), uuid4(), "dogs.pdf", 7, "Dogs need walks."),
 ]
 REAL_COST = Decimal("0.00017")  # of the fake answer, see test_llm_service.py
+LOCAL_MODEL = "documind-test"
 
 
 class FakeRetrieval(RetrievalService):
@@ -57,13 +65,19 @@ class Setup:
         self.sessions = sessions
         self.retrieval = FakeRetrieval(PASSAGES)
 
-    def service(self, openai: FakeOpenAI, limit: Decimal = Decimal(1)) -> ChatService:
-        llm = LLMService(
-            openai.provider(),
-            LLMTracer(None, capture_content=False),
-            CostGuard(self.sessions, limit),
+    def service(
+        self, openai: FakeOpenAI, limit: Decimal = Decimal(1), llama: FakeOpenAI | None = None
+    ) -> ChatService:
+        """`llama` is the fake llama-server. Without it, the local model is switched off."""
+        tracer = LLMTracer(None, capture_content=False)
+        guard = CostGuard(self.sessions, limit)
+        local = None
+        if llama is not None:
+            provider = LocalProvider(llama.client, LOCAL_MODEL, timeout=5, max_concurrent=1)
+            local = LLMService(provider, tracer, guard)
+        return ChatService(
+            self.sessions, self.retrieval, LLMService(openai.provider(), tracer, guard), local
         )
-        return ChatService(self.sessions, self.retrieval, llm)
 
     async def add_user(self, email: str) -> UUID:
         async with self.sessions() as session:
@@ -96,11 +110,15 @@ async def user(setup: Setup) -> UUID:
 
 
 async def ask(
-    service: ChatService, user: UUID, question: str = "Why?", session_id: UUID | None = None
+    service: ChatService,
+    user: UUID,
+    question: str = "Why?",
+    session_id: UUID | None = None,
+    model: ModelChoice = "default",
 ) -> tuple[str, ChatDone]:
     text = ""
     done = None
-    async with aclosing(service.answer(user, question, session_id)) as events:
+    async with aclosing(service.answer(user, question, session_id, model)) as events:
         async for event in events:
             match event:
                 case ChatText():
@@ -153,6 +171,87 @@ async def test_new_conversation_then_a_second_question(setup: Setup, user: UUID)
     assert [m.model for m in saved[:2]] == [None, "gpt-6-luna"]
     # Each question stands alone: the first one is not sent again.
     assert "How  long" not in str(openai.requests[1])
+
+
+async def test_local_model_answers_for_free_and_openai_is_not_asked(
+    setup: Setup, user: UUID
+) -> None:
+    openai = FakeOpenAI()  # any request to it would fail the test
+    llama = FakeOpenAI(StreamedAnswer("Cats sleep", " [1].").response())
+    service = setup.service(openai, llama=llama)
+
+    text, done = await ask(service, user, model="local")
+
+    assert (text, done.refused, done.model) == ("Cats sleep [1].", False, LOCAL_MODEL)
+    assert [source.filename for source in done.sources] == ["cats.pdf"]
+    assert openai.requests == []
+    assert len(llama.requests) == 1
+    [usage] = await setup.usage()
+    assert (usage.provider, usage.model, usage.operation) == ("local", LOCAL_MODEL, "chat")
+    assert (usage.cost_usd, usage.is_estimate, usage.user_id) == (Decimal(0), False, user)
+    assert (usage.input_tokens, usage.output_tokens) == (2000, 100)  # counted, although free
+    assert (done.cost_usd, done.cost_is_estimate) == (Decimal(0), False)
+    assert [m.model for m in await setup.messages()] == [None, LOCAL_MODEL]
+
+
+async def test_local_model_must_cite_like_every_other_model(setup: Setup, user: UUID) -> None:
+    llama = FakeOpenAI(StreamedAnswer("Cats sleep a lot. Invented [7].").response())
+
+    text, done = await ask(setup.service(FakeOpenAI(), llama=llama), user, model="local")
+
+    assert (text, done.refused, done.sources) == (REFUSAL, True, [])
+    assert [m.content for m in await setup.messages()] == ["Why?", REFUSAL]
+
+
+async def test_local_model_that_is_switched_off_is_refused_before_anything_is_done(
+    setup: Setup, user: UUID
+) -> None:
+    openai = FakeOpenAI(StreamedAnswer("Cats [1].").response())
+    service = setup.service(openai)
+
+    with pytest.raises(ModelNotAvailableError):
+        await ask(service, user, model="local")
+
+    assert service.models() == [ChatModel(id="default", name="gpt-6-luna", local=False)]
+    assert openai.requests == []  # and never answered by OpenAI instead
+    assert setup.retrieval.searches == 0  # the search costs money
+    assert await setup.messages() == []
+    assert await setup.usage() == []
+
+
+async def test_local_model_that_fails_is_an_error_and_openai_does_not_step_in(
+    setup: Setup, user: UUID
+) -> None:
+    openai = FakeOpenAI(StreamedAnswer("Cats [1].").response())
+    llama = FakeOpenAI(error(503))
+    service = setup.service(openai, llama=llama)
+
+    with pytest.raises(LLMUnavailableError):
+        await ask(service, user, model="local")
+
+    assert service.models() == [
+        ChatModel(id="default", name="gpt-6-luna", local=False),
+        ChatModel(id="local", name=LOCAL_MODEL, local=True),
+    ]
+    assert openai.requests == []
+    assert len(llama.requests) == 1  # asked once, not again
+    assert await setup.messages() == []
+    [usage] = await setup.usage()
+    assert (usage.provider, usage.cost_usd) == ("local", Decimal(0))
+
+
+async def test_conversation_of_somebody_else_is_hidden_from_the_local_model_too(
+    setup: Setup, user: UUID
+) -> None:
+    llama = FakeOpenAI(StreamedAnswer("Cats [1].").response())
+    service = setup.service(FakeOpenAI(), llama=llama)
+    _, done = await ask(service, user, model="local")
+    stranger = await setup.add_user("b@example.com")
+
+    with pytest.raises(ChatNotFoundError):
+        await ask(service, stranger, session_id=done.session_id, model="local")
+
+    assert len(llama.requests) == 1
 
 
 async def test_conversation_of_somebody_else(setup: Setup, user: UUID) -> None:

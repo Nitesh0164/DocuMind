@@ -113,7 +113,12 @@ def _log_retry(state: RetryCallState) -> None:
 
 
 async def ask_with_retries(
-    ask_once: Callable[[], Awaitable[T]], *, model: str, attempt_timeout: float, wait: wait_base
+    ask_once: Callable[[], Awaitable[T]],
+    *,
+    model: str,
+    attempt_timeout: float,
+    wait: wait_base,
+    attempts: int = MAX_ATTEMPTS,
 ) -> tuple[T, int]:
     """Return the answer, and how many attempts failed but may still be billed.
 
@@ -122,7 +127,7 @@ async def ask_with_retries(
     """
     retrying = AsyncRetrying(
         retry=retry_if_exception(is_retryable),
-        stop=stop_after_attempt(MAX_ATTEMPTS),
+        stop=stop_after_attempt(attempts),
         wait=wait,
         before_sleep=_log_retry,
         reraise=True,  # the original error, not tenacity's own
@@ -218,43 +223,47 @@ def _to_result(completion: ChatCompletion, uncertain_attempts: int) -> LLMResult
     )
 
 
-class OpenAIProvider:
-    """Implements LLMProvider with OpenAI's Chat Completions API."""
+class ChatCompletionsProvider:
+    """Asks a server that speaks OpenAI's Chat Completions API: OpenAI itself, or llama-server.
 
-    name = "openai"
+    Retries, time limits and the handling of a stream are the same for both. A subclass says
+    how one request looks, what it costs and what an image needs.
+    """
 
     def __init__(
         self,
         client: AsyncOpenAI,
-        model: OpenAIModel,
+        model: str,
         *,
-        attempt_timeout: float = ATTEMPT_TIMEOUT_SECONDS,
-        stream_timeout: float = STREAM_TIMEOUT_SECONDS,
-        wait: wait_base = DEFAULT_WAIT,
+        attempt_timeout: float,
+        stream_timeout: float,
+        wait: wait_base,
+        attempts: int = MAX_ATTEMPTS,
     ) -> None:
         self._client = client
-        self._model: OpenAIModel = model
+        self._model = model
         self._attempt_timeout = attempt_timeout
         self._stream_timeout = stream_timeout
         self._wait = wait
+        self._attempts = attempts
 
     @property
     def model(self) -> str:
         return self._model
 
     @property
-    def price(self) -> Price:
-        return PRICES[self._model]
-
-    @property
     def max_attempts(self) -> int:
-        return MAX_ATTEMPTS
+        return self._attempts
 
-    def highest_image_tokens(self, image: ImageInput) -> int:
-        return HIGHEST_IMAGE_TOKENS[self._model](image)
+    async def _ask_once(
+        self, messages: Sequence[ChatMessage], max_output_tokens: int
+    ) -> ChatCompletion:
+        raise NotImplementedError
 
-    def expected_image_tokens(self, image: ImageInput) -> int:
-        return EXPECTED_IMAGE_TOKENS[self._model](image)
+    async def _start_stream(
+        self, messages: Sequence[ChatMessage], max_output_tokens: int
+    ) -> AsyncStream[ChatCompletionChunk]:
+        raise NotImplementedError
 
     async def complete(
         self, messages: Sequence[ChatMessage], *, max_output_tokens: int
@@ -264,18 +273,9 @@ class OpenAIProvider:
             model=self._model,
             attempt_timeout=self._attempt_timeout,
             wait=self._wait,
+            attempts=self._attempts,
         )
         return _to_result(completion, uncertain_attempts)
-
-    async def _ask_once(
-        self, messages: Sequence[ChatMessage], max_output_tokens: int
-    ) -> ChatCompletion:
-        return await self._client.chat.completions.create(
-            model=self._model,
-            messages=[_to_openai(message) for message in messages],
-            max_completion_tokens=max_output_tokens,
-            reasoning_effort=_REASONING[self._model],
-        )
 
     async def stream(
         self, messages: Sequence[ChatMessage], *, max_output_tokens: int
@@ -287,6 +287,7 @@ class OpenAIProvider:
             model=self._model,
             attempt_timeout=self._attempt_timeout,
             wait=self._wait,
+            attempts=self._attempts,
         )
         finish_reason: str | None = None
         usage: TokenUsage | None = None
@@ -323,14 +324,7 @@ class OpenAIProvider:
         self, messages: Sequence[ChatMessage], max_output_tokens: int
     ) -> tuple[AsyncStream[ChatCompletionChunk], list[ChatCompletionChunk]]:
         """Start a stream and wait for its first text. Returns all chunks up to there."""
-        stream = await self._client.chat.completions.create(
-            model=self._model,
-            messages=[_to_openai(message) for message in messages],
-            max_completion_tokens=max_output_tokens,
-            reasoning_effort=_REASONING[self._model],
-            stream=True,
-            stream_options={"include_usage": True},  # otherwise we never learn the cost
-        )
+        stream = await self._start_stream(messages, max_output_tokens)
         chunks: list[ChatCompletionChunk] = []
         try:
             while (chunk := await anext(stream, None)) is not None:
@@ -341,3 +335,55 @@ class OpenAIProvider:
             await stream.close()
             raise
         return stream, chunks
+
+
+class OpenAIProvider(ChatCompletionsProvider):
+    """Implements LLMProvider with OpenAI's Chat Completions API."""
+
+    name = "openai"
+
+    def __init__(
+        self,
+        client: AsyncOpenAI,
+        model: OpenAIModel,
+        *,
+        attempt_timeout: float = ATTEMPT_TIMEOUT_SECONDS,
+        stream_timeout: float = STREAM_TIMEOUT_SECONDS,
+        wait: wait_base = DEFAULT_WAIT,
+    ) -> None:
+        super().__init__(
+            client, model, attempt_timeout=attempt_timeout, stream_timeout=stream_timeout, wait=wait
+        )
+        self._openai_model: OpenAIModel = model  # the prices and options are per model
+
+    @property
+    def price(self) -> Price:
+        return PRICES[self._openai_model]
+
+    def highest_image_tokens(self, image: ImageInput) -> int:
+        return HIGHEST_IMAGE_TOKENS[self._openai_model](image)
+
+    def expected_image_tokens(self, image: ImageInput) -> int:
+        return EXPECTED_IMAGE_TOKENS[self._openai_model](image)
+
+    async def _ask_once(
+        self, messages: Sequence[ChatMessage], max_output_tokens: int
+    ) -> ChatCompletion:
+        return await self._client.chat.completions.create(
+            model=self._openai_model,
+            messages=[_to_openai(message) for message in messages],
+            max_completion_tokens=max_output_tokens,
+            reasoning_effort=_REASONING[self._openai_model],
+        )
+
+    async def _start_stream(
+        self, messages: Sequence[ChatMessage], max_output_tokens: int
+    ) -> AsyncStream[ChatCompletionChunk]:
+        return await self._client.chat.completions.create(
+            model=self._openai_model,
+            messages=[_to_openai(message) for message in messages],
+            max_completion_tokens=max_output_tokens,
+            reasoning_effort=_REASONING[self._openai_model],
+            stream=True,
+            stream_options={"include_usage": True},  # otherwise we never learn the cost
+        )

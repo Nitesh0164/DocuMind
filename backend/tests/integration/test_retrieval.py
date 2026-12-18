@@ -15,6 +15,7 @@ from sqlalchemy import delete, select, update
 
 from app.ingestion.limits import PdfLimits
 from app.ingestion.pdf import PdfChunk
+from app.llm.local_provider import LocalProvider
 from app.llm.tokenizer import load_tokenizer
 from app.llm.tracing import LLMTracer
 from app.models import Chunk, Document, DocumentStatus, UsageLog
@@ -229,6 +230,57 @@ async def test_question_is_answered_from_a_document(world: World, owner: UUID) -
     assert usage[1].request_id == usage[2].request_id != usage[0].request_id
     assert done.cost_usd == usage[1].cost_usd + usage[2].cost_usd
     assert not done.cost_is_estimate
+
+
+async def test_local_answer_still_shows_what_the_search_cost(world: World, owner: UUID) -> None:
+    """The local model is free. The embedding of the question is still bought from OpenAI."""
+    await add_ready(world, owner, "Dogs need walks.", QUESTION)
+    tracer = LLMTracer(None, capture_content=False)
+    guard = CostGuard(world.sessions, world.limit)
+    openai = FakeOpenAI()
+    llama = FakeOpenAI(StreamedAnswer("15 hours [1].").response())
+    local = LLMService(
+        LocalProvider(llama.client, "documind-test", timeout=5, max_concurrent=1), tracer, guard
+    )
+    chat = ChatService(
+        world.sessions, service(world), LLMService(openai.provider(), tracer, guard), local
+    )
+
+    events = [event async for event in chat.answer(owner, QUESTION, None, "local")]
+
+    done = events[-1]
+    assert isinstance(done, ChatDone)
+    assert openai.requests == []  # no chat model of OpenAI was asked
+    async with world.sessions() as session:
+        usage = (await session.scalars(select(UsageLog).order_by(UsageLog.created_at))).all()
+    assert [(row.operation, row.provider) for row in usage] == [
+        ("embedding", "openai"),
+        ("question_embedding", "openai"),
+        ("chat", "local"),
+    ]
+    assert usage[2].cost_usd == 0
+    assert done.cost_usd == usage[1].cost_usd > 0
+    assert done.model == "documind-test"
+
+
+async def test_local_answer_is_not_given_above_the_limit(world: World, owner: UUID) -> None:
+    """The budget still decides: without money for the search, the free model is not asked."""
+    await add_ready(world, owner, QUESTION)
+    world.limit = await world.spent(owner)
+    tracer = LLMTracer(None, capture_content=False)
+    guard = CostGuard(world.sessions, world.limit)
+    llama = FakeOpenAI(StreamedAnswer("15 hours [1].").response())
+    local = LLMService(
+        LocalProvider(llama.client, "documind-test", timeout=5, max_concurrent=1), tracer, guard
+    )
+    chat = ChatService(
+        world.sessions, service(world), LLMService(FakeOpenAI().provider(), tracer, guard), local
+    )
+
+    with pytest.raises(DailyLimitError):
+        _ = [event async for event in chat.answer(owner, QUESTION, None, "local")]
+
+    assert llama.requests == []
 
 
 async def test_question_competes_with_a_document(world: World, owner: UUID) -> None:

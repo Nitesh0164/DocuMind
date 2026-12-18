@@ -4,6 +4,11 @@ Run it from the folder `backend`. Without --yes it only shows the cost and pays 
 
     uv run python ../evals/run_evals.py --name baseline
     uv run python ../evals/run_evals.py --name top-k-3 --top-k 3 --compare-to <baseline file>
+    uv run python ../evals/run_evals.py --name local-tuned --answer-model local
+
+With `--answer-model local` the model in llama-server writes the answers, through the same
+code as in the app. The search and the judge stay with OpenAI, so such a run still costs a
+little. Compare its result with others in evals/compare_models.py.
 
 It uses the services of the app directly, but never its data: the evals have a database and
 a ChromaDB collection of their own, and stored files go to a temporary folder. Both stay
@@ -36,6 +41,7 @@ from uuid import UUID, uuid4
 
 from alembic import command
 from alembic.config import Config as AlembicConfig
+from openai import AsyncOpenAI, OpenAIError
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from sqlalchemy import URL, Connection, make_url, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -47,7 +53,8 @@ from app.core.exceptions import AppError
 from app.core.logging import configure_logging
 from app.ingestion.limits import CHUNK_TOKENS, OVERLAP_TOKENS, PdfLimits
 from app.ingestion.pdf import PdfChunk, extract_chunks
-from app.llm.base import ChatMessage, TokenUsage
+from app.llm.base import DEFAULT_MAX_OUTPUT_TOKENS, ChatMessage, PaidModel, TokenUsage
+from app.llm.local_provider import LocalProvider, create_local_client
 from app.llm.openai_embeddings import EMBEDDING_MODEL, OpenAIEmbeddings
 from app.llm.openai_provider import OpenAIProvider, create_openai_client
 from app.llm.pricing import (
@@ -61,7 +68,7 @@ from app.llm.tokenizer import load_tokenizer
 from app.llm.tracing import LLMTracer
 from app.models import Chunk, ContentType, Document, DocumentStatus, UsageLog, User
 from app.repositories.usage import UsageRepository
-from app.schemas.chat import ChatDone
+from app.schemas.chat import ChatDone, ModelChoice
 from app.services.chat import ChatService, build_messages
 from app.services.cost_guard import CostGuard
 from app.services.embeddings import EmbeddingService
@@ -146,6 +153,9 @@ class QuestionResult(BaseModel):
     refusal_correct: bool
     retrieved_pages: list[Place]  # the best one first
     cited_pages: list[Place]
+    # The text of each cited passage, in the order of cited_pages. For reading if a passage
+    # really says what the answer claims. Empty in results from before 2026-12-18.
+    cited_texts: list[str] = []
     # None for unanswerable questions: there is no right page and no right answer.
     retrieval_hit: bool | None
     citation_hit: bool | None
@@ -537,6 +547,7 @@ class Evaluator:
         judge: Judge,
         user_id: UUID,
         run_id: str,
+        model: ModelChoice = "default",
     ) -> None:
         self._sessions = sessions
         self._retrieval = retrieval
@@ -544,6 +555,7 @@ class Evaluator:
         self._judge = judge
         self._user_id = user_id
         self._run_id = run_id
+        self._model: ModelChoice = model  # who writes the answers. The judge is never local
 
     async def evaluate(self, question: Question) -> QuestionResult:
         """Raises AppError or StopError. Then the whole run is incomplete."""
@@ -556,6 +568,7 @@ class Evaluator:
         judge = await read_costs(self._sessions, request_id)
         cited = [Place(file=s.filename, page=s.page or 0) for s in done.sources]
         retrieved = [Place(file=p.filename, page=p.page or 0) for p in self._retrieval.found]
+        texts = {passage.chunk_id: passage.text for passage in self._retrieval.found}
         return QuestionResult(
             id=question.id,
             type=question.type,
@@ -567,6 +580,7 @@ class Evaluator:
             refusal_correct=done.refused == (question.answer is None),
             retrieved_pages=retrieved,
             cited_pages=cited,
+            cited_texts=[texts[source.chunk_id] for source in done.sources],
             retrieval_hit=is_hit(question.sources, retrieved),
             citation_hit=is_hit(question.sources, cited),
             score=verdict.score if verdict else None,
@@ -582,7 +596,8 @@ class Evaluator:
         pieces: list[str] = []
         done: ChatDone | None = None
         started_at = time.perf_counter()
-        async with aclosing(self._chat.answer(self._user_id, question, None)) as events:
+        answers = self._chat.answer(self._user_id, question, None, self._model)
+        async with aclosing(answers) as events:
             async for event in events:
                 if isinstance(event, ChatDone):
                     done = event
@@ -619,6 +634,26 @@ async def read_costs(sessions: Sessions, request_id: str) -> Costs:
     )
 
 
+async def check_local_model(client: AsyncOpenAI, name: str) -> None:
+    """Raise StopError unless llama-server runs, and with the model that the result will name.
+
+    llama-server reports the name it was started with (--alias). Without this check, a run
+    could be saved under the name of another model.
+    """
+    try:
+        async with asyncio.timeout(10):
+            served = [model.id async for model in client.models.list()]
+    except (OpenAIError, TimeoutError):
+        raise StopError(
+            "llama-server does not answer. Start it with: "
+            "docker compose --profile local up -d llama"
+        ) from None
+    if served != [name]:
+        raise StopError(
+            f"llama-server runs {', '.join(served) or 'no model'}, but LOCAL_MODEL_NAME is {name}."
+        )
+
+
 # --- The cost before a run ---
 
 
@@ -636,21 +671,30 @@ class Estimate:
 
 
 def estimate_cost(
-    provider: OpenAIProvider,
+    answerer: PaidModel,
+    judge: PaidModel,
     pdfs: Sequence[Pdf],
     questions: Sequence[Question],
     top_k: int,
     *,
     index_exists: bool,
 ) -> Estimate:
-    """What OpenAI will probably charge. Passages have the average size of a chunk."""
+    """What OpenAI will probably charge. Passages have the average size of a chunk.
+
+    `answerer` writes the answers and `judge` scores them. The local model has a price of
+    zero, so its answers cost only the embedding of each question.
+    """
     count = load_tokenizer()
     chunks = [chunk for pdf in pdfs for chunk in pdf.chunks]
     chunk_tokens = sum(len(chunk.tokens) for chunk in chunks)
 
-    def cost_of(messages: Sequence[ChatMessage], more_tokens: int = 0) -> Decimal:
+    def cost_of(model: PaidModel, messages: Sequence[ChatMessage], more_tokens: int = 0) -> Decimal:
         tokens = sum(len(count(message.content)) for message in messages) + more_tokens
-        return calculate_cost(provider.price, TokenUsage(tokens, EXPECTED_OUTPUT_TOKENS))
+        return calculate_cost(model.price, TokenUsage(tokens, EXPECTED_OUTPUT_TOKENS))
+
+    def reservation(model: PaidModel, messages: Sequence[ChatMessage], limit: int) -> Decimal:
+        highest = charge_for(model.price, highest_usage(messages, limit))
+        return highest.times(model.max_attempts).cost
 
     def fake_passages(texts: Sequence[str]) -> list[Passage]:
         return [Passage(uuid4(), uuid4(), "", None, text) for text in texts]
@@ -658,7 +702,11 @@ def estimate_cost(
     passages = fake_passages([""] * top_k)
     largest = sorted((chunk.text for chunk in chunks), key=lambda text: -len(text.encode()))
     longest_question = max((question.question for question in questions), key=len)
-    highest = highest_usage(build_messages(longest_question, fake_passages(largest[:top_k])), 1000)
+    longest_answer = build_messages(longest_question, fake_passages(largest[:top_k]))
+    longest_verdict = max(
+        (judge_messages(q, q.answer or "") for q in questions),
+        key=lambda messages: len(messages[1].content.encode()),
+    )
     embedding = EMBEDDING_PRICES[EMBEDDING_MODEL]
     return Estimate(
         index=Decimal(0)
@@ -667,7 +715,9 @@ def estimate_cost(
         answers=sum(
             (
                 cost_of(
-                    build_messages(question.question, passages), top_k * chunk_tokens // len(chunks)
+                    answerer,
+                    build_messages(question.question, passages),
+                    top_k * chunk_tokens // len(chunks),
                 )
                 + calculate_cost(embedding, TokenUsage(len(count(question.question)), 0))
                 for question in questions
@@ -677,13 +727,16 @@ def estimate_cost(
         judge=sum(
             (
                 # The answer will be about as long as the expected one.
-                cost_of(judge_messages(question, question.answer))
+                cost_of(judge, judge_messages(question, question.answer))
                 for question in questions
                 if question.answer is not None
             ),
             Decimal(0),
         ),
-        largest_reservation=charge_for(provider.price, highest).times(provider.max_attempts).cost,
+        largest_reservation=max(
+            reservation(answerer, longest_answer, DEFAULT_MAX_OUTPUT_TOKENS),
+            reservation(judge, longest_verdict, JUDGE_MAX_TOKENS),
+        ),
     )
 
 
@@ -758,6 +811,8 @@ async def run_evals(arguments: argparse.Namespace, settings: Settings) -> bool:
     run_id = uuid4().hex[:8]
     client = create_openai_client(settings)
     trial = client.base_url.host != "api.openai.com"
+    # Made here and not from LOCAL_MODEL_ENABLED: that switch is for users of the app.
+    local_client = create_local_client(settings) if arguments.answer_model == "local" else None
     folder = TRIAL_RESULTS if trial else RESULTS
     path = result_path(folder, arguments.name, started_at)
     dirty = bool(git("status", "--porcelain", "--", *CODE))
@@ -778,6 +833,18 @@ async def run_evals(arguments: argparse.Namespace, settings: Settings) -> bool:
         guard = CostGuard(sessions, settings.daily_cost_limit_usd)
         provider = OpenAIProvider(client, settings.openai_model)
         llm = LLMService(provider, tracer, guard)
+        answerer: PaidModel = provider
+        local_llm = None
+        if local_client is not None:
+            local = LocalProvider(
+                local_client,
+                settings.local_model_name,
+                timeout=settings.local_model_timeout_seconds,
+                max_concurrent=1,  # one by one, so that the seconds can be compared
+            )
+            await check_local_model(local_client, local.model)
+            local_llm = LLMService(local, tracer, guard)
+            answerer = local
         embeddings = EmbeddingService(OpenAIEmbeddings(client), tracer, guard)
         vectors = ChromaStore(settings.chroma_url, collection)
         index = EvalIndex(sessions, vectors, user_id)
@@ -788,7 +855,7 @@ async def run_evals(arguments: argparse.Namespace, settings: Settings) -> bool:
 
         def describe(documents: list[DocumentConfig]) -> RunConfig:
             return RunConfig(
-                answer_model=provider.model,
+                answer_model=answerer.model,
                 judge_model=provider.model,
                 embedding_model=EMBEDDING_MODEL,
                 answer_prompt=get_prompt(ANSWER).label,
@@ -809,13 +876,14 @@ async def run_evals(arguments: argparse.Namespace, settings: Settings) -> bool:
             )
 
         estimate = estimate_cost(
-            provider, pdfs, questions, arguments.top_k, index_exists=documents is not None
+            answerer, provider, pdfs, questions, arguments.top_k, index_exists=documents is not None
         )
         async with sessions() as session:
             spent = await UsageRepository(session).cost_today(user_id)
         limit = settings.daily_cost_limit_usd
         say(f"{'TRIAL with a fake OpenAI' if trial else 'REAL run'}: {arguments.name}")
         say(f"Database {url.database}, collection {collection}, top-k {arguments.top_k}")
+        say(f"Answers by {answerer.name}/{answerer.model}, judged by {provider.model}")
         show_estimate(estimate, spent, limit)
         if spent + estimate.total + estimate.largest_reservation > limit:
             raise StopError("This does not fit into today's limit. It starts again at 00:00 UTC.")
@@ -838,10 +906,11 @@ async def run_evals(arguments: argparse.Namespace, settings: Settings) -> bool:
         evaluator = Evaluator(
             sessions,
             retrieval,
-            ChatService(sessions, retrieval, llm),
+            ChatService(sessions, retrieval, llm, local_llm),
             Judge(llm, user_id),
             user_id,
             run_id,
+            arguments.answer_model,
         )
         results, failure = await ask_all(evaluator, questions)
         run = Run(
@@ -859,6 +928,8 @@ async def run_evals(arguments: argparse.Namespace, settings: Settings) -> bool:
             results=results,
         )
     finally:
+        if local_client is not None:
+            await local_client.close()
         await client.close()
         await engine.dispose()
 
@@ -877,6 +948,12 @@ def parse_arguments(arguments: Sequence[str] | None = None) -> argparse.Namespac
     parser.add_argument("--name", required=True, help="for the result file, such as baseline")
     parser.add_argument("--top-k", type=int, default=TOP_K, help="passages for each question")
     parser.add_argument("--compare-to", type=Path, help="the result file of the baseline")
+    parser.add_argument(
+        "--answer-model",
+        choices=["default", "local"],
+        default="default",
+        help="who writes the answers: OPENAI_MODEL, or the model in llama-server",
+    )
     parser.add_argument("--yes", action="store_true", help="start, and pay for it")
     parsed = parser.parse_args(arguments)
     if not re.fullmatch(r"[a-z0-9-]{1,50}", parsed.name):

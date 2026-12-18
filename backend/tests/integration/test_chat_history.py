@@ -63,7 +63,11 @@ class Chats:
                 for role in MessageRole:
                     sources = [SOURCE.model_dump(mode="json")] if role == "assistant" else []
                     message = Message(
-                        session_id=chat.id, role=role, content=f"{role} {number}", sources=sources
+                        session_id=chat.id,
+                        role=role,
+                        content=f"{role} {number}",
+                        sources=sources,
+                        model="gpt-6-luna" if role == "assistant" else None,
                     )
                     session.add(message)
                     await session.flush()  # one by one, so that their order is certain
@@ -108,8 +112,9 @@ async def test_conversations_and_messages(
     body = opened.json()
     question, answer = body.pop("messages")
     assert body == {**summary, "next_cursor": None}
-    # Exactly these fields: no model, and no sequence, which counts everybody's messages.
-    assert set(answer) == {"id", "role", "content", "sources", "refused", "created_at"}
+    # Exactly these fields: no sequence, which counts everybody's messages.
+    assert set(answer) == {"id", "role", "content", "sources", "refused", "model", "created_at"}
+    assert (question["model"], answer["model"]) == (None, "gpt-6-luna")  # who wrote the answer
     assert (question["role"], question["content"], question["refused"]) == ("user", "user 0", False)
     assert (answer["role"], answer["content"]) == ("assistant", "assistant 0")
     # There is no such document. A source stays readable after its document is gone.

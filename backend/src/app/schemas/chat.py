@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, StringConstraints
@@ -13,6 +13,11 @@ from app.models import ContentType, MessageRole
 ExactDecimal = Annotated[
     Decimal, PlainSerializer(lambda value: f"{value:f}", return_type=str, when_used="json")
 ]
+
+
+# Which model answers. "default" is the model of OPENAI_MODEL. "local" is the fine-tuned model
+# on this computer, and only exists if LOCAL_MODEL_ENABLED is on.
+ModelChoice = Literal["default", "local"]
 
 
 class ChatRequest(BaseModel):
@@ -27,6 +32,9 @@ class ChatRequest(BaseModel):
     ]
     session_id: UUID | None = Field(
         default=None, description="Leave it out to start a new conversation"
+    )
+    model: ModelChoice = Field(
+        default="default", description="See GET /chat/models for what can be chosen"
     )
 
 
@@ -61,6 +69,20 @@ class ChatDone(BaseModel):
     # What we recorded for this answer, including the search. None if it cannot be read.
     cost_usd: ExactDecimal | None = None
     cost_is_estimate: bool = False  # true if OpenAI did not tell us every part of it
+    # The model that wrote the answer. None if no model was asked: nothing was found.
+    model: str | None = None
+
+
+class ChatModel(BaseModel):
+    """A model that the user can choose for an answer."""
+
+    id: ModelChoice  # send this as "model" in a question
+    name: str
+    local: bool  # true if it runs on this computer and costs nothing
+
+
+class ChatModelsResponse(BaseModel):
+    items: list[ChatModel]  # the default first
 
 
 class ChatSessionResponse(BaseModel):
@@ -83,6 +105,7 @@ class MessageResponse(BaseModel):
     content: str
     sources: list[ChatSource]
     refused: bool
+    model: str | None = None  # of an answer, if a model was asked
     created_at: datetime
 
 

@@ -59,3 +59,44 @@ This only shows the estimated cost. **With `--yes`, it asks the real OpenAI and 
   without metrics. It cannot be a baseline.
 - **Trial:** if `OPENAI_BASE_URL` leads to a fake OpenAI, the run uses yet another database and
   saves its result in the temporary folder of the system.
+
+## Testing the local model (Phase 7.3)
+
+`--answer-model local` lets the model in llama-server write the answers. It goes through the
+same `ChatService` as in the app, so the citation filter, the cost guard and the refusal rule
+are the same. The search (one embedding for each question) and the judge stay with OpenAI, so
+a local run still costs a little, and the estimate shows how much.
+
+```
+# from the repository root: start the model. LOCAL_MODEL_FILE is a file in the folder models/
+LOCAL_MODEL_FILE=<file>.gguf LOCAL_MODEL_NAME=<name> docker compose --profile local up -d llama
+# from backend/: the same name, so that the result is saved under the right model
+LOCAL_MODEL_NAME=<name> uv run python ../evals/run_evals.py --name local-<name> --answer-model local
+```
+
+The runner asks llama-server which model it runs and stops if the name is another one. It never
+falls back to OpenAI: if llama-server does not answer, the run is saved as incomplete.
+
+`compare_models.py` reads result files, which is free. It puts the runs side by side, checks
+that they did the same work (same questions, PDFs, index, prompts, judge, top-k, and the same
+retrieved pages for every question) and decides the gate:
+
+```
+uv run python ../evals/compare_models.py --base <untrained>.json --tuned <fine-tuned>.json \
+    --reference results/2026-12-16-baseline.json --out ../evals/results/<name>.md
+```
+
+| Requirement | Measure | Bar |
+|---|---|---|
+| Factual correctness | Answers with a judge score of 4 or 5, of 15 | At least 12, and not fewer than the untrained model |
+| Citation grounding | Answers that cite every expected page, of 15 | At least 12, and more than the untrained model |
+| Citation grounding | Citations that do not support their sentence | At most 1 |
+| Refusal quality | Right refusals, of the 5 questions without an answer | At least 4 |
+| Refusal quality | False refusals, of the 15 questions with an answer | At most 1 |
+| Refusal quality | Right decisions to answer or refuse, of 20 | Not fewer than the untrained model |
+
+A program cannot count the third line. A person reads the answers and the cited passages in the
+output file and gives the number with `--unsupported`. Until then the gate is not passed. If one
+line fails, `LOCAL_MODEL_ENABLED` stays `false`. The bars were fixed before the first run and
+must not be changed afterwards to let a model pass.
+

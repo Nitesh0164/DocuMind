@@ -12,6 +12,7 @@ from app.api.v1.auth import errors
 from app.schemas.chat import (
     ChatDone,
     ChatHistoryResponse,
+    ChatModelsResponse,
     ChatRequest,
     ChatSessionListResponse,
     ChatText,
@@ -27,6 +28,7 @@ router = APIRouter(prefix="/chat", tags=["chat"])
     responses=errors(
         HTTPStatus.UNAUTHORIZED,
         HTTPStatus.NOT_FOUND,
+        HTTPStatus.CONFLICT,
         HTTPStatus.UNPROCESSABLE_ENTITY,
         HTTPStatus.TOO_MANY_REQUESTS,
         HTTPStatus.BAD_GATEWAY,
@@ -37,13 +39,22 @@ async def ask(request: ChatRequest, user: ChatUser, service: ChatServiceDep) -> 
     """Ask a question about your documents. The answer arrives as Server-Sent Events.
 
     - `text`: `{"text": "..."}`, the next piece of the answer
-    - `done`: the IDs, if the answer was refused, the cited sources, and the cost
+    - `done`: the IDs, if the answer was refused, the cited sources, the cost and the model
     - `error`: like every other error. The answer is incomplete and was not saved.
+
+    `model` chooses who answers. If that model is switched off or does not answer, you get an
+    error (409, 502 or 503). No other model answers in its place.
     """
     return EventStream(
-        service.answer(user.id, request.question, request.session_id),
+        service.answer(user.id, request.question, request.session_id, request.model),
         names={ChatText: "text", ChatDone: "done"},
     )
+
+
+@router.get("/models", responses=errors(HTTPStatus.UNAUTHORIZED))
+async def list_models(user: CurrentUser, service: ChatServiceDep) -> ChatModelsResponse:
+    """Return the models you can choose for an answer, the default first."""
+    return ChatModelsResponse(items=service.models())
 
 
 def keep_private(response: Response) -> None:

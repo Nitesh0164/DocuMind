@@ -14,6 +14,7 @@ from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import BodySizeLimitMiddleware, RequestContextMiddleware
 from app.core.redis import create_redis
+from app.llm.local_provider import LocalProvider, create_local_client
 from app.llm.openai_embeddings import EMBEDDING_MODEL, OpenAIEmbeddings
 from app.llm.openai_provider import OpenAIProvider, create_openai_client
 from app.llm.tracing import LLMTracer, create_langfuse_client
@@ -47,6 +48,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     # One budget for everything a user does: questions, answers and documents.
     guard = CostGuard(app.state.session_factory, settings.daily_cost_limit_usd)
+    # Only if it is switched on. Otherwise nobody can choose it, and nothing connects to it.
+    local_client = create_local_client(settings) if settings.local_model_enabled else None
+    local_llm = None
+    if local_client is not None:
+        local_provider = LocalProvider(
+            local_client,
+            settings.local_model_name,
+            timeout=settings.local_model_timeout_seconds,
+            max_concurrent=settings.local_model_max_concurrent,
+        )
+        local_llm = LLMService(local_provider, tracer, guard)
     app.state.chat_service = ChatService(
         app.state.session_factory,
         RetrievalService(
@@ -55,11 +67,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             ChromaStore(settings.chroma_url, collection_name(EMBEDDING_MODEL)),
         ),
         LLMService(OpenAIProvider(openai_client, settings.openai_model), tracer, guard),
+        local=local_llm,
     )
     try:
         yield
     finally:
         await asyncio.to_thread(tracer.close)
+        if local_client is not None:
+            await local_client.close()
         await openai_client.close()
         await app.state.redis.aclose()
         await app.state.engine.dispose()

@@ -26,7 +26,7 @@ from app.llm.prompts import ANSWER, get_prompt
 from app.models import ChatSession, Message, MessageRole
 from app.repositories.chat import ChatRepository
 from app.repositories.usage import UsageRepository
-from app.schemas.chat import ChatDone, ChatSource, ChatText
+from app.schemas.chat import ChatDone, ChatModel, ChatSource, ChatText, ModelChoice
 from app.services.citations import CitationFilter
 from app.services.llm import LLMService
 from app.services.retrieval import Passage, RetrievalService
@@ -48,6 +48,16 @@ class ChatNotFoundError(AppError):
 
     def __init__(self) -> None:
         super().__init__("Conversation not found")
+
+
+class ModelNotAvailableError(AppError):
+    """The chosen model is switched off. We never answer with another model instead."""
+
+    status_code = HTTPStatus.CONFLICT
+    code = "model_not_available"
+
+    def __init__(self) -> None:
+        super().__init__("This model is not available. Choose another one.")
 
 
 def build_messages(question: str, passages: Sequence[Passage]) -> list[ChatMessage]:
@@ -108,18 +118,36 @@ class ChatService:
         session_factory: async_sessionmaker[AsyncSession],
         retrieval: RetrievalService,
         llm: LLMService,
+        local: LLMService | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._retrieval = retrieval
-        self._llm = llm
+        self._llm = llm  # the default
+        self._local = local  # None if the local model is switched off
+
+    def models(self) -> list[ChatModel]:
+        """What a user can choose, the default first."""
+        models = [ChatModel(id="default", name=self._llm.model, local=False)]
+        if self._local is not None:
+            models.append(ChatModel(id="local", name=self._local.model, local=True))
+        return models
+
+    def _choose(self, model: ModelChoice) -> LLMService:
+        """Exactly the model that was asked for, or an error. Never another one."""
+        if model == "default":
+            return self._llm
+        if self._local is None:
+            raise ModelNotAvailableError
+        return self._local
 
     async def answer(
-        self, user_id: UUID, question: str, session_id: UUID | None
+        self, user_id: UUID, question: str, session_id: UUID | None, model: ModelChoice = "default"
     ) -> AsyncGenerator[ChatText | ChatDone]:
         """Yield pieces of the answer, then ChatDone. Use it with aclosing().
 
         Problems that are known before the first text are raised before the first event.
         """
+        llm = self._choose(model)  # first: a search that nobody can answer would cost money
         if session_id is not None:
             async with self._session_factory() as session:
                 if not await ChatRepository(session).exists(user_id, session_id):
@@ -132,7 +160,7 @@ class ChatService:
         citations = CitationFilter(len(passages))
         pieces: list[str] = []
         if passages:
-            stream = self._llm.stream(
+            stream = llm.stream(
                 build_messages(question, passages),
                 operation=OPERATION,
                 user_id=user_id,
@@ -169,7 +197,7 @@ class ChatService:
                 role=MessageRole.ASSISTANT,
                 content=REFUSAL if refused else "".join(pieces).strip(),
                 sources=[source.model_dump(mode="json") for source in sources],
-                model=self._llm.model if passages else None,
+                model=llm.model if passages else None,
             ),
             sources,
         )
@@ -180,6 +208,7 @@ class ChatService:
             "question_answered",
             refused=refused,
             sources=len(sources),
+            model=done.model,
             execution_id=execution_id,
             cost_usd=None if cost is None else f"{cost:f}",
         )
@@ -219,5 +248,9 @@ class ChatService:
             await repository.add_messages(chat, asked, answer)
             await session.commit()
         return ChatDone(
-            session_id=chat.id, message_id=answer.id, refused=not sources, sources=sources
+            session_id=chat.id,
+            message_id=answer.id,
+            refused=not sources,
+            sources=sources,
+            model=answer.model,
         )

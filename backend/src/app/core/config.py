@@ -89,6 +89,21 @@ class Settings(BaseSettings):
     # The vector database. It has no login, so it must never be reachable from outside.
     chroma_url: HttpUrl = HttpUrl("http://127.0.0.1:8001")
 
+    # The fine-tuned model on this computer, in llama-server. Off: users can only choose it
+    # after it has passed the quality gate of the evals. OpenAI stays the default either way.
+    local_model_enabled: bool = False
+    # Like Chroma, llama-server has no login and must never be reachable from outside.
+    local_model_url: HttpUrl = HttpUrl("http://127.0.0.1:8081")
+    # The name in usage rows and next to an answer. llama-server itself ignores it.
+    local_model_name: Annotated[str, Field(min_length=1, max_length=100)] = (
+        "documind-qwen2.5-1.5b-q8_0"
+    )
+    # For the first text, and again for the rest of the answer. A CPU needs a while to read
+    # five passages.
+    local_model_timeout_seconds: Annotated[float, Field(gt=0, le=600)] = 120
+    # How many answers the local model may write at the same time.
+    local_model_max_concurrent: Annotated[int, Field(ge=1, le=8)] = 1
+
     log_level: LogLevel = "INFO"
 
     @property

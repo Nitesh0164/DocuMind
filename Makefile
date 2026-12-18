@@ -55,8 +55,8 @@ test-all:
 	$(NPM) test
 
 lint:
-	$(UV) ruff check --config pyproject.toml . ../evals ../sample_data
-	$(UV) ruff format --check --config pyproject.toml . ../evals ../sample_data
+	$(UV) ruff check --config pyproject.toml . ../evals ../finetune ../sample_data
+	$(UV) ruff format --check --config pyproject.toml . ../evals ../finetune ../sample_data
 	$(UV) mypy
 	$(NPM) run lint
 	$(NPM) run build
