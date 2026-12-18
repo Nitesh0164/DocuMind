@@ -1,0 +1,108 @@
+{
+  "about": "Public documents the fine-tuning dataset is made from. One agency belongs to one split only. 'pages' are PDF pages with real content: no contents lists, addresses, indexes or worksheets.",
+  "checked_on": "2026-12-17",
+  "licence": "Works of the United States federal government. Section 105 of the US Copyright Act: no copyright in the United States.",
+  "models": {
+    "teacher": {
+      "name": "Qwen/Qwen2.5-7B-Instruct",
+      "revision": "a09a35458c702b33eeacc393d103063234e8bc28",
+      "licence": "Apache-2.0"
+    },
+    "student": {
+      "name": "Qwen/Qwen2.5-1.5B-Instruct",
+      "revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+      "tokenizer_sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539",
+      "licence": "Apache-2.0"
+    }
+  },
+  "documents": [
+    {
+      "id": "osha3080",
+      "split": "train",
+      "agency": "OSHA",
+      "title": "Hand and Power Tools",
+      "url": "https://www.osha.gov/sites/default/files/publications/osha3080.pdf",
+      "sha256": "f1cfa8f10e7603d0ffebf6548dd9d65ca9067c380f3643bdb9b0b964be0c1ae0",
+      "pages": [[5, 16]],
+      "notice": "Printed inside: \"Material contained in this publication is in the public domain and may be reproduced, fully or partially, without permission. Source credit is requested but not required.\"",
+      "attribution": "U.S. Department of Labor, Occupational Safety and Health Administration, Hand and Power Tools, OSHA 3080"
+    },
+    {
+      "id": "osha3088",
+      "split": "train",
+      "agency": "OSHA",
+      "title": "How to Plan for Workplace Emergencies and Evacuations",
+      "url": "https://www.osha.gov/sites/default/files/publications/OSHA3088.pdf",
+      "sha256": "f01d011b0b1cc22cf3344c1b0d63fd52d028f742b6c55aa1c2760e33fc8a9c62",
+      "pages": [[4, 15]],
+      "notice": "Same printed notice as OSHA 3080.",
+      "attribution": "U.S. Department of Labor, Occupational Safety and Health Administration, How to Plan for Workplace Emergencies and Evacuations, OSHA 3088"
+    },
+    {
+      "id": "osha3124",
+      "split": "train",
+      "agency": "OSHA",
+      "title": "Stairways and Ladders: A Guide to OSHA Rules",
+      "url": "https://www.osha.gov/sites/default/files/publications/osha3124.pdf",
+      "sha256": "3246786698aa406195c02483722a9886e7fb97b6c671e0b11897c505a1007ab6",
+      "pages": [[3, 10]],
+      "notice": "Same printed notice as OSHA 3080.",
+      "attribution": "U.S. Department of Labor, Occupational Safety and Health Administration, Stairways and Ladders: A Guide to OSHA Rules, OSHA 3124"
+    },
+    {
+      "id": "osha3151",
+      "split": "train",
+      "agency": "OSHA",
+      "title": "Personal Protective Equipment",
+      "url": "https://www.osha.gov/sites/default/files/publications/osha3151.pdf",
+      "sha256": "1d6cf79ee848af930b952d20bcf33d62b5094f4580ab52f126dfb841091d8d70",
+      "pages": [[5, 14], [18, 27], [32, 36]],
+      "notice": "Same printed notice as OSHA 3080.",
+      "attribution": "U.S. Department of Labor, Occupational Safety and Health Administration, Personal Protective Equipment, OSHA 3151"
+    },
+    {
+      "id": "nist800-124r2",
+      "split": "train",
+      "agency": "NIST",
+      "title": "Guidelines for Managing the Security of Mobile Devices in the Enterprise",
+      "url": "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-124r2.pdf",
+      "sha256": "4f6c85849df515c712c80957a1bb9563167a001fc97e13d1302410c169b55c8f",
+      "pages": [[11, 56]],
+      "notice": "Printed inside: \"not subject to copyright in the United States. Attribution would, however, be appreciated by NIST.\"",
+      "attribution": "National Institute of Standards and Technology, NIST SP 800-124r2, May 2023, https://doi.org/10.6028/NIST.SP.800-124r2"
+    },
+    {
+      "id": "nist800-61r3",
+      "split": "train",
+      "agency": "NIST",
+      "title": "Incident Response Recommendations and Considerations for Cybersecurity Risk Management",
+      "url": "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-61r3.pdf",
+      "sha256": "e5593d6bb85daecec7e8d9549400c7b3473bcc3f06e469c82218073afa7fba2d",
+      "pages": [[9, 43], [47, 47]],
+      "notice": "Printed on page 3: \"not subject to copyright in the United States. Attribution would, however, be appreciated by NIST.\"",
+      "attribution": "National Institute of Standards and Technology, NIST SP 800-61r3, April 2025, https://doi.org/10.6028/NIST.SP.800-61r3"
+    },
+    {
+      "id": "energy",
+      "split": "validation",
+      "agency": "DOE",
+      "title": "Energy Saver: Tips on Saving Money and Energy in Your Home",
+      "url": "https://www.energy.gov/sites/default/files/2022-08/energy-saver-guide-2022.pdf",
+      "sha256": "416398e39c65d91687a287c6f82a8f63723a5f4e5027702f5d144ccbf1d1f504",
+      "pages": [[5, 11], [14, 51]],
+      "notice": "https://www.energy.gov/web-policies (text is in the public domain, credit requested). Only the text is used, never the photos.",
+      "attribution": "U.S. Department of Energy, Energy Saver: Tips on Saving Money and Energy in Your Home, DOE/GO-102022-5740, July 2022"
+    },
+    {
+      "id": "irs587",
+      "split": "test",
+      "agency": "IRS",
+      "title": "Publication 587: Business Use of Your Home",
+      "url": "https://www.irs.gov/pub/irs-pdf/p587.pdf",
+      "sha256": "7f68de213b25a0f826b6112191fcf89e29c121865ef59c4945f8699de0a6d2af",
+      "pages": [[2, 20]],
+      "notice": "https://www.irs.gov/about-irs/use-of-content-from-irsgov. The IRS replaces this file every year, so keep a copy of the 2025 edition.",
+      "attribution": "Internal Revenue Service, Publication 587 (2025), Business Use of Your Home"
+    }
+  ]
+}

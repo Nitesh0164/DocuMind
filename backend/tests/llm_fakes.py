@@ -126,7 +126,8 @@ class FakeOpenAI:
         )
 
     async def _handle(self, request: httpx2.Request) -> httpx2.Response:
-        self.requests.append(json.loads(request.content))
+        # A GET, such as the list of models, has no body.
+        self.requests.append(json.loads(request.content) if request.content else {})
         self.arrived.release()
         await self.may_answer.wait()
         reply = self._replies.pop(0)

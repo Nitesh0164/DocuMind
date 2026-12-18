@@ -58,6 +58,7 @@ def to_response(message: Message) -> MessageResponse:
         sources=message.sources,
         # The same rule as when it was answered: without a source, it is a refusal.
         refused=message.role is MessageRole.ASSISTANT and not message.sources,
+        model=message.model,
         created_at=message.created_at,
     )
 

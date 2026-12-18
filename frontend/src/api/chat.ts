@@ -1,6 +1,13 @@
 import { ApiError, request, requestAndRead } from './client.ts'
 import { readEvents } from './event-stream.ts'
-import type { ChatDone, ErrorBody, SavedChatList, SavedChatPage } from './types.ts'
+import type {
+  ChatDone,
+  ChatModelList,
+  ErrorBody,
+  ModelChoice,
+  SavedChatList,
+  SavedChatPage,
+} from './types.ts'
 
 // The server tries again by itself and then writes for up to a minute.
 const ANSWER_TIMEOUT_MS = 300_000
@@ -33,10 +40,12 @@ async function readAnswer(response: Response, onText: (text: string) => void): P
  * Asks a question and calls `onText` with each new piece of the answer.
  *
  * Every question costs money. So this never asks again by itself, whatever goes wrong.
+ * That also means: if the chosen model fails, no other model is asked in its place.
  */
 export function askQuestion(
   question: string,
   sessionId: string | null,
+  model: ModelChoice,
   signal: AbortSignal,
   onText: (text: string) => void,
 ): Promise<ChatDone> {
@@ -44,12 +53,17 @@ export function askQuestion(
     '/chat',
     {
       method: 'POST',
-      json: { question, session_id: sessionId },
+      json: { question, session_id: sessionId, model },
       signal,
       timeoutMs: ANSWER_TIMEOUT_MS,
     },
     (response) => readAnswer(response, onText),
   )
+}
+
+/** The models that can answer, the default first. Reading the list costs nothing. */
+export function listModels(signal: AbortSignal): Promise<ChatModelList> {
+  return request('/chat/models', { signal })
 }
 
 const CHATS_PER_PAGE = 20

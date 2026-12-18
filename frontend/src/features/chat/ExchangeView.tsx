@@ -35,9 +35,15 @@ function Question({ text, askedAt, initials }: { text: string; askedAt: Date; in
 }
 
 function Metrics({ result }: { result: NonNullable<Exchange['result']> }) {
-  const { metrics, answeredAt } = result
+  const { metrics, answeredAt, model } = result
   return (
     <p className="text-muted-foreground ml-auto flex flex-wrap justify-end gap-x-1.5 text-right text-[13px]">
+      {model && (
+        <>
+          <span title="The model that wrote this answer">{model}</span>
+          <span aria-hidden="true">·</span>
+        </>
+      )}
       {metrics && (
         <>
           <span title="Time until the answer was complete">{formatSeconds(metrics.latencyMs)}</span>

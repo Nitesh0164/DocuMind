@@ -59,3 +59,93 @@ This only shows the estimated cost. **With `--yes`, it asks the real OpenAI and 
   without metrics. It cannot be a baseline.
 - **Trial:** if `OPENAI_BASE_URL` leads to a fake OpenAI, the run uses yet another database and
   saves its result in the temporary folder of the system.
+
+## Testing the local model (Phase 7.3)
+
+`--answer-model local` lets the model in llama-server write the answers. It goes through the
+same `ChatService` as in the app, so the citation filter, the cost guard and the refusal rule
+are the same. The search (one embedding for each question) and the judge stay with OpenAI, so
+a local run still costs a little, and the estimate shows how much.
+
+```
+# from the repository root: start the model. LOCAL_MODEL_FILE is a file in the folder models/
+LOCAL_MODEL_FILE=<file>.gguf LOCAL_MODEL_NAME=<name> docker compose --profile local up -d llama
+# from backend/: the same name, so that the result is saved under the right model
+LOCAL_MODEL_NAME=<name> uv run python ../evals/run_evals.py --name local-<name> --answer-model local
+```
+
+The runner asks llama-server which model it runs and stops if the name is another one. It never
+falls back to OpenAI: if llama-server does not answer, the run is saved as incomplete.
+
+`compare_models.py` reads result files, which is free. It puts the runs side by side, checks
+that they did the same work (same questions, PDFs, index, prompts, judge, top-k, and the same
+retrieved pages for every question) and decides the gate:
+
+```
+uv run python ../evals/compare_models.py --base <untrained>.json --tuned <fine-tuned>.json \
+    --reference results/2026-12-16-baseline.json --out ../evals/results/<name>.md
+```
+
+| Requirement | Measure | Bar |
+|---|---|---|
+| Factual correctness | Answers with a judge score of 4 or 5, of 15 | At least 12, and not fewer than the untrained model |
+| Citation grounding | Answers that cite every expected page, of 15 | At least 12, and more than the untrained model |
+| Citation grounding | Citations that do not support their sentence | At most 1 |
+| Refusal quality | Right refusals, of the 5 questions without an answer | At least 4 |
+| Refusal quality | False refusals, of the 15 questions with an answer | At most 1 |
+| Refusal quality | Right decisions to answer or refuse, of 20 | Not fewer than the untrained model |
+
+A program cannot count the third line. A person reads the answers and the cited passages in the
+output file and gives the number with `--unsupported`. Until then the gate is not passed. If one
+line fails, `LOCAL_MODEL_ENABLED` stays `false`. The bars were fixed before the first run and
+must not be changed afterwards to let a model pass.
+
+### Result of 2026-12-18: incomplete, and the gate is not passed
+
+The fine-tuned model (Q8_0) was asked twice. Both runs stopped, so `compare_models.py` refuses them and
+there is no gate report. Nothing was repeated after that.
+
+| File in `results/` | What happened |
+|---|---|
+| `2026-12-18-local-tuned-incomplete-19815b5c.json` | Stopped at the first question: llama-server did not answer (`llm_unavailable`). No answers |
+| `2026-12-18-local-tuned-incomplete-22021286.json` | 8 answers (q01 to q08), then q09 failed with `llm_unavailable` |
+
+The 8 answers of the second file, next to the default model in `2026-12-16-baseline.json`. All 8
+questions are of the type `single`, and for each of them the search gave both models the same pages:
+
+| | Fine-tuned Qwen, Q8_0 | gpt-6-luna |
+|---|---|---|
+| Good answers (score 4 or 5) | 4 of 8 | 8 of 8 |
+| Citation hits | 5 of 8 | 8 of 8 |
+| Retrieval hits | 8 of 8 | 8 of 8 |
+| False refusals | 2 (q01, q04) | 0 |
+| Time for one answer | 20.2 to 123.6 s | 1.4 to 6.3 s |
+| Cost of the judge | $0.00026410 | |
+
+What the 4 bad answers were: q01 and q04 were refused, although the right page was among the passages.
+q06 and q07 say "The passages do not say ..." and cite the page that says it. These two count as citation
+hits, because that measure only compares page numbers. q02 is right, but cites page 5 for a fact of page 4.
+
+Two lines of the gate cannot pass any more, whatever the other 12 questions would have given. This is
+arithmetic on the incomplete file, not an output of `compare_models.py`:
+
+- **False refusals:** 2 already, and the bar is at most 1.
+- **Good answers:** 4 of the first 8. With all 7 other answerable questions right, that is 11, and the bar
+  is 12.
+
+So `LOCAL_MODEL_ENABLED` stays `false`. The model can only be tried by a developer, see "Try the model as
+a developer" in `finetune/README.md`.
+
+Limits of this result:
+
+- **8 of 20 questions.** No `reworded`, `multi` or `unanswerable` question was asked. Right refusals were
+  not measured at all.
+- **No run of the untrained model.** The lines of the gate that compare with it have no number, and nobody
+  can say from these files if training helped on these questions.
+- **No person counted the unsupported citations.** That line of the gate is open.
+- **One run, one judge.** The baseline of gpt-6-luna was judged on another day.
+- **Only Q8_0.** The Q4_K_M file was never asked.
+- **Why it stopped is not proven.** The log of llama-server shows that reading a prompt fell from about
+  100 tokens per second to 12, and writing from 17 tokens per second to 1. Then the app gave up
+  waiting (its limit is 120 seconds by default). Too little free memory would fit this pattern, but nobody
+  measured the memory at that time.

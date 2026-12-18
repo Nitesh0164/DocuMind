@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react'
-import type { ChatSource } from '@/api/types'
+import type { ChatModel, ChatSource, ModelChoice } from '@/api/types'
 
 /** One question and its answer. */
 export interface Exchange {
@@ -17,6 +17,8 @@ export interface Exchange {
     answeredAt: Date
     refused: boolean
     sources: ChatSource[]
+    /** The model that wrote it, if the server says so. */
+    model?: string | null
     /** Missing for saved answers, because the server does not tell us. */
     metrics?: { latencyMs: number; costUsd: string | null; isEstimate: boolean }
   }
@@ -39,6 +41,11 @@ export interface Chat {
   isAnswering: boolean
   draft: string
   setDraft: (draft: string) => void
+  /** What the server offers, the default first. One or none means: there is no choice. */
+  models: ChatModel[]
+  /** Who answers the next question. Always one of `models`, or the default. */
+  model: ModelChoice
+  setModel: (model: ModelChoice) => void
   /** Sends the draft to a chat. Does nothing while another answer is written. */
   ask: (chatId: string | null) => void
   stop: () => void

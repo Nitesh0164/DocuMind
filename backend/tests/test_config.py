@@ -131,10 +131,56 @@ def test_relative_upload_folder_starts_at_the_repository_root(
 
 
 def test_docker_opens_every_port_only_to_this_machine() -> None:
-    """ChromaDB and Redis have no login. Without 127.0.0.1, others in the network get in."""
+    """ChromaDB, Redis and llama-server have no login. Without 127.0.0.1, others get in."""
     compose = (ENV_EXAMPLE.parent / "docker-compose.yml").read_text(encoding="utf-8")
     ports = re.findall(r'^\s+- "([^"]*:\d+)"\s*$', compose, flags=re.MULTILINE)
 
-    assert len(ports) == compose.count("ports:") == 5
+    assert len(ports) == compose.count("ports:") == 6
     assert all(port.startswith("127.0.0.1:") for port in ports)
     assert "network_mode" not in compose
+
+
+def test_the_local_model_is_off_and_openai_is_the_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("LOCAL_MODEL_ENABLED", "LOCAL_MODEL_EXPERIMENTAL", "OPENAI_MODEL"):
+        monkeypatch.delenv(name, raising=False)
+
+    settings = Settings(_env_file=None)
+
+    assert settings.local_model_enabled is False
+    assert settings.local_model_experimental is False
+    assert settings.openai_model == "gpt-6-luna"
+    assert settings.local_model_url.host == "127.0.0.1"  # never a public address by default
+    assert Settings(_env_file=ENV_EXAMPLE).local_model_enabled is False
+    assert Settings(_env_file=ENV_EXAMPLE).local_model_experimental is False
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("LOCAL_MODEL_TIMEOUT_SECONDS", "0"),
+        ("LOCAL_MODEL_TIMEOUT_SECONDS", "601"),
+        ("LOCAL_MODEL_MAX_CONCURRENT", "0"),
+        ("LOCAL_MODEL_MAX_CONCURRENT", "9"),
+        ("LOCAL_MODEL_NAME", ""),
+    ],
+)
+def test_limits_of_the_local_model_are_checked(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValidationError, match=name.lower()):
+        Settings(_env_file=None)
+
+
+def test_the_local_model_starts_only_when_asked_for() -> None:
+    """`make up` must not need a model file of 1.6 GB."""
+    compose = (ENV_EXAMPLE.parent / "docker-compose.yml").read_text(encoding="utf-8")
+    llama = compose.split("\n  llama:\n")[1].split("\n  api:\n")[0]
+
+    assert 'profiles: ["local"]' in llama
+    assert "./models:/models:ro" in llama
+    assert "LOCAL_MODEL_ENABLED: ${LOCAL_MODEL_ENABLED:-false}" in compose
+    assert "LOCAL_MODEL_EXPERIMENTAL: ${LOCAL_MODEL_EXPERIMENTAL:-false}" in compose

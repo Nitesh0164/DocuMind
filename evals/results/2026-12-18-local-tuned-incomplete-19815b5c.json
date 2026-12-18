@@ -1,0 +1,44 @@
+{
+  "name": "local-tuned",
+  "started_at": "2026-12-18T12:33:05.192218Z",
+  "trial": false,
+  "complete": false,
+  "failure": "q01: llm_unavailable",
+  "config": {
+    "answer_model": "documind-qwen2.5-1.5b-q8_0",
+    "judge_model": "gpt-6-luna",
+    "embedding_model": "text-embedding-3-small",
+    "answer_prompt": "answer@1",
+    "judge_prompt": "judge@1",
+    "top_k": 5,
+    "chunk_tokens": 512,
+    "overlap_tokens": 64,
+    "questions_sha256": "e8ac70d4a535f5ce505f667dee44d131a640f401c5cafef0c15eac551aa91808",
+    "documents": [
+      {
+        "file": "employee-handbook.pdf",
+        "sha256": "53e1beb9279a3471402594732458b4e7ccd811fa4f3bc2cdd00e407b484c35c5",
+        "chunks": 17,
+        "index_id": "23dc19b7-2a3e-4118-be49-d382ade09a23"
+      },
+      {
+        "file": "product-manual.pdf",
+        "sha256": "29340cf612b6fb9bb868a2217ef6bbbe517634f5a80202495878ab9a97bf4b0a",
+        "chunks": 16,
+        "index_id": "1ff1e002-b519-4fb2-9c03-0e6582d7885e"
+      },
+      {
+        "file": "security-policy.pdf",
+        "sha256": "3eba5114f2b74d63f083b8d9f65ec0018ca53c53409fa822fd323b82c49344d2",
+        "chunks": 12,
+        "index_id": "9196ff83-2bcc-45db-83a7-fafd987a4d55"
+      }
+    ],
+    "git_commit": "36924ca98b7110fe6009e30081c30599754c567a",
+    "git_dirty": false
+  },
+  "index_cost_usd": "0",
+  "metrics": null,
+  "comparison": null,
+  "results": []
+}

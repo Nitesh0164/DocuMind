@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -26,11 +26,18 @@ from run_evals import (
 )
 from sqlalchemy import make_url
 
-from app.llm.base import LLMUnavailableError
-from app.schemas.chat import ChatDone, ChatText
+from app.ingestion.pdf import PdfChunk
+from app.llm.base import LLMUnavailableError, TokenUsage
+from app.llm.local_provider import LocalProvider
+from app.llm.openai_embeddings import EMBEDDING_MODEL
+from app.llm.pricing import EMBEDDING_PRICES, calculate_cost
+from app.llm.tokenizer import load_tokenizer
+from app.models import UserRole
+from app.schemas.chat import ChatDone, ChatSource, ChatText, ModelChoice
 from app.services.chat import ChatService
+from app.services.retrieval import Passage
 from app.vectorstore.chroma import collection_name
-from tests.llm_fakes import FakeOpenAI
+from tests.llm_fakes import FakeOpenAI, Reply
 from tests.llm_fakes import answer as openai_answer
 from tests.test_llm_service import FakeGuard, make_service
 
@@ -234,30 +241,49 @@ async def test_refusal_needs_no_judge(question: Question, score: int | None) -> 
 class FakeChat(ChatService):
     """Answers with a refusal that cost something."""
 
-    def __init__(self, cost: Decimal | None) -> None:
+    def __init__(self, cost: Decimal | None, sources: list[ChatSource] | None = None) -> None:
         self.cost = cost
+        self.sources = sources or []
+        self.asked: list[ModelChoice] = []
 
     async def answer(
-        self, user_id: UUID, question: str, session_id: UUID | None
+        self,
+        user_id: UUID,
+        question: str,
+        session_id: UUID | None,
+        model: ModelChoice = "default",
+        role: UserRole | None = None,
     ) -> AsyncGenerator[ChatText | ChatDone]:
+        self.asked.append(model)
         yield ChatText(text="I do not know.")
         yield ChatDone(
-            session_id=uuid4(), message_id=uuid4(), refused=True, sources=[], cost_usd=self.cost
+            session_id=uuid4(),
+            message_id=uuid4(),
+            refused=not self.sources,
+            sources=self.sources,
+            cost_usd=self.cost,
         )
 
 
-async def evaluate(cost: Decimal | None, monkeypatch: pytest.MonkeyPatch) -> QuestionResult:
+async def evaluate(
+    cost: Decimal | None,
+    monkeypatch: pytest.MonkeyPatch,
+    chat: FakeChat | None = None,
+    found: Sequence[Passage] = (),
+    model: ModelChoice = "default",
+) -> QuestionResult:
     async def costs_of_the_judge(*_: object) -> run_evals.Costs:
         return run_evals.Costs(total=Decimal("0.00002"), is_estimate=True)
 
     monkeypatch.setattr(run_evals, "read_costs", costs_of_the_judge)
     evaluator = object.__new__(Evaluator)
     evaluator.__dict__.update(
-        _chat=FakeChat(cost),
-        _retrieval=SimpleNamespace(found=[]),
+        _chat=chat or FakeChat(cost),
+        _retrieval=SimpleNamespace(found=found),
         _run_id="1",
         _sessions=None,
         _user_id=uuid4(),
+        _model=model,
     )
     return await evaluator.evaluate(UNKNOWN)
 
@@ -272,6 +298,92 @@ async def test_chat_tells_its_own_cost(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_unknown_cost_stops_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(StopError, match="cost"):
         await evaluate(None, monkeypatch)
+
+
+@pytest.mark.parametrize("model", ["default", "local"])
+async def test_the_chosen_model_is_asked_through_the_chat_of_the_app(
+    monkeypatch: pytest.MonkeyPatch, model: ModelChoice
+) -> None:
+    chat = FakeChat(Decimal(0))
+
+    await evaluate(Decimal(0), monkeypatch, chat, model=model)
+
+    assert chat.asked == [model]
+
+
+async def test_the_text_of_each_cited_passage_is_kept_for_reading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    found = [
+        Passage(uuid4(), uuid4(), "a.pdf", page, text) for page, text in [(1, "One"), (2, "Two")]
+    ]
+    cited = [
+        ChatSource(
+            number=2,
+            document_id=found[1].document_id,
+            chunk_id=found[1].chunk_id,
+            filename="a.pdf",
+            page=2,
+        )
+    ]
+
+    result = await evaluate(Decimal(0), monkeypatch, FakeChat(Decimal(0), cited), found)
+
+    assert (result.cited_pages, result.cited_texts) == ([P2], ["Two"])  # not the uncited one
+
+
+def test_old_results_without_the_cited_texts_can_still_be_read() -> None:
+    old = result().model_dump(mode="json")
+    del old["cited_texts"]
+
+    assert QuestionResult.model_validate(old).cited_texts == []
+
+
+# --- The local model ---
+
+
+def models_reply(*names: str) -> httpx2.Response:
+    data = [{"id": name, "object": "model", "created": 1, "owned_by": "llamacpp"} for name in names]
+    return httpx2.Response(200, json={"object": "list", "data": data})
+
+
+async def test_local_run_needs_the_model_that_its_result_will_name() -> None:
+    await run_evals.check_local_model(FakeOpenAI(models_reply("tuned")).client, "tuned")
+
+    problems: list[tuple[Reply, str]] = [
+        (models_reply("base"), "llama-server runs base"),
+        (models_reply(), "no model"),
+        (httpx2.ConnectError("refused"), "does not answer"),
+    ]
+    for served, message in problems:
+        with pytest.raises(StopError, match=message):
+            await run_evals.check_local_model(FakeOpenAI(served).client, "tuned")
+
+
+def pdf() -> run_evals.Pdf:
+    chunk = PdfChunk(page=1, text="Cats sleep 15 hours. " * 20, tokens=[1] * 100)
+    return run_evals.Pdf(Path("a.pdf"), "1", [chunk, chunk])
+
+
+def test_local_answers_cost_only_the_search_but_the_judge_is_still_paid() -> None:
+    luna = FakeOpenAI().provider()
+    local = LocalProvider(FakeOpenAI().client, "tuned", timeout=5, max_concurrent=1)
+    questions = [QUESTION, UNKNOWN]
+
+    paid = run_evals.estimate_cost(luna, luna, [pdf()], questions, 5, index_exists=True)
+    free = run_evals.estimate_cost(local, luna, [pdf()], questions, 5, index_exists=True)
+
+    assert free.judge == paid.judge > 0
+    assert 0 < free.answers < paid.answers  # the embedding of each question is left
+    assert free.answers == sum(
+        calculate_cost(
+            EMBEDDING_PRICES[EMBEDDING_MODEL],
+            TokenUsage(len(load_tokenizer()(question.question)), 0),
+        )
+        for question in questions
+    )
+    # The budget must hold the largest single call. Without paid answers, that is the judge.
+    assert 0 < free.largest_reservation < paid.largest_reservation
 
 
 # --- Which runs count ---
@@ -390,3 +502,12 @@ def test_nothing_is_paid_by_default() -> None:
     parsed: argparse.Namespace = run_evals.parse_arguments(["--name", "baseline"])
 
     assert (parsed.yes, parsed.top_k, parsed.compare_to) == (False, 5, None)
+    assert parsed.answer_model == "default"  # OpenAI, unless the local model is asked for
+
+
+def test_the_local_model_is_chosen_by_name_only() -> None:
+    parsed = run_evals.parse_arguments(["--name", "x", "--answer-model", "local"])
+
+    assert parsed.answer_model == "local"
+    with pytest.raises(SystemExit):
+        run_evals.parse_arguments(["--name", "x", "--answer-model", "gpt-9"])

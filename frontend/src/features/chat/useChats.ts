@@ -1,5 +1,5 @@
-import { useInfiniteQuery } from '@tanstack/react-query'
-import { getChat, listChats } from '@/api/chat'
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
+import { getChat, listChats, listModels } from '@/api/chat'
 
 export const CHATS_KEY = ['chats']
 export const chatKey = (chatId: string | null) => ['chat', chatId]
@@ -8,6 +8,18 @@ export const chatKey = (chatId: string | null) => ['chat', chatId]
 const CURSORS = {
   initialPageParam: null as string | null,
   getNextPageParam: (last: { next_cursor: string | null }) => last.next_cursor,
+}
+
+/**
+ * The models that can answer. Only the server's settings change this list, so it is asked
+ * for once per visit. Until it arrives, and if it cannot be read, there is no choice.
+ */
+export function useChatModels() {
+  return useQuery({
+    queryKey: ['chat-models'],
+    queryFn: ({ signal }) => listModels(signal),
+    staleTime: Infinity,
+  })
 }
 
 /** The saved chats, the last used first. The sidebar and the page with all chats share them. */

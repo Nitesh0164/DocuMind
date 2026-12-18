@@ -5,7 +5,9 @@ from collections.abc import AsyncIterator
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from app.core.config import Settings
 from app.main import create_app
+from app.models import UserRole
 from app.services.chat import ChatService
 
 
@@ -47,3 +49,38 @@ async def test_startup_creates_the_chat_service_and_shutdown_works() -> None:
 
     async with app.router.lifespan_context(app):
         assert isinstance(app.state.chat_service, ChatService)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "experimental", "for_users", "for_admins"),
+    [
+        (False, False, [], []),
+        # For developers: the gate is not passed, so only admins get it, and it is marked.
+        (False, True, [], [("local", True)]),
+        # The gate is passed: everybody gets it, and nothing is experimental about it.
+        (True, False, [("local", False)], [("local", False)]),
+        (True, True, [("local", False)], [("local", False)]),
+    ],
+)
+async def test_switches_decide_who_is_offered_the_local_model(
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    experimental: bool,
+    for_users: list[tuple[str, bool]],
+    for_admins: list[tuple[str, bool]],
+) -> None:
+    settings = Settings(
+        _env_file=None, local_model_enabled=enabled, local_model_experimental=experimental
+    )
+    monkeypatch.setattr("app.main.get_settings", lambda: settings)
+    app = create_app()
+
+    async with app.router.lifespan_context(app):
+        service: ChatService = app.state.chat_service
+        offered = {
+            role: [(model.id, model.experimental) for model in service.models(role)]
+            for role in UserRole
+        }
+
+    default = ("default", False)  # always there, always the first
+    assert offered == {UserRole.USER: [default, *for_users], UserRole.ADMIN: [default, *for_admins]}

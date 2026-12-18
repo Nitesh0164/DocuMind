@@ -31,6 +31,7 @@ function messagesOf(...names: string[]): SavedMessage[] {
         role: 'assistant',
         content: `Answer ${name} [1].`,
         sources: [SOURCE],
+        model: 'gpt-6-luna',
       },
     ] satisfies SavedMessage[]
   })
@@ -52,8 +53,14 @@ function doneEvent(chatId: string, messageId: string): Response {
 
 type Answers = Record<string, (sent: FakeRequest) => Response | Promise<Response>>
 
-/** Answers by the start of the path. The longest one that fits wins. */
-function backendWith(answers: Answers) {
+/**
+ * Answers by the start of the path. The longest one that fits wins.
+ *
+ * "/chat" stands for a question. The list of models has the same start, so it gets its own
+ * line: otherwise it would take the answer that a test has prepared for the question.
+ */
+function backendWith(given: Answers) {
+  const answers: Answers = { '/chat/models': workingBackend, ...given }
   return fakeApi((sent) => {
     const path = Object.keys(answers)
       .filter((start) => sent.path.startsWith(start))
@@ -86,6 +93,7 @@ describe('a saved chat', () => {
     expect(first).toHaveTextContent('Answer A [1].')
     expect(screen.getAllByText(/2026/)).not.toHaveLength(0)
     expect(screen.queryByText(/Cost|\$/)).not.toBeInTheDocument() // the API does not tell it
+    expect(screen.getAllByText('gpt-6-luna')).toHaveLength(2) // but it tells who answered
     expect(sidebar().getByRole('link', { name: 'Title of one' })).toHaveAttribute(
       'aria-current',
       'page',
@@ -137,6 +145,7 @@ describe('a saved chat', () => {
     expect(requests.find(({ method }) => method === 'POST')?.body).toEqual({
       question: 'Question B?',
       session_id: 'one',
+      model: 'default',
     })
 
     // The window gets the focus again: the saved chat is loaded with the new answer in it.

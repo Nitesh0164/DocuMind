@@ -68,12 +68,16 @@ files = [
     "tests",
     "migrations",
     "../evals/run_evals.py",
+    "../evals/compare_models.py",
+    "../finetune/make_dataset.py",
+    "../finetune/teacher.py",
+    "../finetune/training.py",
     "../sample_data/build_pdfs.py",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["../evals"] # for tests/test_run_evals.py
+pythonpath = ["../evals", "../finetune"] # for test_run_evals.py and the tests of finetune
 # Integration tests are skipped unless asked for with `-m integration`.
 addopts = ["--strict-markers", "--strict-config", "-m", "not integration"]
 markers = ["integration: needs the running Docker stack"]

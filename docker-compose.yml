@@ -27,6 +27,15 @@ x-backend: &backend
     MAX_VIDEO_SECONDS: ${MAX_VIDEO_SECONDS:-180}
     MAX_PDF_PAGES: ${MAX_PDF_PAGES:-500}
     CHROMA_URL: http://chroma:8000
+    # The fine-tuned model in the service "llama". Off unless .env switches it on, and then
+    # start that service too: `docker compose --profile local up -d`.
+    LOCAL_MODEL_ENABLED: ${LOCAL_MODEL_ENABLED:-false}
+    # For developers: admins can choose the model although it has not passed the gate.
+    LOCAL_MODEL_EXPERIMENTAL: ${LOCAL_MODEL_EXPERIMENTAL:-false}
+    LOCAL_MODEL_URL: http://llama:8080
+    LOCAL_MODEL_NAME: ${LOCAL_MODEL_NAME:-documind-qwen2.5-1.5b-q8_0}
+    LOCAL_MODEL_TIMEOUT_SECONDS: ${LOCAL_MODEL_TIMEOUT_SECONDS:-120}
+    LOCAL_MODEL_MAX_CONCURRENT: ${LOCAL_MODEL_MAX_CONCURRENT:-1}
   volumes:
     # Shared: the API saves uploaded files here, and the worker will read them.
     - uploads_data:/app/uploads
@@ -91,6 +100,51 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  llama:
+    # The fine-tuned model, served by llama.cpp with the API of OpenAI. Not started by
+    # `make up`: only `docker compose --profile local up -d llama` starts it.
+    profiles: ["local"]
+    # Pinned by its checksum: the tag "server" moves with every build of llama.cpp.
+    image: ghcr.io/ggml-org/llama.cpp:server@sha256:b5197d09c3a2c93bd2b8348b4e9c1080975213ed101f3af1b96276f27ab9a30b
+    command:
+      - --model
+      - /models/${LOCAL_MODEL_FILE:-documind-qwen2.5-1.5b.Q8_0.gguf}
+      - --alias
+      - ${LOCAL_MODEL_NAME:-documind-qwen2.5-1.5b-q8_0}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      # Tokens for the prompt and the answer together. Five passages need about 3,000.
+      - --ctx-size
+      - "8192"
+      # One answer at a time. The app waits in its own queue: LOCAL_MODEL_MAX_CONCURRENT.
+      - --parallel
+      - "1"
+      # Read the whole file into memory at the start. The default (mmap) reads it in small
+      # pieces, which takes many minutes through a folder that is shared with Windows.
+      - --load-mode
+      - none
+      - --no-ui
+      # Without this, any web page that is open in a browser on this machine could use it.
+      - --cors-origins
+      - localhost
+    ports:
+      # llama-server has no login, so only this machine may reach it. Never remove 127.0.0.1.
+      # 8081 on this machine, because 8080 is often taken by another program.
+      - "127.0.0.1:8081:8080"
+    volumes:
+      # The GGUF files are not in Git. See finetune/README.md for where they come from.
+      - ./models:/models:ro
+    healthcheck:
+      # 503 while the model is still loading. From a folder that is shared with Windows, a
+      # file of 1.9 GB needed nearly 5 minutes.
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 420s
 
   api:
     <<: *backend

@@ -22,6 +22,7 @@ export function toExchanges(pages: SavedChatPage[]): Exchange[] {
           answeredAt: new Date(message.created_at),
           refused: message.refused,
           sources: message.sources,
+          model: message.model,
         },
       })
       question = null
