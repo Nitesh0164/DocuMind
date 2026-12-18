@@ -166,11 +166,13 @@ class LLMProvider(PaidModel, Protocol):
         *,
         max_output_tokens: int,
         tools: Sequence[ToolSpec] = (),
+        max_attempts: int | None = None,
     ) -> LLMResult:
         """Return the model's answer, or raise an LLMError.
 
         With `tools`, the answer can be a request to call some of them: see
         LLMResult.tool_calls. A provider that cannot do this raises an LLMError.
+        `max_attempts` can only lower the number of attempts of the provider, never raise it.
         """
         ...
 

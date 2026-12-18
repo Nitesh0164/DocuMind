@@ -1,0 +1,228 @@
+"""What all tools of the agent share, and the one place that runs them.
+
+A call of a tool is text that a model wrote. The model has read documents and web pages
+that anybody could have written, so its call is checked like input from a stranger:
+
+1. The name must be one of our tools, and the tool must be offered in this run.
+2. The arguments must fit the tool exactly. Unknown fields are refused.
+3. The same call is not made twice, and each tool has a limit per run.
+4. The tool gets a time limit, and its result must fit into the room that is left.
+
+Whatever goes wrong, the model gets a short message and the run goes on. Only the daily
+limit of the user ends the run.
+"""
+
+import asyncio
+import json
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, ClassVar, Generic, TypeVar
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from app.core.logging import get_logger
+from app.llm.base import LLMError, ToolCall, ToolSpec
+from app.services.agent.budget import RunLimitError
+from app.services.agent.limits import TOOL_TIMEOUT_SECONDS
+from app.services.agent.run import MAX_SOURCES, AgentRun
+from app.services.llm import milliseconds_since
+from app.services.retrieval import SearchUnavailableError
+
+logger = get_logger(__name__)
+
+# The least room that a result needs: enough for every message about a problem.
+MIN_ROOM_BYTES = 400
+
+
+class Arguments(BaseModel):
+    """What the model may send to a tool. Each tool has a subclass."""
+
+    # forbid: a field that we do not know is an error, not something to ignore.
+    # strict: "5" is not accepted where a number is expected.
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, str_strip_whitespace=True)
+
+
+A = TypeVar("A", bound=Arguments)
+
+
+class ToolRefusedError(Exception):
+    """The call was not carried out, so it does not count. The text is for the model."""
+
+
+class ToolFailedError(Exception):
+    """The tool has started its work and could not finish it. The text is for the model.
+
+    It must hold nothing private and nothing from another system, such as its error text.
+    """
+
+
+@dataclass(frozen=True)
+class ToolOutcome:
+    content: str = field(repr=False)  # JSON for the model. Can quote private documents
+    ok: bool
+    note: str = field(repr=False)  # one line for the user, who sees each step
+    sources: tuple[int, ...] = ()  # the numbers of the sources that this step has shown
+
+
+class Tool(Generic[A]):
+    """A subclass sets the four names and writes run()."""
+
+    name: ClassVar[str]
+    description: ClassVar[str]  # tells the model when to use the tool
+    arguments: type[A]
+    max_per_run: ClassVar[int]
+    timeout_seconds: ClassVar[float] = TOOL_TIMEOUT_SECONDS
+
+    def spec(self) -> ToolSpec:
+        """What the model is told. The JSON Schema comes from the same class that checks
+        the arguments later, so the two cannot differ."""
+        return ToolSpec(self.name, self.description, _without_titles(self.arguments))
+
+    def available(self, run: AgentRun) -> bool:
+        """Is the tool offered in this run?"""
+        return True
+
+    async def run(self, arguments: A, run: AgentRun, room: int) -> ToolOutcome:
+        """Do the work. The content of the outcome may have at most `room` bytes.
+
+        Raises ToolRefusedError or ToolFailedError. A text that does not fit is left out as
+        a whole and counted in the result, never cut without saying so.
+        """
+        raise NotImplementedError
+
+
+def _without_titles(arguments: type[Arguments]) -> dict[str, Any]:
+    """Pydantic adds a title to everything. The model does not need them, and pays for them."""
+    schema = arguments.model_json_schema()
+    schema.pop("title", None)
+    for field_schema in schema.get("properties", {}).values():
+        field_schema.pop("title", None)
+    return schema
+
+
+def to_json(value: Mapping[str, object]) -> str:
+    """Compact, and letters such as "ü" stay as they are: both save room."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def size_of(content: str) -> int:
+    return len(content.encode())
+
+
+T = TypeVar("T")
+Entry = dict[str, object]
+
+
+def number_that_fit(
+    items: Sequence[T],
+    room: int,
+    make_entry: Callable[[T, int], Entry],
+    wrap: Callable[[list[Entry], int], Mapping[str, object]],
+) -> int:
+    """How many of the items, from the first one, fit into `room` bytes.
+
+    `make_entry` gets an item and the number of its source. `wrap` gets the entries and how
+    many items were left out, and returns the whole result. Here every item gets the longest
+    number, so the real result can only be smaller.
+    """
+    count = 0
+    for wanted in range(1, len(items) + 1):
+        entries = [make_entry(item, MAX_SOURCES) for item in items[:wanted]]
+        if size_of(to_json(wrap(entries, len(items) - wanted))) > room:
+            break
+        count = wanted
+    return count
+
+
+def _problem(message: str) -> ToolOutcome:
+    return ToolOutcome(to_json({"error": message}), ok=False, note=message)
+
+
+def _describe(error: ValidationError) -> str:
+    """Which arguments are wrong, without repeating what the model sent."""
+    problems = [
+        f"{'.'.join(str(part) for part in problem['loc']) or 'arguments'}: {problem['msg']}"
+        for problem in error.errors(include_input=False, include_url=False)[:3]
+    ]
+    return "The arguments are not valid. " + "; ".join(problems)
+
+
+class Toolbox:
+    def __init__(self, tools: Sequence[Tool[Any]]) -> None:
+        self._tools = {tool.name: tool for tool in tools}
+        if len(self._tools) != len(tools):
+            raise ValueError("Two tools have the same name")
+
+    def specs(self, run: AgentRun) -> list[ToolSpec]:
+        """The tools that the model is told about in this run."""
+        return [tool.spec() for tool in self._tools.values() if tool.available(run)]
+
+    async def run(self, call: ToolCall, run: AgentRun, room: int) -> ToolOutcome:
+        """Check the call and carry it out. Never raises for something the model did.
+
+        Raises DailyLimitError: then no further call of the run can work.
+        """
+        started_at = time.perf_counter()
+        outcome, reason = await self._run(call, run, room)
+        if size_of(outcome.content) > room:
+            # A mistake in the tool. Nothing is cut: the model is told that it got nothing.
+            logger.error("agent_result_too_large", tool=call.name[:50], room=room)
+            outcome, reason = _problem("The result did not fit. Answer with what you have."), "size"
+        # Never the arguments or the result: both can quote private documents.
+        logger.info(
+            "agent_tool_finished",
+            tool=call.name[:50] if call.name in self._tools else "unknown",
+            ok=outcome.ok,
+            reason=reason,
+            result_bytes=size_of(outcome.content),
+            sources=len(outcome.sources),
+            duration_ms=milliseconds_since(started_at),
+        )
+        return outcome
+
+    async def _run(self, call: ToolCall, run: AgentRun, room: int) -> tuple[ToolOutcome, str]:
+        """Return the outcome and, for the log, why it is what it is."""
+        tool = self._tools.get(call.name)
+        if tool is None or not tool.available(run):
+            return _problem("There is no such tool. Use only the tools you were given."), "unknown"
+        try:
+            arguments = tool.arguments.model_validate_json(call.arguments)
+        except ValidationError as error:
+            return _problem(_describe(error)), "arguments"
+        key = (tool.name, arguments.model_dump_json())
+        if key in run.calls_made:
+            return _problem("You have made this call already. Use the result you got."), "repeated"
+        if run.tool_runs.get(tool.name, 0) >= tool.max_per_run:
+            return _problem(
+                f"{tool.name} can be used {tool.max_per_run} times per question, and that"
+                " is used up. Answer with what you have."
+            ), "tool_limit"
+        if room < MIN_ROOM_BYTES:
+            return _problem(
+                "There is no room left for a result. Answer with what you have."
+            ), "room"
+
+        try:
+            async with asyncio.timeout(tool.timeout_seconds):
+                outcome = await tool.run(arguments, run, room)
+        except ToolRefusedError as error:
+            return _problem(str(error)), "refused"  # not counted: the model may correct it
+        except ToolFailedError as error:
+            outcome, reason = _problem(str(error)), "failed"
+        except RunLimitError as error:
+            outcome = _problem("There is no budget left for this tool. Answer with what you have.")
+            reason = f"run_limit_{error.limit}"
+        except TimeoutError:
+            outcome, reason = _problem("The tool took too long. Do not try it again."), "timeout"
+        except (LLMError, SearchUnavailableError) as error:
+            # Their messages are written for users. The model gets a neutral one.
+            outcome, reason = (
+                _problem("The tool failed. Do not try it again."),
+                type(error).__name__,
+            )
+        else:
+            reason = "done"
+        run.calls_made.add(key)
+        run.tool_runs[tool.name] = run.tool_runs.get(tool.name, 0) + 1
+        return outcome, reason

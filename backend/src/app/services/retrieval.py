@@ -6,6 +6,7 @@ document, and every ID it returns is looked up in PostgreSQL again.
 """
 
 from dataclasses import dataclass, field
+from decimal import Decimal
 from http import HTTPStatus
 from uuid import UUID
 
@@ -63,6 +64,13 @@ class RetrievalService:
         self._embeddings = embeddings
         self._vectors = vectors
         self._top_k = top_k  # only the evals use another value
+
+    def highest_cost(self, question: str) -> Decimal:
+        """The most that search() can reserve for this question.
+
+        A token is at least one byte, so a text never has more tokens than bytes.
+        """
+        return self._embeddings.highest_cost(len(question.encode()))
 
     async def search(self, owner_id: UUID, question: str) -> list[Passage]:
         """Return up to top_k passages, the best one first.

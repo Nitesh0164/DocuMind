@@ -117,6 +117,18 @@ def _log_retry(state: RetryCallState) -> None:
     logger.warning("llm_call_retried", attempt=state.attempt_number, **_describe(error))
 
 
+def allowed_attempts(own: int, wanted: int | None) -> int:
+    """How often one call may ask. A caller can ask for fewer attempts, but never for more.
+
+    The cost guard reserves money for exactly this number, so both must use this function.
+    """
+    if wanted is None:
+        return own
+    if wanted < 1:
+        raise ValueError("A call needs at least one attempt")
+    return min(own, wanted)
+
+
 async def ask_with_retries(
     ask_once: Callable[[], Awaitable[T]],
     *,
@@ -315,13 +327,14 @@ class ChatCompletionsProvider:
         *,
         max_output_tokens: int,
         tools: Sequence[ToolSpec] = (),
+        max_attempts: int | None = None,
     ) -> LLMResult:
         completion, uncertain_attempts = await ask_with_retries(
             lambda: self._ask_once(messages, max_output_tokens, tools),
             model=self._model,
             attempt_timeout=self._attempt_timeout,
             wait=self._wait,
-            attempts=self._attempts,
+            attempts=allowed_attempts(self._attempts, max_attempts),
         )
         return _to_result(completion, uncertain_attempts)
 

@@ -3874,3 +3874,119 @@ run in step 8.1g will show both, and the log line `llm_tokens_underestimated` re
 **Open for step 8.1c:** the approved limits do not fit together yet. The cost ceiling of a run is $0.01
 "including reservations", but a call with 32 KB of context reserves about $0.0135 for its three attempts.
 The loop needs a smaller context limit, fewer attempts for agent calls, or both.
+
+## 2026-12-18 — Phase 8.1b: The tools of the agent, and their limits
+
+**Built:** The three tools that read: `search_documents`, `summarize_document` and `web_search` (Tavily).
+Also the one place that checks and runs a call of the model, the budget of a run, and the limits of the web
+search. Nothing calls them yet: the loop is step 8.1c. The normal chat is unchanged.
+
+**Files:**
+- New: `backend/src/app/services/agent/` (`limits.py`, `budget.py`, `run.py`, `tools.py`,
+  `document_tools.py`, `web_tool.py`), `services/web_search.py`, `websearch/base.py`, `websearch/tavily.py`.
+- Changed: `core/config.py`, `llm/base.py`, `llm/openai_provider.py`, `llm/local_provider.py`,
+  `llm/prompts.py`, `services/llm.py`, `services/embeddings.py`, `services/retrieval.py`,
+  `repositories/usage.py`, `vectorstore/chroma.py`, `pyproject.toml`, `uv.lock`, `.env.example`.
+- Tests: `tests/agent_fakes.py`, `test_tavily.py`, `test_agent_budget.py`, `test_agent_tools.py`,
+  `test_agent_document_tools.py`, `test_agent_web_tool.py`, `integration/test_agent_tools.py`, and additions
+  to `test_openai_provider.py`, `test_llm_service.py`, `test_config.py`, `test_vector_store.py`, `conftest.py`.
+
+**How it works:**
+1. **`Toolbox.run(call, run, room)`** gets a call as the model wrote it. It checks, in this order: the
+   name is one of our tools and is offered in this run; the arguments fit a Pydantic class that forbids
+   unknown fields; the same call was not made before; the tool is below its limit per run; there is room
+   for a result. Then it runs the tool with a time limit of 15 seconds.
+2. Whatever goes wrong, the model gets `{"error": "..."}` and the run goes on. Only the daily limit of the
+   user ends the run.
+3. **`room`** is the number of bytes that the result may have. A tool takes whole passages while they fit.
+   What does not fit is left out as a whole and counted in the result (`left_out`), and the user sees the
+   same in the note of the step. No text is ever cut in the middle without a mark.
+4. **`Sources`** numbers everything that the model was really shown: passages, summaries and web pages.
+   A source is added only after we know that it fits. So a number that is not in the list is invented.
+5. **`search_documents`** uses the same `RetrievalService` as the chat, with the user ID of the run.
+6. **`summarize_document`** takes an alias such as `D1`. It reads the first parts of the document from
+   ChromaDB, at most 12,000 bytes, and asks the model for at most 200 words. The text is kept in
+   `media_texts`. For a long document the result says "only the first 5 of 30 parts were read".
+7. **`web_search`** is offered only if the user allowed it for this question. Its query may only hold
+   words that the user typed in the question. It can run once per run.
+8. **`WebSearchService`** saves a usage row with cost $0 before each search. The row is what the limits
+   count: 5 per user per day and 300 per month for everybody.
+9. **`RunBudget`** is asked before every call that costs. It reads what the run has cost from the usage
+   rows, and refuses a call if `spent + reserved + kept for the answer` is above $0.01.
+10. **`max_attempts`** is a new argument of `complete()` and `estimate()`. The agent uses 2.
+
+**Key concepts:**
+- **Tool call validation:** the model has read texts from strangers, so its call is input from a stranger.
+  An allow-list for the name and a strict schema for the arguments are the two checks.
+- **Capability by alias:** the model only knows `D1`, never a document ID or a user ID. The run maps the
+  alias to a document of this user. So the model cannot even name the data of somebody else.
+- **Atomic quota:** count and insert must happen as one step. Otherwise two searches at the same moment
+  both read "4 of 5" and both go on. Here one transaction takes a lock, counts, inserts and commits.
+- **Advisory lock (`pg_advisory_xact_lock`):** a lock on a number that the callers agree on, not on a row.
+  It is needed for the monthly limit of all users, because no single row stands for "everybody".
+- **Reserve, then settle:** the row is written before the search. If the service has certainly not
+  searched (no connection, or status 4xx), the row is removed. In every other case it stays.
+- **Data minimisation for the web:** the query is checked against the words of the question. Nothing from
+  a document can be in it, because the model is not the one who decides that.
+- **SSRF:** a server that opens an address it was given can be made to call internal addresses. We never
+  open a page that was found and follow no redirect, so this cannot happen here.
+- **Cache key:** a summary is found again only for the same document row (one user), the same checksum of
+  the file and of the text that was read, the same model and the same prompt version.
+
+**Decisions:**
+- **The budget reads the usage rows, it does not count itself.** Rejected: adding up costs in memory. The
+  rows also hold embeddings, retries and reservations of calls that failed, so nothing can be forgotten.
+- **The web query may only use the user's own words.** Rejected: only blocking the search after a document
+  was read. File names are private too, and they are in the first message of every run.
+- **A long document is summarized from its beginning, and this is said.** Rejected: several model calls
+  for one summary (map-reduce). Summaries count in the five model calls of a run.
+- **No retry for a web search.** Tavily's documentation does not say if a failed request costs a credit.
+- **Tavily with plain `httpx`**, which moved from the dev to the main dependencies. No new package.
+
+**Commands:**
+```
+cd backend
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+uv run pytest tests/test_tavily.py tests/test_agent_budget.py tests/test_agent_tools.py tests/test_agent_document_tools.py tests/test_agent_web_tool.py
+uv run pytest -m integration tests/integration/test_agent_tools.py
+```
+
+**Verified:** ruff, ruff format and mypy (180 files) are clean. 699 unit tests in 21 files passed: the new
+ones and those of every module that changed. 62 integration tests passed: the new file, the cost guard, the
+search and the chat. The complete unit suite and the other integration tests were not run, because only
+targeted tests were asked for. No call to OpenAI or Tavily was made, and llama-server was not started.
+
+**Numbers from the code (prices of gpt-6-luna, not from a bill):**
+- The three tool descriptions have 411, 479 and 520 bytes. They are sent with every step of a run.
+- The largest summary call reserves $0.00365 for two attempts. A typical one costs about $0.0005.
+- An answer with the full 16,384 bytes reserves $0.0046 to $0.0051, for 500 to 1,000 output tokens.
+
+**Not verified:** a real search at Tavily and a real summary by gpt-6-luna. The Tavily request follows its
+OpenAPI description, which was read on 2026-12-18. Step 8.1g makes the first real calls, after approval.
+
+**Interview Q&A:**
+1. *How do you make a quota safe against requests at the same time?* I count and insert in one transaction
+   that holds a lock. For a limit per user a row lock is enough. For a limit of all users I use an advisory
+   lock in PostgreSQL. A test starts twelve searches at once with a limit of five, and exactly five pass.
+2. *How do you keep private data out of a web search that a model writes?* I do not trust the model with
+   it. The query may only contain words from the user's question, and code checks that. The search is also
+   off by default, needs the user's yes for each question, and runs once.
+3. *What happens when a tool result does not fit into the context?* Whole items are taken while they fit.
+   The rest is left out, and the result says how many. The model is told to say so, and the user sees it
+   in the step. Cutting a text silently could change what it means.
+
+**Gotchas:**
+- **A setting that is new can pick up an old value.** `.env.example` has `TAVILY_API_KEY=tvly-...` since
+  Phase 0. As soon as the setting exists, that value is read. It is now treated as "no key".
+- **Tests read the developer's `.env` for every variable they do not set.** `tests/conftest.py` now sets
+  `WEB_SEARCH_ENABLED=false` and an empty key, so no test can reach the real service.
+- **One limit for money needs one way of counting.** `estimate()` and `complete()` now share
+  `allowed_attempts()`. If they disagreed, the budget would allow a call that reserves more.
+- **A source number must not be given before the text is shown.** Otherwise the model could cite a
+  passage that it never saw. So the fit is checked first, with the longest number that a source can have.
+- **One test expected the wrong thing, not the code.** A summary with $0.004 already spent still fits into
+  the run. The test now uses $0.0049.
+
+**Open for step 8.1c:** the 15 seconds for a tool can stop a summary whose model call is still running.
+Then the whole reservation stays as cost. Real runs in 8.1g will show if 15 seconds are enough.
+`docker-compose.yml` does not pass the new settings yet. That comes with the wiring in 8.1d.

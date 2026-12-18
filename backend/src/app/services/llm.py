@@ -16,6 +16,7 @@ from app.llm.base import (
     StreamStarted,
     ToolSpec,
 )
+from app.llm.openai_provider import allowed_attempts
 from app.llm.pricing import CallCost, Charge, charge_for, expected_usage, highest_usage
 from app.llm.prompts import Prompt
 from app.llm.tracing import LLMTracer
@@ -54,6 +55,7 @@ class LLMService:
         messages: Sequence[ChatMessage],
         max_output_tokens: int,
         tools: Sequence[ToolSpec] = (),
+        max_attempts: int | None = None,
     ) -> CallCost:
         """What complete() with the same arguments will reserve, and about what it costs.
 
@@ -64,9 +66,10 @@ class LLMService:
             messages, max_output_tokens, self._provider.expected_image_tokens, tools=tools
         )
         highest = self._highest_charge(messages, max_output_tokens, tools)
+        attempts = allowed_attempts(self._provider.max_attempts, max_attempts)
         return CallCost(
             expected=charge_for(self._provider.price, usage).cost,
-            reserved=highest.times(self._provider.max_attempts).cost,
+            reserved=highest.times(attempts).cost,
         )
 
     async def check_budget(
@@ -89,19 +92,22 @@ class LLMService:
         prompt: Prompt | None = None,
         max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
         tools: Sequence[ToolSpec] = (),
+        max_attempts: int | None = None,
     ) -> LLMResult:
         """Ask the model, or raise DailyLimitError or LLMError.
 
         `operation` names the reason in cost reports, such as "chat". `prompt` is the one
         that `messages` were made from. Only its name and version are recorded. With
         `tools`, the model may ask for one of them instead of answering. Nothing here runs
-        a tool: the caller decides that.
+        a tool: the caller decides that. `max_attempts` lowers the number of attempts, and
+        with it the money that is reserved.
         """
         price = self._provider.price
         highest = self._highest_charge(messages, max_output_tokens, tools)  # per attempt
+        attempts = allowed_attempts(self._provider.max_attempts, max_attempts)
         reservation = await self._guard.reserve(
             self._provider,
-            highest.times(self._provider.max_attempts),
+            highest.times(attempts),
             operation=operation,
             user_id=user_id,
         )
@@ -117,7 +123,7 @@ class LLMService:
         started_at = time.perf_counter()
         try:
             result = await self._provider.complete(
-                messages, max_output_tokens=max_output_tokens, tools=tools
+                messages, max_output_tokens=max_output_tokens, tools=tools, max_attempts=attempts
             )
         except BaseException as error:  # also when the user leaves and the call is cancelled
             trace.fail(type(error).__name__)

@@ -320,3 +320,28 @@ def test_arguments_of_a_call_are_not_in_repr() -> None:
 
     assert "private words" not in repr(call)
     assert "private words" not in repr(ChatMessage("assistant", "", tool_calls=(call,)))
+
+
+# --- Fewer attempts for one call (Phase 8)
+
+
+@pytest.mark.parametrize(("wanted", "made"), [(None, 3), (2, 2), (1, 1), (7, 3)])
+async def test_caller_can_lower_the_number_of_attempts_but_never_raise_it(
+    wanted: int | None, made: int
+) -> None:
+    openai = FakeOpenAI(error(500), error(500), error(500), answer())
+
+    with pytest.raises(LLMUnavailableError) as failed:
+        await openai.provider().complete(MESSAGES, max_output_tokens=50, max_attempts=wanted)
+
+    assert len(openai.requests) == made
+    assert failed.value.uncertain_attempts == made
+
+
+async def test_call_without_an_attempt_is_a_mistake_in_our_code() -> None:
+    openai = FakeOpenAI(answer())
+
+    with pytest.raises(ValueError, match="at least one attempt"):
+        await openai.provider().complete(MESSAGES, max_output_tokens=50, max_attempts=0)
+
+    assert openai.requests == []

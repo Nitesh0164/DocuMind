@@ -23,6 +23,9 @@ os.environ["CHROMA_URL"] = "http://chroma.test:8000"
 os.environ["LANGFUSE_PUBLIC_KEY"] = ""  # no tracing
 os.environ["LANGFUSE_SECRET_KEY"] = ""
 os.environ["LANGFUSE_CAPTURE_CONTENT"] = "false"
+os.environ["AGENT_ENABLED"] = "false"
+os.environ["WEB_SEARCH_ENABLED"] = "false"
+os.environ["TAVILY_API_KEY"] = ""  # no test may ever reach the real service
 
 from app.core.logging import configure_logging  # noqa: E402
 

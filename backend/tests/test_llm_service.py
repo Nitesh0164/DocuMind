@@ -167,6 +167,30 @@ async def test_call_without_tools_asks_for_none(guard: FakeGuard, read_logs: Rea
     assert line["tools_asked"] == []
 
 
+async def test_call_with_fewer_attempts_reserves_less_and_tries_less(guard: FakeGuard) -> None:
+    openai = FakeOpenAI(error(500), error(500), answer())
+    service = make_service(openai, guard)
+    estimate = service.estimate(MESSAGES, 1000, max_attempts=2)
+
+    with pytest.raises(LLMError):
+        await service.complete(MESSAGES, operation="agent", user_id=USER_ID, max_attempts=2)
+
+    assert guard.reserved == HIGHEST.times(2)
+    assert estimate.reserved == HIGHEST.times(2).cost  # the agent knows it beforehand
+    assert len(openai.requests) == 2
+    # Both attempts may have been billed, and no more than what was reserved.
+    assert guard.settled == (HIGHEST.times(2), True)
+
+
+async def test_more_attempts_than_the_provider_has_are_not_reserved(guard: FakeGuard) -> None:
+    service = make_service(FakeOpenAI(answer()), guard)
+
+    await service.complete(MESSAGES, operation="agent", user_id=USER_ID, max_attempts=9)
+
+    assert guard.reserved == HIGHEST.times(3)
+    assert service.estimate(MESSAGES, 1000, max_attempts=9).reserved == HIGHEST.times(3).cost
+
+
 async def test_output_is_limited_by_default(guard: FakeGuard) -> None:
     openai = FakeOpenAI(answer())
 
