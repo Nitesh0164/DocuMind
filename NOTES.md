@@ -4113,3 +4113,125 @@ for. No call to OpenAI or Tavily was made, and llama-server was not started.
   how often it happens.
 - 8.1d must refuse `agent` together with `model: "local"`, pass the new settings in `docker-compose.yml`,
   and back up the database before the migration.
+
+## 2026-12-18 — Phase 8.1d: The agent in the API
+
+**Built:** A question can now ask for the agent: `POST /api/v1/chat` with `"agent": true`. Each tool
+that finishes is sent as a `step` event, and the steps are saved with the answer in a new column
+`messages.steps`. `GET /api/v1/chat/agent` says what is switched on. The agent and the web search stay
+off by default, and the normal chat method `ChatService.answer()` was not changed.
+
+**Files:**
+- New: `backend/migrations/versions/20261218_2300_add_message_steps.py`, `tests/test_chat_agent.py`,
+  `tests/integration/test_chat_agent.py`.
+- Changed: `models/chat.py`, `schemas/chat.py`, `services/chat.py`, `services/chat_history.py`,
+  `api/v1/chat.py`, `main.py`, `docker-compose.yml`, `services/agent/tools.py`,
+  `services/agent/document_tools.py`, `services/agent/web_tool.py`, `services/agent/service.py`.
+- Tests changed: `test_chat_routes.py`, `test_main.py`, `test_agent_service.py`, `test_agent_tools.py`,
+  `test_agent_web_tool.py`, `integration/test_chat_history.py`, `integration/test_migrations.py`.
+
+**How it works:**
+1. The route reads `agent` and `web_search` from the request. Both are `StrictBool`: only the JSON value
+   `true` switches them on. `web_search` without `agent` is a 422.
+2. With `agent: true` the route calls `ChatService.answer_with_agent()`, otherwise `answer()` as before.
+   The user ID is the one of the login token in both cases.
+3. `answer_with_agent()` first checks three things, before anything can cost money: is the agent on
+   (`agent_not_available`), is the model the default (`agent_model_not_supported`), and is the web search
+   on if it was asked for (`web_search_not_available`). All three are a 409. Nothing answers in their place.
+4. Then it checks that the conversation belongs to the user, and runs `AgentService.answer()`.
+5. Each `AgentStep` becomes a `step` event at once. At the end the question and the answer are saved in
+   one transaction, with sources and steps. Then come one `text` event and `done` with the cost.
+6. If the run fails or the user leaves, nothing is saved. What was already spent stays in the usage rows.
+
+**The `step` event:** `{"number": 1, "tool": "search_documents", "ok": true, "note": "Found 2 passages
+in your documents.", "sources": [1, 2]}`. It has no field for arguments, results or thoughts.
+
+**Key concepts:**
+- **Expand migration:** a new column that allows `NULL` and has no default. PostgreSQL does not rewrite
+  any row for it, and code from before the migration still works, because it never names the column.
+- **`NULL` and an empty list mean different things:** `NULL` is "no agent wrote this". `[]` is "the agent
+  answered without a tool". A check constraint refuses everything that is not a list.
+- **Opt-in:** something is off until somebody asks for it. Here that is true three times: the server
+  (`AGENT_ENABLED`), the question (`agent`), and for the web again the server and the question.
+- **Fail closed:** if what was asked for is not possible, the answer is an error, not something similar.
+  A user who chose the free local model must never get a paid answer without knowing.
+- **Two readers, two texts:** a tool error has a `message` for the model and a `note` for the user. The
+  model may learn which words of its query were wrong. The user is not shown them, because the model
+  may have copied them from a document or from a text that gave orders.
+- **Server-Sent Events with several event names:** the browser gets `step`, `text`, `done` or `error`.
+  The status code is fixed with the first event, so every check that can fail runs before it.
+
+**Decisions:**
+- **A second method instead of a flag inside `answer()`.** `answer()` stays exactly as it was, with the
+  same return type, so the evals and all old tests did not change. Rejected: one method that yields both
+  kinds of events. Every caller of the normal chat would have to handle sources of three kinds.
+- **Three source classes with a `kind`.** `ChatSource` (passage), `SummarySource` and `WebSource`. Each
+  has only fields that it really has. Rejected: one class where every field can be `null`.
+- **Steps are saved as the user saw them.** Rejected: saving the arguments and results of the tools for
+  debugging. They can quote private documents, and the trace already has names, times and sizes.
+- **Notes never repeat what the model wrote.** Also not the query of a web search, although it can only
+  hold words of the user's own question. Rejected: showing the query. It would be useful, but it is an
+  argument of the model, and the rule is easier to keep if it has no exception.
+- **409 for "agent with the local model".** Decided in the service, not only in the request schema, so
+  it holds for every caller.
+
+**Correction to the entry of 8.1c (context size):** that entry says a first call "leaves about 14,200
+bytes for results in the whole run". The number mixed two things. Counted exactly, for three documents:
+- messages 2,158 bytes, tool descriptions 1,500, so the first call is 3,658 bytes.
+- The answer call sends no tool descriptions. So a result may use `16,384 - 2,158 - 124 = 14,102` bytes
+  (124 is the call itself). After that the answer call is exactly 16,384 bytes.
+- But another step sends the tools again. It is only offered if the result was at most
+  `16,384 - 3,658 - 124 = 12,602` bytes. This is the number that matters for "can it search again".
+The limit itself was always kept: a result that uses the room up ends the steps. New in this step:
+`check_context()` refuses any call above 16,384 bytes right before it is paid, and a test tries nine
+result sizes around both numbers.
+
+**Database:**
+- Backup before the migration: `documind-backups/db-before-8.1d-messages-steps-20261218.dump`, outside
+  of the repository. It was restored into a second database and all 8 tables were equal. That database
+  was dropped again.
+- `uv run alembic upgrade head` on the development database: all rows of all 7 tables equal before and
+  after, 10 messages, all with `steps` `NULL`. The containers with the old code stayed healthy.
+- Go back: `uv run alembic downgrade 5d2f8b61c3ea`. Answers and sources stay, the steps are lost.
+
+**Commands:**
+```
+cd backend
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+uv run pytest tests/test_chat_agent.py tests/test_chat_routes.py tests/test_main.py
+uv run pytest -m integration tests/integration/test_chat_agent.py tests/integration/test_migrations.py
+docker compose up -d --build api worker      # start the new code
+```
+
+**Verified:** ruff, ruff format and mypy (185 files) are clean. 807 unit tests in 20 files and 183
+integration tests in 10 files passed. The complete unit suite, the other integration tests and the
+frontend were not run: only targeted tests were asked for, and no frontend file changed. No call to
+OpenAI or Tavily was made, and llama-server was not started. The containers were not rebuilt, so the
+running API is still the old code.
+
+**Not verified:** a real run with gpt-6-luna (step 8.1g, needs approval). The frontend does not know
+`step` events and source kinds yet (step 8.1f). Until then, a conversation with an answer of the agent
+that has a web or summary source may not be shown correctly in the browser.
+
+**What changed for the normal chat:** one thing. Each source now has `"kind": "passage"`, in `done` and
+in the history, and each message in the history has `"steps": null`. Nothing was removed or renamed.
+
+**Interview Q&A:**
+1. *How do you add a feature flag that is safe?* Off by default on the server, and on per request only
+   with the exact JSON value `true`. If the flag asks for something that is not there, answer with an
+   error. Never do the next best thing, because the next best thing here costs money or leaves the machine.
+2. *How do you stream progress of an agent without leaking data?* The event has a fixed shape with no
+   field for arguments or results. Its one free text is written by server code from counts and from the
+   user's own file names. Tests put a marker into the arguments and check that it never appears.
+3. *What happens to the steps if the user closes the page?* The task is cancelled and nothing is saved,
+   neither question nor answer nor steps. The calls that were made stay in the usage rows, so the cost
+   is still counted.
+
+**Gotchas:**
+- **asyncpg does not run two statements in one `execute()`.** The migration test needed one call each.
+- **`JSONB` stores Python's `None` as the JSON value `null`, not as SQL `NULL`.** `none_as_null=True`
+  changes that. Without it the check constraint would have refused every normal answer.
+- **A union of source classes reached into the evals.** With `ChatDone.sources` as a union, mypy asked
+  every reader for a type check. So the agent got its own `AgentDone`, and `ChatDone` stayed as it was.
+- **The notes of 8.1c showed arguments of the model.** A made-up field name, the words that a web query
+  was refused for, and the query itself. All three are gone from the notes now.

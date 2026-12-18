@@ -3,12 +3,15 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
+import httpx
 from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.uploads import FORM_OVERHEAD_BYTES
 from app.api.v1.router import router as v1_router
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.core.database import create_engine, create_session_factory
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
@@ -18,16 +21,57 @@ from app.llm.local_provider import LocalProvider, create_local_client
 from app.llm.openai_embeddings import EMBEDDING_MODEL, OpenAIEmbeddings
 from app.llm.openai_provider import OpenAIProvider, create_openai_client
 from app.llm.tracing import LLMTracer, create_langfuse_client
+from app.services.agent.document_tools import SearchDocuments, SummarizeDocument
+from app.services.agent.service import AgentService
+from app.services.agent.tools import Tool, Toolbox
+from app.services.agent.web_tool import SearchWeb
 from app.services.chat import ChatService
 from app.services.cost_guard import CostGuard
 from app.services.embeddings import EmbeddingService
 from app.services.llm import LLMService
+from app.services.media_texts import MediaTexts
 from app.services.retrieval import RetrievalService
+from app.services.web_search import WebSearchService
 from app.storage.local import LocalStorage
 from app.vectorstore.chroma import ChromaStore, collection_name
+from app.websearch.tavily import TavilySearch, create_tavily_client
 
 API_V1_PREFIX = "/api/v1"
 MAX_BODY_BYTES = 1024 * 1024  # for everything except uploads
+
+
+def create_agent(
+    settings: Settings,
+    session_factory: async_sessionmaker[AsyncSession],
+    retrieval: RetrievalService,
+    vectors: ChromaStore,
+    llm: LLMService,
+    tracer: LLMTracer,
+    web_client: httpx.AsyncClient | None,
+) -> AgentService | None:
+    """The agent with its tools, or None if AGENT_ENABLED is off.
+
+    `llm` is always the default model: the local one cannot use tools. The web search tool
+    exists only if `web_client` is given. Even then, a run gets it only if the user allowed
+    the web for that question.
+    """
+    if not settings.agent_enabled:
+        return None
+    tools: list[Tool[Any]] = [
+        SearchDocuments(retrieval),
+        SummarizeDocument(vectors, MediaTexts(session_factory), llm),
+    ]
+    if web_client is not None and settings.tavily_api_key is not None:
+        searches = WebSearchService(
+            session_factory,
+            TavilySearch(web_client, settings.tavily_api_key),
+            per_user_per_day=settings.web_searches_per_user_per_day,
+            per_month=settings.web_searches_per_month,
+        )
+        tools.append(SearchWeb(searches))
+    return AgentService(
+        session_factory, llm, Toolbox(tools, tracer), max_cost=settings.agent_max_cost_usd
+    )
 
 
 @asynccontextmanager
@@ -62,21 +106,34 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             max_concurrent=settings.local_model_max_concurrent,
         )
         local_llm = LLMService(local_provider, tracer, guard)
+    vectors = ChromaStore(settings.chroma_url, collection_name(EMBEDDING_MODEL))
+    retrieval = RetrievalService(
+        app.state.session_factory,
+        EmbeddingService(OpenAIEmbeddings(openai_client), tracer, guard),
+        vectors,
+    )
+    llm = LLMService(OpenAIProvider(openai_client, settings.openai_model), tracer, guard)
+    # Only if it is switched on. Otherwise nothing can connect to Tavily at all.
+    # The settings have already checked that it needs the agent and a real key.
+    web_client = create_tavily_client(settings.tavily_url) if settings.web_search_enabled else None
+    agent = create_agent(
+        settings, app.state.session_factory, retrieval, vectors, llm, tracer, web_client
+    )
     app.state.chat_service = ChatService(
         app.state.session_factory,
-        RetrievalService(
-            app.state.session_factory,
-            EmbeddingService(OpenAIEmbeddings(openai_client), tracer, guard),
-            ChromaStore(settings.chroma_url, collection_name(EMBEDDING_MODEL)),
-        ),
-        LLMService(OpenAIProvider(openai_client, settings.openai_model), tracer, guard),
+        retrieval,
+        llm,
         local=local_llm,
         local_is_experimental=not settings.local_model_enabled,
+        agent=agent,
+        web_search=web_client is not None,
     )
     try:
         yield
     finally:
         await asyncio.to_thread(tracer.close)
+        if web_client is not None:
+            await web_client.aclose()
         if local_client is not None:
             await local_client.close()
         await openai_client.close()

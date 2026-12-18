@@ -115,6 +115,19 @@ def context_bytes(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec] = (
     return highest_usage(messages, 0, tools=tools).input_tokens
 
 
+def check_context(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec] = ()) -> None:
+    """The last check before a call is paid: is everything that is sent within the limit?
+
+    The loop keeps the size below the limit by itself: it offers tools only if they fit,
+    and gives a tool only the room that is left. So this never fails, unless that counting
+    has a mistake. Then the call is not made. Raises AgentLimitError.
+    """
+    size = context_bytes(messages, tools)
+    if size > MAX_CONTEXT_BYTES:
+        logger.error("agent_context_too_large", size=size, tools=len(tools))
+        raise AgentLimitError
+
+
 def build_messages(
     question: str, documents: Sequence[DocumentRef], more_documents: int
 ) -> list[ChatMessage]:
@@ -235,7 +248,9 @@ class AgentService:
             call = result.tool_calls[0]  # we allow one per step. Any other is dropped
             asked = ChatMessage("assistant", "", tool_calls=(call,))
             empty_result = ChatMessage("tool", "", tool_call_id=call.id)
-            # The answer is asked without tools, so their descriptions need no room then.
+            # The room is what the answer call can still take. That call sends no tool
+            # descriptions, so they are not counted here. A result that uses this room up
+            # ends the steps: _may_use_tools() then sees that the tools no longer fit.
             room = MAX_CONTEXT_BYTES - context_bytes([*messages, asked, empty_result])
             seconds = tools_until - clock()
             if room < MIN_ROOM_BYTES or seconds < self._min_work_seconds:
@@ -308,6 +323,7 @@ class AgentService:
     ) -> LLMResult | None:
         """One step: the model may answer or ask for a tool. None if the money for a step,
         on top of the money for the answer, is not there."""
+        check_context(messages, specs)
         estimate = self._llm.estimate(messages, ANSWER_TOKENS, specs, max_attempts=MAX_ATTEMPTS)
         try:
             await run.budget.take_model_call(estimate.reserved)
@@ -327,6 +343,7 @@ class AgentService:
         self, run: AgentRun, messages: Sequence[ChatMessage], deadline: float
     ) -> str:
         """The last call. Without tools, so the model can only answer."""
+        check_context(messages)
         estimate = self._llm.estimate(messages, ANSWER_TOKENS, max_attempts=MAX_ATTEMPTS)
         try:
             await run.budget.take_model_call(estimate.reserved, is_answer=True)

@@ -47,22 +47,35 @@ class Arguments(BaseModel):
 A = TypeVar("A", bound=Arguments)
 
 
-class ToolRefusedError(Exception):
-    """The call was not carried out, so it does not count. The text is for the model."""
+class ToolProblemError(Exception):
+    """A tool could not do what was asked. It needs two texts, because two readers get one.
 
-
-class ToolFailedError(Exception):
-    """The tool has started its work and could not finish it. The text is for the model.
-
-    It must hold nothing private and nothing from another system, such as its error text.
+    `message` is for the model. It may name what was wrong with the call, so that the model
+    can correct it. `note` is for the user. It must hold nothing that the model wrote: the
+    model may have copied it from a document or a web page, or been told to write it.
+    Neither holds the error text of another system.
     """
+
+    def __init__(self, message: str, *, note: str) -> None:
+        super().__init__(message)
+        self.note = note
+
+
+class ToolRefusedError(ToolProblemError):
+    """The call was not carried out, so it does not count."""
+
+
+class ToolFailedError(ToolProblemError):
+    """The tool has started its work and could not finish it."""
 
 
 @dataclass(frozen=True)
 class ToolOutcome:
     content: str = field(repr=False)  # JSON for the model. Can quote private documents
     ok: bool
-    note: str = field(repr=False)  # one line for the user, who sees each step
+    # One line for the user, who sees each step. Written by our code: it never repeats
+    # the arguments of the model. It can hold a count or the name of the user's own file.
+    note: str = field(repr=False)
     sources: tuple[int, ...] = ()  # the numbers of the sources that this step has shown
 
 
@@ -136,8 +149,9 @@ def number_that_fit(
     return count
 
 
-def _problem(message: str) -> ToolOutcome:
-    return ToolOutcome(to_json({"error": message}), ok=False, note=message)
+def _problem(message: str, note: str) -> ToolOutcome:
+    """`message` tells the model what to do next. `note` tells the user what happened."""
+    return ToolOutcome(to_json({"error": message}), ok=False, note=note)
 
 
 def _describe(error: ValidationError) -> str:
@@ -188,7 +202,11 @@ class Toolbox:
         if size_of(outcome.content) > room:
             # A mistake in the tool. Nothing is cut: the model is told that it got nothing.
             logger.error("agent_result_too_large", tool=name, room=room)
-            outcome, reason = _problem("The result did not fit. Answer with what you have."), "size"
+            outcome = _problem(
+                "The result did not fit. Answer with what you have.",
+                "The result was too large and was not read.",
+            )
+            reason = "size"
         # Never the arguments or the result: both can quote private documents.
         if trace:
             trace.finish_tool(
@@ -214,22 +232,34 @@ class Toolbox:
         """Return the outcome and, for the log, why it is what it is."""
         tool = self._tools.get(call.name)
         if tool is None or not tool.available(run):
-            return _problem("There is no such tool. Use only the tools you were given."), "unknown"
+            return _problem(
+                "There is no such tool. Use only the tools you were given.",
+                "A tool was asked for that does not exist. Nothing was done.",
+            ), "unknown"
         try:
             arguments = tool.arguments.model_validate_json(call.arguments)
         except ValidationError as error:
-            return _problem(_describe(error)), "arguments"
+            # Only the model learns which fields were wrong: it chose their names itself.
+            return _problem(
+                _describe(error), "The request to this tool was not valid. Nothing was done."
+            ), "arguments"
         key = (tool.name, arguments.model_dump_json())
         if key in run.calls_made:
-            return _problem("You have made this call already. Use the result you got."), "repeated"
+            return _problem(
+                "You have made this call already. Use the result you got.",
+                "The same step was asked for again, so it was skipped.",
+            ), "repeated"
         if run.tool_runs.get(tool.name, 0) >= tool.max_per_run:
             return _problem(
                 f"{tool.name} can be used {tool.max_per_run} times per question, and that"
-                " is used up. Answer with what you have."
+                " is used up. Answer with what you have.",
+                f"This tool can be used {tool.max_per_run} times per question, and that is"
+                " used up.",
             ), "tool_limit"
         if room < MIN_ROOM_BYTES:
             return _problem(
-                "There is no room left for a result. Answer with what you have."
+                "There is no room left for a result. Answer with what you have.",
+                "There was no room left to read more.",
             ), "room"
 
         limit = tool.timeout_seconds if seconds is None else min(tool.timeout_seconds, seconds)
@@ -237,20 +267,26 @@ class Toolbox:
             async with asyncio.timeout(limit):
                 outcome = await tool.run(arguments, run, room)
         except ToolRefusedError as error:
-            return _problem(str(error)), "refused"  # not counted: the model may correct it
+            # Not counted: the model may correct it.
+            return _problem(str(error), error.note), "refused"
         except ToolFailedError as error:
-            outcome, reason = _problem(str(error)), "failed"
+            outcome, reason = _problem(str(error), error.note), "failed"
         except RunLimitError as error:
-            outcome = _problem("There is no budget left for this tool. Answer with what you have.")
+            outcome = _problem(
+                "There is no budget left for this tool. Answer with what you have.",
+                "The budget of this question did not allow this step.",
+            )
             reason = f"run_limit_{error.limit}"
         except TimeoutError:
-            outcome, reason = _problem("The tool took too long. Do not try it again."), "timeout"
+            outcome = _problem(
+                "The tool took too long. Do not try it again.",
+                "The tool took too long and was stopped.",
+            )
+            reason = "timeout"
         except (LLMError, SearchUnavailableError) as error:
             # Their messages are written for users. The model gets a neutral one.
-            outcome, reason = (
-                _problem("The tool failed. Do not try it again."),
-                type(error).__name__,
-            )
+            outcome = _problem("The tool failed. Do not try it again.", "The tool failed.")
+            reason = type(error).__name__
         else:
             reason = "done"
         run.calls_made.add(key)

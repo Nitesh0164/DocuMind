@@ -1,13 +1,17 @@
 """Tests for the application factory."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
+from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 
 from app.core.config import Settings
+from app.llm.tracing import LLMTracer
 from app.main import create_app
 from app.models import UserRole
+from app.services.agent.tools import Tool, Toolbox
 from app.services.chat import ChatService
 
 
@@ -84,3 +88,64 @@ async def test_switches_decide_who_is_offered_the_local_model(
 
     default = ("default", False)  # always there, always the first
     assert offered == {UserRole.USER: [default, *for_users], UserRole.ADMIN: [default, *for_admins]}
+
+
+# --- The agent (step 8.1d)
+
+
+async def read_agent(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> tuple[dict[str, object], list[str]]:
+    """Start the app with these settings. Return what it offers, and the tools it built."""
+    built: list[str] = []
+
+    class NotingToolbox(Toolbox):
+        def __init__(self, tools: Sequence[Tool[Any]], tracer: LLMTracer | None = None) -> None:
+            built.extend(tool.name for tool in tools)
+            super().__init__(tools, tracer)
+
+    monkeypatch.setattr("app.main.get_settings", lambda: settings)
+    monkeypatch.setattr("app.main.Toolbox", NotingToolbox)
+    app = create_app()
+    async with app.router.lifespan_context(app):
+        service: ChatService = app.state.chat_service
+        return service.agent_info().model_dump(), built
+
+
+async def test_agent_and_web_search_are_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    offered, tools = await read_agent(monkeypatch, Settings(_env_file=None))
+
+    assert offered == {"available": False, "web_search": False, "model": None}
+    assert tools == []  # nothing was built, so nothing can be reached by a mistake
+
+
+async def test_agent_can_be_switched_on_without_the_web(monkeypatch: pytest.MonkeyPatch) -> None:
+    offered, tools = await read_agent(monkeypatch, Settings(_env_file=None, agent_enabled=True))
+
+    assert offered == {"available": True, "web_search": False, "model": "gpt-6-luna"}
+    assert tools == ["search_documents", "summarize_document"]
+
+
+async def test_web_search_needs_its_own_switch_and_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    offered, tools = await read_agent(
+        monkeypatch,
+        Settings(
+            _env_file=None,
+            agent_enabled=True,
+            web_search_enabled=True,
+            tavily_api_key=SecretStr("tvly-test-key"),
+        ),
+    )
+
+    assert offered == {"available": True, "web_search": True, "model": "gpt-6-luna"}
+    assert tools == ["search_documents", "summarize_document", "web_search"]
+
+
+async def test_agent_always_asks_the_default_model_even_if_the_local_one_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    offered, _ = await read_agent(
+        monkeypatch, Settings(_env_file=None, agent_enabled=True, local_model_enabled=True)
+    )
+
+    assert offered["model"] == "gpt-6-luna"

@@ -80,19 +80,28 @@ class SearchWeb(Tool[WebSearchArguments]):
 
     async def run(self, arguments: WebSearchArguments, run: AgentRun, room: int) -> ToolOutcome:
         if foreign := words_not_from(run.question, arguments.query):
+            # The model learns which words to drop. The user does not get them: the model
+            # may have taken them from a private document, or from a text that gave orders.
             raise ToolRefusedError(
                 "The query may only use words from the user's question. These are not in it: "
-                + ", ".join(foreign[:5])
+                + ", ".join(foreign[:5]),
+                note="The web search was not run: its query had words that are not in your"
+                " question. Nothing was sent to the web.",
             )
         try:
             results = await self._search.search(run.user_id, arguments.query)
         except WebSearchLimitError:
             raise ToolFailedError(
-                "No web search is left for now. Answer without it, and say so."
+                "No web search is left for now. Answer without it, and say so.",
+                note="No web search is left for now.",
             ) from None
         except WebSearchError:
-            raise ToolFailedError("The web search failed. Answer without it, and say so.") from None
-        searched = f'Searched the web for "{arguments.query}".'
+            raise ToolFailedError(
+                "The web search failed. Answer without it, and say so.",
+                note="The web search failed.",
+            ) from None
+        # Without the query: a note never repeats what the model wrote.
+        searched = "Searched the web."
         if not results:
             note = "The web search found nothing."
             return ToolOutcome(to_json({"results": [], "note": note}), True, f"{searched} {note}")
@@ -119,7 +128,8 @@ class SearchWeb(Tool[WebSearchArguments]):
         if not shown:
             raise ToolFailedError(
                 "Results were found, but there is no room left to read them. Answer with"
-                " what you have, and say so."
+                " what you have, and say so.",
+                note="Web results were found, but there was no room left to read them.",
             )
         numbers = [run.sources.add_web(result) for result in shown]
         entries = [

@@ -71,8 +71,8 @@ def message(outcome: ToolOutcome) -> str:
     assert not outcome.ok
     assert outcome.sources == ()
     error = json.loads(outcome.content)["error"]
-    assert error == outcome.note  # the user sees the same as the model
     assert isinstance(error, str)
+    assert outcome.note  # the user gets a sentence of their own
     return error
 
 
@@ -177,7 +177,7 @@ async def test_tool_has_a_limit_per_run() -> None:
 
 async def test_refused_call_does_not_count_so_the_model_can_correct_it() -> None:
     echo, run = Echo(), make_run()
-    echo.problem = ToolRefusedError("Use other words.")
+    echo.problem = ToolRefusedError("Use other words.", note="Not allowed.")
     toolbox = Toolbox([echo])
 
     assert message(await toolbox.run(call(), run, PLENTY_OF_ROOM)) == "Use other words."
@@ -190,7 +190,7 @@ async def test_refused_call_does_not_count_so_the_model_can_correct_it() -> None
 @pytest.mark.parametrize(
     ("problem", "expected"),
     [
-        (ToolFailedError("The document cannot be read."), "The document cannot be read."),
+        (ToolFailedError("The document cannot be read.", note="x"), "The document cannot be read."),
         (RunLimitError("cost"), "no budget left"),
         (RunLimitError("model_calls"), "no budget left"),
         (LLMError("An error text for users.", uncertain_attempts=1), "The tool failed."),
@@ -248,7 +248,7 @@ async def test_without_room_for_a_result_no_tool_runs() -> None:
 
 async def test_every_message_about_a_problem_fits_into_the_least_room() -> None:
     echo, run = Echo(), make_run()
-    echo.problem = ToolFailedError("x")
+    echo.problem = ToolFailedError("x", note="x")
     toolbox = Toolbox([echo])
     outcomes = [
         await toolbox.run(call(name="nothing"), run, MIN_ROOM_BYTES),
@@ -365,3 +365,56 @@ async def test_trace_of_a_tool_has_its_name_and_outcome_but_no_content() -> None
     for expected in ("tool", "done", "run-1", str(USER_ID)):
         assert expected in text
     assert "private" not in text
+
+
+# --- What the user sees of a step (step 8.1d)
+
+CANARY = "canary-84000"  # stands for something the model wrote, or copied from a document
+
+
+@pytest.mark.parametrize(
+    ("made_call", "expected"),
+    [
+        (call(name=CANARY), "A tool was asked for that does not exist. Nothing was done."),
+        (call(f'{{"{CANARY}": 1}}'), "The request to this tool was not valid. Nothing was done."),
+        (call(f'{{"text": 5, "x": "{CANARY}"}}'), "The request to this tool was not valid."),
+        (call(f"not JSON {CANARY}"), "The request to this tool was not valid. Nothing was done."),
+    ],
+)
+async def test_note_for_the_user_never_repeats_what_the_model_wrote(
+    made_call: ToolCall, expected: str
+) -> None:
+    outcome = await Toolbox([Echo()]).run(made_call, make_run(), PLENTY_OF_ROOM)
+
+    assert not outcome.ok
+    assert outcome.note.startswith(expected)
+    assert CANARY not in outcome.note
+
+
+async def test_tool_tells_the_model_and_the_user_different_things() -> None:
+    echo = Echo()
+    echo.problem = ToolRefusedError(f"Drop the word {CANARY}.", note="The step was not allowed.")
+
+    outcome = await Toolbox([echo]).run(call(), make_run(), PLENTY_OF_ROOM)
+
+    assert message(outcome) == f"Drop the word {CANARY}."  # so the model can correct itself
+    assert outcome.note == "The step was not allowed."
+
+
+@pytest.mark.parametrize(
+    ("problem", "expected"),
+    [
+        (RunLimitError("cost"), "The budget of this question did not allow this step."),
+        (LLMError(f"text of another system {CANARY}", uncertain_attempts=0), "The tool failed."),
+        (SearchUnavailableError(), "The tool failed."),
+    ],
+)
+async def test_note_of_a_failed_tool_is_one_of_our_own_sentences(
+    problem: Exception, expected: str
+) -> None:
+    echo = Echo()
+    echo.problem = problem
+
+    outcome = await Toolbox([echo]).run(call(), make_run(), PLENTY_OF_ROOM)
+
+    assert outcome.note == expected

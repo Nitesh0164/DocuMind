@@ -7,7 +7,7 @@ from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy import Connection, inspect, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.models import Base
 from tests.integration.conftest import migrate
@@ -150,3 +150,82 @@ async def test_database_refuses_an_empty_name(db_engine: AsyncEngine) -> None:
                     " VALUES (gen_random_uuid(), 'a@example.com', 'x', '')"
                 )
             )
+
+
+OLD_MESSAGE = """
+    INSERT INTO messages (id, session_id, role, content, sources, model)
+    VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000002', :role, :content,
+            CAST(:sources AS jsonb), :model)"""
+
+
+async def add_conversation(connection: AsyncConnection) -> None:
+    await connection.execute(
+        text(
+            "INSERT INTO users (id, email, password_hash)"
+            " VALUES ('00000000-0000-0000-0000-000000000001', 'old@example.com', 'hash')"
+        )
+    )
+    await connection.execute(
+        text(
+            "INSERT INTO chat_sessions (id, user_id, title)"
+            " VALUES ('00000000-0000-0000-0000-000000000002',"
+            " '00000000-0000-0000-0000-000000000001', 'An old question')"
+        )
+    )
+
+
+async def test_steps_are_added_without_touching_old_conversations(db_engine: AsyncEngine) -> None:
+    """Starts with the database as it was before, and a conversation in it."""
+    rows = "SELECT to_jsonb(t) - 'steps' FROM {} t ORDER BY 1"
+    steps = "SELECT steps FROM messages ORDER BY sequence"
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        await connection.run_sync(migrate, "5d2f8b61c3ea")
+        await add_conversation(connection)
+        question = {"role": "user", "content": "How long?", "sources": "[]", "model": None}
+        source = '[{"number": 1, "filename": "old.pdf", "page": 4}]'
+        answer = {"role": "assistant", "content": "Long [1].", "sources": source, "model": "m"}
+        await connection.execute(text(OLD_MESSAGE), [question, answer])
+
+        async def read() -> list[Any]:
+            return [
+                (await connection.scalars(text(rows.format(table)))).all()
+                for table in ("users", "chat_sessions", "messages")
+            ]
+
+        before = await read()
+        assert [len(table) for table in before] == [1, 1, 2]
+
+        await connection.run_sync(migrate, "head")
+        assert await read() == before
+        assert (await connection.scalars(text(steps))).all() == [None, None]
+        # Code from before the migration does not name the column. It still works.
+        await connection.execute(text(OLD_MESSAGE), [question | {"content": "And now?"}])
+        assert (await connection.scalars(text(steps))).all() == [None, None, None]
+        await connection.execute(
+            text("""UPDATE messages SET steps = '[{"tool": "x"}]' WHERE role = 'assistant'""")
+        )
+
+        await connection.run_sync(migrate, "5d2f8b61c3ea")
+        after = await read()
+        assert after[:2] == before[:2]
+        assert len(after[2]) == 3
+        assert all(row in after[2] for row in before[2])  # the answer lost only its steps
+        await transaction.rollback()
+
+
+@pytest.mark.parametrize("steps", ["null", "{}", '"text"', "1"])
+async def test_database_refuses_steps_that_are_not_a_list(
+    db_engine: AsyncEngine, steps: str
+) -> None:
+    insert = text(
+        "INSERT INTO messages (id, session_id, role, content, steps) VALUES"
+        " (gen_random_uuid(), '00000000-0000-0000-0000-000000000002', 'assistant', 'x',"
+        " CAST(:steps AS jsonb))"
+    )
+    async with db_engine.connect() as connection:
+        await add_conversation(connection)
+        await connection.execute(insert, {"steps": "[]"})
+        await connection.execute(insert, {"steps": None})
+        with pytest.raises(IntegrityError, match="ck_messages_steps_is_list"):
+            await connection.execute(insert, {"steps": steps})

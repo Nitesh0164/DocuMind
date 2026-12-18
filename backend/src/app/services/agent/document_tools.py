@@ -105,7 +105,8 @@ class SearchDocuments(Tool[SearchArguments]):
         if not shown:
             raise ToolFailedError(
                 f"{left_out} passages were found, but there is no room left to read them."
-                " Answer with what you have, and say that not everything could be read."
+                " Answer with what you have, and say that not everything could be read.",
+                note=f"{left_out} passages were found, but there was no room left to read them.",
             )
         numbers = [run.sources.add_passage(passage) for passage in shown]
         entries = [
@@ -152,10 +153,14 @@ class SummarizeDocument(Tool[SummarizeArguments]):
     async def run(self, arguments: SummarizeArguments, run: AgentRun, room: int) -> ToolOutcome:
         document = run.documents.get(arguments.document)
         if document is None:
-            raise ToolRefusedError("There is no such document. Use a name from the list.")
+            raise ToolRefusedError(
+                "There is no such document. Use a name from the list.",
+                note="A document was asked for that is not in your list. Nothing was done.",
+            )
         if room < SUMMARY_ROOM_BYTES:
             raise ToolRefusedError(
-                "There is no room left for a summary. Answer with what you have."
+                "There is no room left for a summary. Answer with what you have.",
+                note="There was no room left for a summary.",
             )
         parts, total = await self._read(run, document)
         text = await self._summarize(run, document, parts, total)
@@ -176,7 +181,8 @@ class SummarizeDocument(Tool[SummarizeArguments]):
         if size_of(to_json(result)) > room:
             # It is paid and kept, but it is not shown as a source that nobody could read.
             raise ToolFailedError(
-                "The summary is too long for the room that is left. Answer with what you have."
+                "The summary is too long for the room that is left. Answer with what you have.",
+                note="The summary was too long for the room that was left, and was not read.",
             )
         number = run.sources.add_summary(document)
         return ToolOutcome(to_json(result | {"source": number}), True, note, (number,))
@@ -189,7 +195,8 @@ class SummarizeDocument(Tool[SummarizeArguments]):
                 run.user_id, document.id, document.index_id, _FIRST_CHUNKS
             )
         except VectorStoreError:
-            raise ToolFailedError("The document cannot be read right now.") from None
+            problem = "The document cannot be read right now."
+            raise ToolFailedError(problem, note=problem) from None
         parts: list[ChunkText] = []
         size = 0
         for chunk in chunks:
@@ -199,7 +206,8 @@ class SummarizeDocument(Tool[SummarizeArguments]):
             parts.append(chunk)
         if not parts:
             # Deleted or indexed again since the run began, or one part is far too large.
-            raise ToolFailedError("This document cannot be summarized.")
+            problem = "This document cannot be summarized."
+            raise ToolFailedError(problem, note=problem)
         return parts, total
 
     async def _summarize(
@@ -234,7 +242,8 @@ class SummarizeDocument(Tool[SummarizeArguments]):
         )
         text = remove_unusable(result.text)
         if not text:
-            raise ToolFailedError("The model wrote no summary.")
+            problem = "The model wrote no summary."
+            raise ToolFailedError(problem, note=problem)
         if result.finish_reason == "length":
             logger.warning("summary_cut_off")
             text = f"{text}\n{_CUT_OFF}"

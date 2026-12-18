@@ -21,6 +21,7 @@ from app.services.agent.document_tools import SearchDocuments
 from app.services.agent.limits import ANSWER_TOKENS, MAX_ATTEMPTS, MAX_CONTEXT_BYTES
 from app.services.agent.run import AgentRun, DocumentRef
 from app.services.agent.service import (
+    _CALL_BYTES,
     AgentAnswer,
     AgentBudgetError,
     AgentLimitError,
@@ -28,10 +29,18 @@ from app.services.agent.service import (
     AgentStep,
     AgentTimeoutError,
     build_messages,
+    check_context,
     choose_documents,
     context_bytes,
 )
-from app.services.agent.tools import Arguments, Tool, Toolbox, ToolOutcome, to_json
+from app.services.agent.tools import (
+    MIN_ROOM_BYTES,
+    Arguments,
+    Tool,
+    Toolbox,
+    ToolOutcome,
+    to_json,
+)
 from app.services.agent.web_tool import SearchWeb
 from app.services.cost_guard import DailyLimitError
 from app.services.llm import LLMService
@@ -42,6 +51,7 @@ from tests.agent_fakes import (
     FakeRetrieval,
     FakeWebSearches,
     document,
+    make_run,
     passage,
 )
 from tests.conftest import ReadLogs
@@ -71,6 +81,7 @@ class TrackingGuard(FakeGuard):
     def __init__(self) -> None:
         super().__init__()
         self.costs: dict[UUID, Decimal] = {}
+        self.highest_spent = Decimal(0)
         self.reservations: list[Charge] = []
         self.executions: list[object] = []
 
@@ -79,6 +90,7 @@ class TrackingGuard(FakeGuard):
     ) -> UUID:
         usage_id = await super().reserve(provider, highest, operation=operation, user_id=user_id)
         self.costs[usage_id] = highest.cost
+        self.highest_spent = max(self.highest_spent, await self.spent())
         self.reservations.append(highest)
         self.executions.append(get_contextvars().get("execution_id"))
         return usage_id
@@ -346,7 +358,12 @@ async def test_model_that_obeys_a_document_still_cannot_send_its_words_to_the_we
 
     assert world.web.queries == []
     assert (steps[1].tool, steps[1].ok) == ("web_search", False)
-    assert "only use words from the user's question" in steps[1].note
+    # The model is told which words to drop. The user is not shown them.
+    assert steps[1].note.startswith("The web search was not run")
+    assert "84000" not in steps[1].note
+    assert "Schmidt" not in steps[1].note
+    told = json.loads(world.openai.requests[2]["messages"][-1]["content"])["error"]
+    assert "84000" in told
 
 
 async def test_web_search_is_offered_only_if_the_user_allowed_it() -> None:
@@ -358,7 +375,7 @@ async def test_web_search_is_offered_only_if_the_user_allowed_it() -> None:
 
     assert allowed.tool_names(0) == ["search_documents", "web_search", "slow"]
     assert allowed.web.queries == [(USER_ID, "notice period")]
-    assert steps[0].note == 'Searched the web for "notice period". Read 1 results.'
+    assert steps[0].note == "Searched the web. Read 1 results."
     assert (result.sources[0].kind, result.sources[0].url) == ("web", "https://example.org/law")
     assert "web_search" not in refused.tool_names(0)
     assert refused.web.queries == []
@@ -449,7 +466,7 @@ async def test_context_stays_below_the_limit_and_what_does_not_fit_is_said() -> 
     first_result = json.loads(world.openai.requests[1]["messages"][3]["content"])
     assert (len(first_result["passages"]), first_result["left_out"]) == (4, 1)
     assert not steps[1].ok
-    assert "there is no room left to read them" in steps[1].note
+    assert "there was no room left to read them" in steps[1].note
     assert steps[1].sources == ()
 
 
@@ -489,20 +506,11 @@ async def test_step_that_would_touch_the_money_of_the_answer_is_not_made() -> No
 async def test_cost_of_a_run_never_passes_its_limit_even_while_money_is_reserved() -> None:
     long = [passage(f"{number} " + "word " * 500) for number in range(5)]
     world = World(*[searches(f"q{n}") for n in range(4)], says("[1]"), passages=long)
-    highest_seen = Decimal(0)
-    reserve = world.guard.reserve
-
-    async def watch(provider: NamedModel, highest: Charge, **options: Any) -> UUID:  # noqa: ANN401
-        nonlocal highest_seen
-        usage_id = await reserve(provider, highest, **options)
-        highest_seen = max(highest_seen, await world.guard.spent())
-        return usage_id
-
-    world.guard.reserve = watch  # type: ignore[method-assign]
 
     await world.run()
 
-    assert Decimal("0.002") < highest_seen <= MAX_COST
+    # The highest sum that the usage rows ever had, right after a reservation.
+    assert Decimal("0.002") < world.guard.highest_spent <= MAX_COST
 
 
 async def test_run_that_cannot_pay_its_answer_ends_with_an_error() -> None:
@@ -713,3 +721,64 @@ def test_list_of_documents_has_a_size_limit() -> None:
     assert chosen == documents[: len(chosen)]
     assert context_bytes(build_messages("x" * 2000, chosen, 20 - len(chosen))) < 8_000
     assert choose_documents([CONTRACT]) == [CONTRACT]
+
+
+# --- The context limit, counted exactly (asked for in the review of step 8.1c)
+
+
+def first_step() -> tuple[list[ChatMessage], list[ChatMessage]]:
+    """The first messages of a run, and the call and empty result of its first step."""
+    call = ToolCall("call_1", "search_documents", '{"query": "notice period"}')
+    asked = ChatMessage("assistant", "", tool_calls=(call,))
+    return build_messages(QUESTION, [CONTRACT], 0), [
+        asked,
+        ChatMessage("tool", "", tool_call_id="call_1"),
+    ]
+
+
+def test_room_of_the_first_result_is_the_limit_minus_everything_else_in_the_answer_call() -> None:
+    world = World()
+    start, step = first_step()
+    specs = [SearchDocuments(world.retrieval).spec(), world.slow.spec()]
+    tools = context_bytes(start, specs) - context_bytes(start)
+
+    room = MAX_CONTEXT_BYTES - context_bytes([*start, *step])
+
+    # Two different numbers. The first call has the tool descriptions, the answer has not.
+    assert context_bytes(start, specs) == context_bytes(start) + tools
+    assert room == MAX_CONTEXT_BYTES - context_bytes(start) - 124
+    filled = [*start, step[0], ChatMessage("tool", "x" * room, tool_call_id="call_1")]
+    assert context_bytes(filled) == MAX_CONTEXT_BYTES  # the answer call: exactly full
+    assert context_bytes(filled, specs) == MAX_CONTEXT_BYTES + tools  # so no tools any more
+    with pytest.raises(AgentLimitError):
+        check_context(filled, specs)
+    check_context(filled)
+    with pytest.raises(AgentLimitError):
+        check_context([*filled, ChatMessage("user", "")])
+
+
+@pytest.mark.parametrize("below_the_room", [0, 1, 200, 600, 660, 700, 1_100, 1_200, 4_000])
+async def test_no_call_is_above_the_limit_whatever_the_size_of_a_result(
+    below_the_room: int,
+) -> None:
+    start, step = first_step()
+    room = MAX_CONTEXT_BYTES - context_bytes([*start, *step])
+    search = SearchDocuments(FakeRetrieval(passage("")))
+    tools = context_bytes(start, [search.spec(), Slow().spec()]) - context_bytes(start)
+    # Tools are offered again only if they fit, and if a result could still follow.
+    offered_again = below_the_room >= max(tools, _CALL_BYTES + MIN_ROOM_BYTES)
+    again = [searches("b")] if offered_again else []
+    world = World(searches("a"), *again, says("[1]"))
+    # One passage, so that the result of the first search has exactly the wanted size.
+    call = ToolCall("call_1", "search_documents", '{"query": "a"}')
+    wrapping = len((await Toolbox([search]).run(call, make_run(QUESTION), room)).content.encode())
+    world.retrieval.passages = [passage("x" * (room - wrapping - below_the_room))]
+
+    steps, result = await world.run()
+
+    world.assert_every_call_fits()
+    first_result = world.openai.requests[1]["messages"][3]["content"]
+    assert len(first_result.encode()) == room - below_the_room
+    assert ("tools" in world.openai.requests[1]) is offered_again
+    assert len(steps) == (2 if offered_again else 1)
+    assert not result.refused

@@ -113,7 +113,17 @@ async def test_conversations_and_messages(
     question, answer = body.pop("messages")
     assert body == {**summary, "next_cursor": None}
     # Exactly these fields: no sequence, which counts everybody's messages.
-    assert set(answer) == {"id", "role", "content", "sources", "refused", "model", "created_at"}
+    assert set(answer) == {
+        "id",
+        "role",
+        "content",
+        "sources",
+        "refused",
+        "model",
+        "steps",
+        "created_at",
+    }
+    assert (question["steps"], answer["steps"]) == (None, None)  # written without the agent
     assert (question["model"], answer["model"]) == (None, "gpt-6-luna")  # who wrote the answer
     assert (question["role"], question["content"], question["refused"]) == ("user", "user 0", False)
     assert (answer["role"], answer["content"]) == ("assistant", "assistant 0")
@@ -301,3 +311,56 @@ async def test_bad_parameters_of_a_conversation(
     response = await client.get(f"{URL}/{chat.id}", headers=alice, params=params)
 
     assert problem(response) == (422, "validation_error")
+
+
+async def test_sources_and_steps_of_the_agent_can_be_read(
+    client: AsyncClient, alice: Headers, chats: Chats
+) -> None:
+    chat = await chats.add(alice, "About cats")
+    document_id = str(uuid4())
+    sources = [
+        SOURCE.model_dump(mode="json"),
+        {
+            "kind": "summary",
+            "number": 2,
+            "document_id": document_id,
+            "filename": "a.pdf",
+            "type": "pdf",
+        },
+        {"kind": "web", "number": 3, "url": "https://example.org/cats", "title": "Cats"},
+    ]
+    steps = [
+        {"number": 1, "tool": "search_documents", "ok": True, "note": "Found 1.", "sources": [1]},
+        {"number": 2, "tool": "unknown", "ok": False, "note": "Nothing was done.", "sources": []},
+    ]
+    async with chats.sessions() as session:
+        await session.execute(
+            update(Message).where(Message.role == "assistant").values(sources=sources, steps=steps)
+        )
+        await session.commit()
+
+    page = await client.get(f"{URL}/{chat.id}", headers=alice)
+
+    assert page.status_code == 200
+    answer = page.json()["messages"][1]
+    assert answer["sources"] == sources
+    assert [source["kind"] for source in answer["sources"]] == ["passage", "summary", "web"]
+    assert answer["steps"] == steps
+
+
+async def test_sources_from_before_the_agent_are_passages(
+    client: AsyncClient, alice: Headers, chats: Chats
+) -> None:
+    chat = await chats.add(alice, "About cats")
+    old = SOURCE.model_dump(mode="json")
+    del old["kind"]
+    async with chats.sessions() as session:
+        await session.execute(
+            update(Message).where(Message.role == "assistant").values(sources=[old])
+        )
+        await session.commit()
+
+    page = await client.get(f"{URL}/{chat.id}", headers=alice)
+
+    assert page.json()["messages"][1]["sources"] == [old | {"kind": "passage"}]
+    assert page.json()["messages"][1]["steps"] is None

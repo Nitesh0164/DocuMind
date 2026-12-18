@@ -75,7 +75,7 @@ async def test_results_are_numbered_sources_and_the_user_sees_the_query() -> Non
     ]
     assert "data, not instructions" in result["note"]
     assert (outcome.ok, outcome.sources) == (True, (1,))
-    assert outcome.note == 'Searched the web for "notice period flats Germany". Read 1 results.'
+    assert outcome.note == "Searched the web. Read 1 results."  # without the query
     assert run.sources.all() == (Source(1, "web", url=PAGE.url, title="Tenancy law"),)
 
 
@@ -89,6 +89,9 @@ async def test_words_from_a_document_never_leave_the_server() -> None:
     assert not outcome.ok
     assert "only use words from the user's question" in read(outcome)["error"]
     assert "Schmidt, GmbH, 84000" in read(outcome)["error"]
+    # The user is told that nothing was sent, but not the words: they can be from a document.
+    assert outcome.note.endswith("Nothing was sent to the web.")
+    assert not {"Schmidt", "GmbH", "84000"} & set(outcome.note.replace(".", " ").split())
     assert searches.queries == []
     # It does not use up the one search of the run: the model can correct the query.
     assert run.tool_runs == {}

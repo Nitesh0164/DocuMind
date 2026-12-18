@@ -36,6 +36,16 @@ x-backend: &backend
     LOCAL_MODEL_NAME: ${LOCAL_MODEL_NAME:-documind-qwen2.5-1.5b-q8_0}
     LOCAL_MODEL_TIMEOUT_SECONDS: ${LOCAL_MODEL_TIMEOUT_SECONDS:-120}
     LOCAL_MODEL_MAX_CONCURRENT: ${LOCAL_MODEL_MAX_CONCURRENT:-1}
+    # The agent: the model may use tools to answer. Off unless .env switches it on, and
+    # then only for a question that asks for it.
+    AGENT_ENABLED: ${AGENT_ENABLED:-false}
+    AGENT_MAX_COST_USD: ${AGENT_MAX_COST_USD:-0.01}
+    # Web search for the agent. Off unless .env switches it on and has a key of Tavily.
+    # An empty key means "no key". The URL is not passed on: only tests change it.
+    WEB_SEARCH_ENABLED: ${WEB_SEARCH_ENABLED:-false}
+    TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+    WEB_SEARCHES_PER_USER_PER_DAY: ${WEB_SEARCHES_PER_USER_PER_DAY:-5}
+    WEB_SEARCHES_PER_MONTH: ${WEB_SEARCHES_PER_MONTH:-300}
   volumes:
     # Shared: the API saves uploaded files here, and the worker will read them.
     - uploads_data:/app/uploads
