@@ -7,8 +7,10 @@ from typing import Annotated, ClassVar
 
 import pytest
 from pydantic import Field
+from structlog.contextvars import bound_contextvars
 
 from app.llm.base import LLMError, ToolCall
+from app.llm.tracing import LLMTracer
 from app.services.agent.budget import RunLimitError
 from app.services.agent.run import AgentRun
 from app.services.agent.tools import (
@@ -26,8 +28,9 @@ from app.services.agent.tools import (
 )
 from app.services.cost_guard import DailyLimitError
 from app.services.retrieval import SearchUnavailableError
-from tests.agent_fakes import PLENTY_OF_ROOM, Spent, make_run
+from tests.agent_fakes import PLENTY_OF_ROOM, USER_ID, Spent, make_run
 from tests.conftest import ReadLogs
+from tests.test_llm_service import FakeLangfuse
 
 
 class EchoArguments(Arguments):
@@ -308,3 +311,57 @@ def test_only_whole_items_are_taken_and_the_result_always_fits(room: int) -> Non
     if count < len(items):
         longer = [make_entry(item, 999) for item in items[: count + 1]]
         assert size_of(to_json(wrap(longer, len(items) - count - 1))) > room
+
+
+# --- Time from the run, names and traces (step 8.1c)
+
+
+class PatientEcho(Echo):
+    timeout_seconds: ClassVar[float] = 5.0
+
+
+async def test_run_can_give_a_tool_less_time_than_the_tool_allows_itself() -> None:
+    echo, run = PatientEcho(), make_run()
+    echo.seconds = 0.2
+    toolbox = Toolbox([echo])
+
+    assert (await toolbox.run(call('{"text": "a"}'), run, PLENTY_OF_ROOM, seconds=5)).ok
+    outcome = await toolbox.run(call('{"text": "b"}'), run, PLENTY_OF_ROOM, seconds=0.01)
+
+    assert "took too long" in message(outcome)
+    assert run.tool_runs == {"echo": 2}  # the one that was stopped counts too
+
+
+async def test_tool_that_is_cancelled_from_outside_is_not_turned_into_a_result() -> None:
+    echo, run = PatientEcho(), make_run()
+    echo.seconds = 5
+    task = asyncio.create_task(Toolbox([echo]).run(call(), run, PLENTY_OF_ROOM))
+    await asyncio.sleep(0.05)
+
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(echo.runs) == 1
+
+
+def test_name_that_the_model_made_up_is_never_shown() -> None:
+    toolbox = Toolbox([Echo()])
+
+    assert toolbox.name_of(call(name="echo")) == "echo"
+    assert toolbox.name_of(call(name="<script>alert(1)</script>")) == "unknown"
+
+
+async def test_trace_of_a_tool_has_its_name_and_outcome_but_no_content() -> None:
+    langfuse = FakeLangfuse()
+    toolbox = Toolbox([Echo()], LLMTracer(langfuse.client, capture_content=True))
+
+    with bound_contextvars(execution_id="run-1"):
+        await toolbox.run(call('{"text": "private words"}'), make_run(), PLENTY_OF_ROOM)
+
+    trace = langfuse.read_one()
+    assert trace["name"] == "echo"
+    text = str(trace)
+    for expected in ("tool", "done", "run-1", str(USER_ID)):
+        assert expected in text
+    assert "private" not in text

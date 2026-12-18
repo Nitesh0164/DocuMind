@@ -4,6 +4,8 @@ The web search service and OpenAI are fakes. No test reaches a paid service.
 """
 
 import asyncio
+import json
+from contextlib import aclosing
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -15,8 +17,10 @@ from structlog.contextvars import bound_contextvars
 
 from app.llm.base import ChatMessage
 from app.llm.tracing import LLMTracer
-from app.models import UsageLog, User, UserRole
+from app.models import ContentType, Document, DocumentStatus, UsageLog, User, UserRole
 from app.services.agent.budget import RunBudget, RunLimitError, spent_by_execution
+from app.services.agent.service import AgentAnswer, AgentBudgetError, AgentService
+from app.services.agent.tools import Toolbox
 from app.services.cost_guard import CostGuard
 from app.services.llm import LLMService
 from app.services.web_search import OPERATION, WebSearchLimitError, WebSearchService
@@ -259,3 +263,98 @@ async def test_first_chunks_of_the_valid_index_are_read_in_order(collection: Any
     assert total == 6
     # Somebody else gets nothing, even with the right IDs of the document and the index.
     assert await store.load_texts(uuid4(), index.document_id, index.id, 4) == ([], 0)
+
+
+# --- The loop of the agent with the real cost guard and the real documents
+
+
+async def add_document(
+    sessions: Sessions, owner_id: UUID, filename: str, status: DocumentStatus
+) -> Document:
+    ready = status is DocumentStatus.READY
+    async with sessions() as session:
+        row = Document(
+            owner_id=owner_id,
+            filename=filename,
+            type=ContentType.PDF,
+            size_bytes=10,
+            file_hash=uuid4().hex * 2,
+            storage_key=uuid4().hex,
+            status=status,
+            claim_id=uuid4() if ready else None,
+        )
+        session.add(row)
+        await session.commit()
+    return row
+
+
+def says(content: str) -> Any:  # noqa: ANN401
+    message = {"role": "assistant", "content": content}
+    usage = {"prompt_tokens": 900, "completion_tokens": 20, "total_tokens": 920}
+    return answer(choices=[{"index": 0, "finish_reason": "stop", "message": message}], usage=usage)
+
+
+def make_agent(sessions: Sessions, openai: FakeOpenAI, daily_limit: str = "0.025") -> AgentService:
+    tracer = LLMTracer(None, capture_content=False)
+    llm = LLMService(openai.provider(), tracer, CostGuard(sessions, Decimal(daily_limit)))
+    return AgentService(sessions, llm, Toolbox([]), max_cost=Decimal("0.01"))
+
+
+async def run_agent(agent: AgentService, user_id: UUID, execution_id: str) -> AgentAnswer:
+    events = agent.answer(user_id, "Hello?", web_search=False, execution_id=execution_id)
+    async with aclosing(events):
+        async for event in events:
+            if isinstance(event, AgentAnswer):
+                return event
+    raise AssertionError("no answer")
+
+
+async def test_run_lists_only_the_ready_documents_of_its_user(
+    sessions: Sessions, user_id: UUID
+) -> None:
+    other_id = await add_user(sessions, "b@example.com")
+    await add_document(sessions, user_id, "old.pdf", DocumentStatus.READY)
+    newest = await add_document(sessions, user_id, "new.pdf", DocumentStatus.READY)
+    await add_document(sessions, user_id, "waiting.pdf", DocumentStatus.QUEUED)
+    await add_document(sessions, other_id, "secret.pdf", DocumentStatus.READY)
+    openai = FakeOpenAI(says("NO_ANSWER"))
+
+    await run_agent(make_agent(sessions, openai), user_id, "run-1")
+
+    content = json.loads(openai.requests[0]["messages"][1]["content"])
+    assert content["documents"] == [
+        {"name": "D1", "file": "new.pdf", "type": "pdf"},
+        {"name": "D2", "file": "old.pdf", "type": "pdf"},
+    ]
+    assert "more_documents" not in content
+    documents, more = await make_agent(sessions, FakeOpenAI())._list_documents(user_id)
+    assert (documents[0].id, documents[0].index_id, more) == (newest.id, newest.claim_id, 0)
+
+
+async def test_cost_of_a_run_is_in_the_usage_rows_of_its_execution(
+    sessions: Sessions, user_id: UUID
+) -> None:
+    openai = FakeOpenAI(says("NO_ANSWER"))
+
+    result = await run_agent(make_agent(sessions, openai), user_id, "run-1")
+
+    assert (result.refused, result.model_calls) == (True, 1)
+    (row,) = await read_rows(sessions)
+    assert (row.operation, row.request_id, row.is_estimate) == ("agent", "run-1", False)
+    assert row.cost_usd == Decimal("0.0001")  # 900 input and 20 output tokens
+    assert await spent_by_execution(sessions, user_id, "run-1")() == row.cost_usd
+
+
+async def test_run_does_not_start_if_the_day_cannot_pay_for_a_whole_run(
+    sessions: Sessions, user_id: UUID
+) -> None:
+    openai = FakeOpenAI(says("NO_ANSWER"), says("never sent"))
+    agent = make_agent(sessions, openai, daily_limit="0.0101")
+    await run_agent(agent, user_id, "run-1")  # costs 0.0001, so 0.01 is still free
+
+    await run_agent(make_agent(sessions, openai, daily_limit="0.0101"), user_id, "run-2")
+    with pytest.raises(AgentBudgetError):
+        await run_agent(agent, user_id, "run-3")  # 0.0002 are spent now
+
+    assert len(openai.requests) == 2
+    assert len(await read_rows(sessions)) == 2

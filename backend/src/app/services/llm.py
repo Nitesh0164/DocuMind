@@ -3,6 +3,7 @@
 import time
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
+from decimal import Decimal
 from uuid import UUID
 
 from app.core.logging import get_logger
@@ -14,6 +15,7 @@ from app.llm.base import (
     LLMResult,
     StreamFinished,
     StreamStarted,
+    TokenUsage,
     ToolSpec,
 )
 from app.llm.openai_provider import allowed_attempts
@@ -71,6 +73,25 @@ class LLMService:
             expected=charge_for(self._provider.price, usage).cost,
             reserved=highest.times(attempts).cost,
         )
+
+    def highest_cost(
+        self, input_tokens: int, max_output_tokens: int, max_attempts: int | None = None
+    ) -> Decimal:
+        """What complete() reserves at most for messages that count as this many tokens.
+
+        The same sum as in estimate(). The agent uses it before the messages exist: for
+        the money that it keeps for its answer.
+        """
+        usage = TokenUsage(input_tokens, max_output_tokens, cache_write_tokens=input_tokens)
+        attempts = allowed_attempts(self._provider.max_attempts, max_attempts)
+        return charge_for(self._provider.price, usage).times(attempts).cost
+
+    async def check_cost(self, user_id: UUID, cost: Decimal) -> None:
+        """Raise TooExpensiveError if work that costs this much does not fit into today.
+
+        It reserves nothing. See CostGuard.check_total().
+        """
+        await self._guard.check_total(user_id, cost)
 
     async def check_budget(
         self,

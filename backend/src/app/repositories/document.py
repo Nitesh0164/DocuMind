@@ -57,6 +57,22 @@ class DocumentRepository:
         )
         return result.all()
 
+    async def list_ready(self, owner_id: UUID, limit: int) -> tuple[Sequence[Document], int]:
+        """The newest ready documents of this owner, and how many ready ones there are."""
+        ready = (
+            Document.owner_id == owner_id,
+            Document.status == DocumentStatus.READY,
+            Document.claim_id.is_not(None),  # names the valid vectors
+        )
+        rows = await self._session.scalars(
+            select(Document)
+            .where(*ready)
+            .order_by(Document.created_at.desc(), Document.id)
+            .limit(limit)
+        )
+        total = await self._session.scalar(select(func.count()).select_from(Document).where(*ready))
+        return rows.all(), total or 0
+
     async def list_ready_indexes(self, owner_id: UUID) -> list[UUID]:
         """Return the ID of the valid index in ChromaDB for each ready document."""
         rows = await self._session.scalars(

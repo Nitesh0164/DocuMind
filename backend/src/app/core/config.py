@@ -171,6 +171,13 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def require_room_for_one_run_per_day(self) -> Self:
+        # Only with the agent on: an old .env with a small daily limit must still start.
+        if self.agent_enabled and self.agent_max_cost_usd > self.daily_cost_limit_usd:
+            raise ValueError("AGENT_MAX_COST_USD must not be above DAILY_COST_LIMIT_USD.")
+        return self
+
+    @model_validator(mode="after")
     def require_both_langfuse_keys(self) -> Self:
         if (self.langfuse_public_key is None) != (self.langfuse_secret_key is None):
             raise ValueError("Set both LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY, or neither.")

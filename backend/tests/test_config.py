@@ -254,3 +254,15 @@ def test_limits_of_the_agent_are_checked(
 
     with pytest.raises(ValidationError, match=name.lower()):
         Settings(_env_file=None)
+
+
+def test_limit_of_a_run_must_fit_into_the_day_but_only_if_the_agent_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DAILY_COST_LIMIT_USD", "0.005")  # below AGENT_MAX_COST_USD
+
+    assert Settings(_env_file=None).agent_enabled is False  # an old .env still starts
+
+    monkeypatch.setenv("AGENT_ENABLED", "true")
+    with pytest.raises(ValidationError, match="AGENT_MAX_COST_USD"):
+        Settings(_env_file=None)

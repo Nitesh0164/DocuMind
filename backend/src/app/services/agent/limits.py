@@ -10,3 +10,11 @@ MAX_ATTEMPTS = 2
 # of the tools, counted like the cost guard counts them.
 MAX_CONTEXT_BYTES = 16_384
 TOOL_TIMEOUT_SECONDS = 15.0
+# The whole run, from the question to the answer.
+RUN_SECONDS = 60.0
+# The end of the run is kept for the answer: no tool and no other step may use this time.
+ANSWER_SECONDS = 20.0
+# With less time than this, a step or a tool is not started any more.
+MIN_WORK_SECONDS = 2.0
+# The longest text that the model may write in one call. Every step can be the answer.
+ANSWER_TOKENS = 700

@@ -9,7 +9,13 @@ from math import ceil
 from typing import Any, Literal
 from uuid import UUID
 
-from langfuse import Langfuse, LangfuseEmbedding, LangfuseGeneration, propagate_attributes
+from langfuse import (
+    Langfuse,
+    LangfuseEmbedding,
+    LangfuseGeneration,
+    LangfuseTool,
+    propagate_attributes,
+)
 from structlog.contextvars import get_contextvars
 
 from app.core.config import Settings
@@ -41,7 +47,10 @@ class LLMTrace:
     """The record of one call. End it with finish() or fail(). Neither raises an error."""
 
     def __init__(
-        self, generation: LangfuseGeneration | LangfuseEmbedding | None, *, capture_content: bool
+        self,
+        generation: LangfuseGeneration | LangfuseEmbedding | LangfuseTool | None,
+        *,
+        capture_content: bool,
     ) -> None:
         self._generation = generation
         self._capture_content = capture_content
@@ -76,6 +85,13 @@ class LLMTrace:
             output=result.text if self._capture_content else None,
             usage_details={"input_audio_seconds": ceil(result.seconds or 0)},
             cost_details={"total": float(cost)},
+        )
+
+    def finish_tool(self, *, ok: bool, reason: str, result_bytes: int, sources: int) -> None:
+        """`reason` is one of our own words, such as "done" or "timeout"."""
+        self._end(
+            level="DEFAULT" if ok else "WARNING",
+            metadata={"ok": ok, "reason": reason, "result_bytes": result_bytes, "sources": sources},
         )
 
     def fail(self, reason: str) -> None:
@@ -142,33 +158,42 @@ class LLMTracer:
             metadata={"seconds": seconds},
         )
 
+    def start_tool(self, name: str, *, user_id: UUID) -> LLMTrace:
+        """Records that the agent ran one of our tools, and later how it ended.
+
+        Never the arguments or the result: both can quote private documents.
+        """
+        return self._start(None, operation=name, user_id=user_id, kind="tool", metadata={})
+
     def _start(
         self,
-        provider: NamedModel,
+        provider: NamedModel | None,
         *,
         operation: str,
         user_id: UUID | None,
-        kind: Literal["generation", "embedding"],
+        kind: Literal["generation", "embedding", "tool"],
         metadata: dict[str, Any],
         **details: Any,  # noqa: ANN401
     ) -> LLMTrace:
         if self._client is None:
             return LLMTrace(None, capture_content=False)
+        context = get_contextvars()
+        if provider is not None:
+            details["model"] = provider.model
+            metadata = metadata | {"provider": provider.name}
         try:
             with propagate_attributes(
-                user_id=str(user_id) if user_id else None, trace_name=operation
+                user_id=str(user_id) if user_id else None,
+                # All calls for one answer have the same ID. Langfuse shows them together.
+                session_id=context.get("execution_id"),
+                trace_name=operation,
             ):
                 generation = self._client.start_observation(
                     name=operation,
                     as_type=kind,
-                    model=provider.model,
                     **details,
-                    metadata=metadata
-                    | {
-                        "provider": provider.name,
-                        # Finds the matching log lines.
-                        "request_id": get_contextvars().get("request_id"),
-                    },
+                    # Finds the matching log lines.
+                    metadata=metadata | {"request_id": context.get("request_id")},
                 )
         except Exception as error:
             logger.warning("llm_trace_failed", error_type=type(error).__name__)

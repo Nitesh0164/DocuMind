@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.core.logging import get_logger
 from app.llm.base import LLMError, ToolCall, ToolSpec
+from app.llm.tracing import LLMTracer
 from app.services.agent.budget import RunLimitError
 from app.services.agent.limits import TOOL_TIMEOUT_SECONDS
 from app.services.agent.run import MAX_SOURCES, AgentRun
@@ -148,31 +149,57 @@ def _describe(error: ValidationError) -> str:
     return "The arguments are not valid. " + "; ".join(problems)
 
 
+UNKNOWN_TOOL = "unknown"
+
+
 class Toolbox:
-    def __init__(self, tools: Sequence[Tool[Any]]) -> None:
+    def __init__(self, tools: Sequence[Tool[Any]], tracer: LLMTracer | None = None) -> None:
         self._tools = {tool.name: tool for tool in tools}
         if len(self._tools) != len(tools):
             raise ValueError("Two tools have the same name")
+        self._tracer = tracer
+
+    def name_of(self, call: ToolCall) -> str:
+        """The name for logs and for the user. A name that the model made up is not shown."""
+        return call.name if call.name in self._tools else UNKNOWN_TOOL
 
     def specs(self, run: AgentRun) -> list[ToolSpec]:
         """The tools that the model is told about in this run."""
         return [tool.spec() for tool in self._tools.values() if tool.available(run)]
 
-    async def run(self, call: ToolCall, run: AgentRun, room: int) -> ToolOutcome:
+    async def run(
+        self, call: ToolCall, run: AgentRun, room: int, *, seconds: float | None = None
+    ) -> ToolOutcome:
         """Check the call and carry it out. Never raises for something the model did.
 
-        Raises DailyLimitError: then no further call of the run can work.
+        `seconds` is the time that the run still has for tools. Without it, only the time
+        limit of the tool counts. Raises DailyLimitError: then no further call can work.
+        If the caller is cancelled, the error goes on to it, and nothing is tried again.
         """
         started_at = time.perf_counter()
-        outcome, reason = await self._run(call, run, room)
+        name = self.name_of(call)
+        trace = self._tracer.start_tool(name, user_id=run.user_id) if self._tracer else None
+        try:
+            outcome, reason = await self._run(call, run, room, seconds)
+        except BaseException as error:  # also when the user leaves
+            if trace:
+                trace.fail(type(error).__name__)
+            raise
         if size_of(outcome.content) > room:
             # A mistake in the tool. Nothing is cut: the model is told that it got nothing.
-            logger.error("agent_result_too_large", tool=call.name[:50], room=room)
+            logger.error("agent_result_too_large", tool=name, room=room)
             outcome, reason = _problem("The result did not fit. Answer with what you have."), "size"
         # Never the arguments or the result: both can quote private documents.
+        if trace:
+            trace.finish_tool(
+                ok=outcome.ok,
+                reason=reason,
+                result_bytes=size_of(outcome.content),
+                sources=len(outcome.sources),
+            )
         logger.info(
             "agent_tool_finished",
-            tool=call.name[:50] if call.name in self._tools else "unknown",
+            tool=name,
             ok=outcome.ok,
             reason=reason,
             result_bytes=size_of(outcome.content),
@@ -181,7 +208,9 @@ class Toolbox:
         )
         return outcome
 
-    async def _run(self, call: ToolCall, run: AgentRun, room: int) -> tuple[ToolOutcome, str]:
+    async def _run(
+        self, call: ToolCall, run: AgentRun, room: int, seconds: float | None
+    ) -> tuple[ToolOutcome, str]:
         """Return the outcome and, for the log, why it is what it is."""
         tool = self._tools.get(call.name)
         if tool is None or not tool.available(run):
@@ -203,8 +232,9 @@ class Toolbox:
                 "There is no room left for a result. Answer with what you have."
             ), "room"
 
+        limit = tool.timeout_seconds if seconds is None else min(tool.timeout_seconds, seconds)
         try:
-            async with asyncio.timeout(tool.timeout_seconds):
+            async with asyncio.timeout(limit):
                 outcome = await tool.run(arguments, run, room)
         except ToolRefusedError as error:
             return _problem(str(error)), "refused"  # not counted: the model may correct it

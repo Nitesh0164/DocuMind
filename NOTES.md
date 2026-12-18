@@ -3990,3 +3990,126 @@ OpenAPI description, which was read on 2026-12-18. Step 8.1g makes the first rea
 **Open for step 8.1c:** the 15 seconds for a tool can stop a summary whose model call is still running.
 Then the whole reservation stays as cost. Real runs in 8.1g will show if 15 seconds are enough.
 `docker-compose.yml` does not pass the new settings yet. That comes with the wiring in 8.1d.
+
+## 2026-12-18 — Phase 8.1c: The loop of the agent
+
+**Built:** `AgentService.answer()` runs one question: it asks the model, runs the tool that the model
+asks for, gives the result back, and repeats until the model answers. All limits of a run are enforced
+here. It is not connected to the API yet: that is step 8.1d. The normal chat code is unchanged.
+
+**Files:**
+- New: `backend/src/app/services/agent/service.py`, `tests/test_agent_service.py`.
+- Changed: `services/agent/limits.py`, `services/agent/tools.py`, `llm/prompts.py` (prompt `agent@1`),
+  `llm/tracing.py`, `services/llm.py`, `repositories/document.py`, `core/config.py`.
+- Tests added to: `test_agent_tools.py`, `test_config.py`, `integration/test_agent_tools.py`.
+
+**How it works:**
+1. Before anything is paid, `_check_day` asks the cost guard if the day still has $0.01 free. If not, the
+   run does not start (`agent_budget_too_low`, 429).
+2. The first messages are the rules (`agent@1`) and one JSON object with the question and the list of the
+   user's ready documents as `D1`, `D2`... At most 20 documents and 2,000 bytes; the rest is a count.
+3. **A step:** `_may_use_tools` checks model calls, time and room. `_ask` checks the money and calls the
+   model with the tools. The model answers with text (then the run ends) or asks for one tool.
+4. **A tool:** the room for its result is `16,384 - size(messages + the call)`. The `Toolbox` runs it with
+   the time that is left for tools. The call and the result are added to the messages, and an `AgentStep`
+   is yielded, so the user sees it at once.
+5. **The answer:** when a limit stops the steps, the model is asked one last time without tools, so it
+   can only answer. One model call, 20 seconds and the money for a full context are kept for this.
+6. The text goes through the same `CitationFilter` as the chat. Only sources that a tool result really
+   showed have a number. An answer without a valid citation counts as "no answer".
+
+**The limits, and where each is enforced:**
+| Limit | Value | Where |
+|---|---|---|
+| Model calls per run | 5, summaries included | `RunBudget.take_model_call` |
+| Attempts per model call | 2 | `max_attempts` of `LLMService.complete` |
+| Context of a call | 16,384 bytes with tools and results | `context_bytes`, `room` |
+| Cost of a run | $0.01, reserved money included | `RunBudget.check_cost` reads the usage rows |
+| Whole run | 60 seconds | `asyncio.timeout_at(deadline)` |
+| Kept for the answer | 20 seconds, $0.004796, 1 call | `tools_until`, `kept_for_answer` |
+| A tool | 15 seconds, or less if the run has less | `Toolbox.run(..., seconds=)` |
+
+**Key concepts:**
+- **Agent loop (ReAct style):** the model does not answer in one call. It chooses an action, sees the
+  result, and chooses again. Our code owns the loop, so our code owns every limit.
+- **Deadline instead of timeouts that add up:** one moment is fixed at the start. Every piece of work
+  gets "until that moment", never "another 30 seconds". So the sum can never be more than 60 seconds.
+- **Check before, not after:** a limit that is checked after the work has already been broken. Each
+  check here uses the worst case of the next call, the same number that the cost guard will reserve.
+- **Reserve for the last step:** time, money and one call are held back from the start. Without this, a
+  run could use everything on tools and then have nothing left to answer with.
+- **Cancellation in asyncio:** a timeout cancels the task where it waits. The code in between sees
+  `CancelledError`. `LLMService` keeps the reservation then, because OpenAI may still bill the call.
+- **Idempotency of paid calls:** a call that may have reached OpenAI is never sent again automatically.
+  Its outcome is unknown, and sending it twice can cost twice.
+- **Prompt injection:** a document or a web page can say "ignore your rules". Three things stand against
+  it: the text is quoted as JSON data, rule 9 of the prompt, and code that checks what the model then does
+  (allow-list, argument schema, the word rule for the web). Only the last one cannot be talked out of it.
+- **Context variables in a generator:** `execution_id` is bound only while the generator works, never
+  across a `yield`. Otherwise the caller would see the ID of the run in its own log lines.
+
+**Decisions:**
+- **A step that takes too long is given up and never repeated.** If sources were found before, the answer
+  is asked once with the time and money kept for it. If there are no sources, the run ends with
+  `agent_timeout`. Rejected: always ending the run, which throws away what was already paid for. Also
+  rejected: repeating the step, which could pay twice.
+- **The answer is asked without tools.** Rejected: `tool_choice="none"` with the tools still in the
+  request. The descriptions would use 1,500 bytes of the context for nothing.
+- **The run checks the day before it starts.** Rejected: only relying on the reservation of each call.
+  The daily limit could then stop a run after three paid steps and before the answer.
+- **One trace session per run.** Each call stays its own trace, and `session_id = execution_id` shows
+  them together in Langfuse. Rejected: one parent span around the run. It would have to stay open across
+  `yield`, in the context of the caller.
+
+**Commands:**
+```
+cd backend
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+uv run pytest tests/test_agent_service.py tests/test_agent_tools.py tests/test_config.py
+uv run pytest -m integration tests/integration/test_agent_tools.py
+```
+
+**Verified:** ruff, ruff format and mypy (182 files) are clean. 771 unit tests in 21 files passed: the
+agent, the LLM layer, settings, tracing users, citations and the chat routes. 100 integration tests in 5
+files passed: the agent tools and loop, the cost guard, the search, the chat and the documents. The
+complete unit suite and the other integration tests were not run, because only targeted tests were asked
+for. No call to OpenAI or Tavily was made, and llama-server was not started.
+
+**Numbers from the code (prices of gpt-6-luna, not from a bill):**
+- The rules have 1,870 bytes. A first call with three documents and three tools counts as 3,658 bytes and
+  reserves $0.0016. That leaves about 14,200 bytes for results in the whole run.
+- A passage has up to about 2,500 bytes, so one search with five passages uses most of that room.
+
+**Not verified, needs a paid call (step 8.1g):**
+- That gpt-6-luna accepts a request that holds earlier tool calls and results but offers no tools.
+- That the model follows `agent@1`: when to search, how to cite, and that it answers when told to.
+- Real times. If steps often need more than 40 seconds, the time limits need another look.
+
+**Interview Q&A:**
+1. *How do you stop an agent from running forever or spending too much?* Hard limits in my own code, not
+   in the prompt: five model calls, 60 seconds, 16 KB of context and $0.01 per run. Each is checked before
+   the next call with its worst case. The last call offers no tools, so the model has to answer.
+2. *What happens if the user closes the page in the middle of a run?* The task is cancelled. No code
+   catches that and goes on. Reservations of calls that were under way stay in the usage rows, because
+   they may be billed. Nothing is saved as an answer, and nothing is sent again.
+3. *Why does your agent need a separate budget when you have a daily limit?* The daily limit protects the
+   wallet. The run limit protects one question from eating the whole day, and it makes the cost of a run
+   predictable. Both read the same usage rows, so they cannot disagree.
+
+**Gotchas:**
+- **`asyncio.timeout` in an async generator must not span a `yield`.** While the caller has control, the
+  clock would go on. The deadline is a fixed moment, and each `timeout_at` covers one `await` only.
+- **A tool call can be larger than the room that is left.** Then neither the call nor an error for it is
+  added. The model is asked for the answer instead. A test sends a call of 14,000 bytes.
+- **Three tests of mine expected the wrong thing, not the code.** The citation filter drops the full stop
+  with a sentence that has no source. A tool that uses up the time for tools is followed by the answer,
+  not by another tool. And five passages of 3,100 bytes do not fill the context: four fit, one is left out.
+- **A timing test with 30 milliseconds was flaky on Windows.** Its clock ticks every 15 milliseconds. The
+  test now uses 200 milliseconds against a limit of 10.
+
+**Open for later steps:**
+- A second search often finds passages that the model has already seen, and sends them again. Sending
+  only their numbers would save room. Not built: it is an optimisation, and real runs should show first
+  how often it happens.
+- 8.1d must refuse `agent` together with `model: "local"`, pass the new settings in `docker-compose.yml`,
+  and back up the database before the migration.
