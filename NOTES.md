@@ -4937,3 +4937,137 @@ npm run lint && npm test && npm run build
   seconds. The new test waits at most one second for it, so it fails if the repeats come back.
 - **The earlier entry of today says** that refresh passes when Redis is down, and that CLAUDE.md
   and PLAN.md still name slowapi. Both are out of date since this entry.
+
+## 2026-12-19 — Phase 9.1b: Security headers and CORS
+
+**Built:** Every answer of the API now carries a fixed set of security headers, also errors,
+streams and files. Web pages of other origins can call the API from a browser only if their
+origin is named in `CORS_ORIGINS`. A `*` stops the app at startup. No new package.
+
+**Files:**
+- Changed: `backend/src/app/core/middleware.py` (`SecurityHeadersMiddleware`),
+  `backend/src/app/core/config.py` (three settings, `check_origin`), `backend/src/app/main.py`,
+  `.env.example`, `docker-compose.yml`.
+- New: `backend/tests/test_web_security.py`.
+- The frontend did not change.
+
+**The settings** (all three are explained in `.env.example`):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `CORS_ORIGINS` | empty | Origins that may call the API from a browser, separated by commas. Empty: none. `*` is refused |
+| `HSTS_ENABLED` | `false` | `true` sends `Strict-Transport-Security` for one year. Only for a deployment with HTTPS |
+| `API_DOCS_ENABLED` | `true` | `false` removes `/api/v1/docs` and `/api/v1/openapi.json` |
+
+**The headers on every answer:**
+
+| Header | Value | Why |
+|---|---|---|
+| `Content-Security-Policy` | `default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` | The API sends data. If a browser ever shows an answer as a page, it may load and run nothing |
+| `X-Content-Type-Options` | `nosniff` | The browser takes our type and does not guess one from the bytes |
+| `X-Frame-Options` | `DENY` | The same as `frame-ancestors`, for old browsers |
+| `Referrer-Policy` | `no-referrer` | A link in an answer does not tell another site where the user came from |
+| `Cross-Origin-Resource-Policy` | `same-origin` | Another site cannot load an answer as its own picture or script |
+| `Permissions-Policy` | `camera=(), microphone=(), geolocation=()` | Only matters for the docs page |
+| `Cache-Control` | `no-store`, if the route set none | Answers hold private data |
+| `Strict-Transport-Security` | `max-age=31536000; includeSubDomains`, only if `HSTS_ENABLED` | See below |
+
+**How it works:**
+1. `SecurityHeadersMiddleware` is plain ASGI, like the two older ones. It wraps `send`, and when
+   the message "the answer starts" passes, it writes the headers into it. A stream is not held
+   back: the events after the start pass untouched.
+2. It is the **outermost** middleware. So it also sees the answers that the other ones write
+   themselves: the 500 after a crash, the 413 for a body that is too large, and the answer to a
+   CORS preflight.
+3. CORS is Starlette's `CORSMiddleware`, added only if `CORS_ORIGINS` has an entry. It sits
+   around the request ID and the body limit, so their errors get the CORS headers too.
+4. For a request with an allowed `Origin`, it adds `Access-Control-Allow-Origin` with that origin,
+   `Vary: Origin`, and `Access-Control-Expose-Headers: Retry-After, X-Request-ID`.
+5. A browser asks first (`OPTIONS`, the preflight) before it sends a login header or JSON. The
+   middleware answers that itself: allowed are `GET` and `POST`, and the request headers
+   `Authorization`, `Content-Type` and `X-Request-ID`. A preflight reaches no route, so it needs no
+   login and is not counted by the rate limit.
+6. `allow_credentials` is off. The login is a token that the page puts into a header. The browser
+   has no cookie of ours to add.
+7. Only the path `/api/v1/docs` gets a weaker policy, and only while the docs are on: scripts and
+   styles from `cdn.jsdelivr.net`, and the one script in the page itself. `openapi.json` is data
+   and keeps the strict policy. FastAPI's second page, `/docs/oauth2-redirect`, is removed.
+
+**Key concepts:**
+- **Same-origin policy and CORS:** a script of one origin (scheme, host and port) may not read
+  answers of another one. CORS is how a server makes exceptions. **It is the browser that
+  enforces it.** The server still answers a foreign page, but without the allow header, and the
+  browser then keeps the answer from the script. `curl` ignores all of this. So CORS protects
+  the users of browsers, and it is not access control: that is still the login.
+- **Preflight:** for a request that a plain HTML form could not send, the browser first sends
+  `OPTIONS` and asks "may this origin use this method and these headers?".
+- **Exposed headers:** a script of another origin can read only a few headers of an answer.
+  `Retry-After` is not one of them, so it must be named, or the page could not tell the user
+  how long to wait.
+- **Why `*` is refused:** with it, every website could call the API from a visitor's browser.
+  With a login in a header it could not send that login, but it could use the visitor's place
+  in a company network, and it is one changed line away from a real hole.
+- **HSTS:** tells the browser to use only HTTPS for this host, and to remember that. Browsers
+  ignore it on plain HTTP, and on HTTPS it cannot be taken back for a year. So it is a switch.
+- **CSP:** a list of what a page may load. `default-src 'none'` allows nothing. The docs page
+  needs `'unsafe-inline'` for its start script, which is why it is the only exception.
+
+**Decisions:**
+- **Starlette's CORS middleware, not our own.** It is in the stack already and well tested. The
+  rate limiter was different: there the library blocked the event loop. Price: a refused
+  preflight is a plain text 400 from Starlette, not our error shape. Only a browser reads it.
+- **Security headers outermost, then CORS, then the request ID.** Rejected: the request ID
+  outermost. Then its own 500 after a crash would have no CORS headers, and a page of another
+  origin would see "network error" instead of our message. Price: a preflight has no request ID
+  and no line in our log.
+- **Origins as one line with commas.** Rejected: a JSON list, which is what pydantic-settings
+  reads by default. It is easy to get wrong in a `.env` file and in a dashboard.
+- **A switch for the docs, not a second policy for everything.** The weak policy is given to one
+  exact path. With the docs off, no path gets it.
+
+**Checked in a real Chrome** (API started locally on port 8010 with one allowed origin, pages
+served from two other local ports):
+- The docs page showed all 15 operations under its policy. A script from another site was refused.
+- From the allowed origin: health 200. A request with a login header was answered 401, and the
+  page could read the code. The sixth login got 429, and the page could read `Retry-After: 60`.
+- From the other origin: every request was blocked by the browser ("blocked by CORS policy").
+
+**Known limits:**
+- **The frontend's own page gets none of these headers.** They are on the API. The page comes
+  from the Vite server now, and from a static host later: its headers belong to Phase 10.
+- **HSTS and the docs switch are not set for production anywhere yet.** Phase 10 must set
+  `HSTS_ENABLED=true`, `API_DOCS_ENABLED=false` and `CORS_ORIGINS` to the address of the frontend.
+- **The docs page trusts a CDN**, and allows inline scripts on that one page.
+- For a foreign origin, Starlette still sends `Access-Control-Expose-Headers`. Without the allow
+  header that permits nothing.
+- The real frontend was not opened against the new API: the containers were not rebuilt. Through
+  the Vite proxy, everything is one origin, so CORS plays no part there.
+
+**Commands:**
+```
+# backend/
+uv run pytest tests/test_web_security.py
+# what a browser gets (after rebuilding the api container)
+curl -s -D - -o /dev/null http://127.0.0.1:8000/api/v1/health
+curl -s -D - -o /dev/null http://127.0.0.1:8000/api/v1/health -H "Origin: https://app.example.com"
+```
+
+**Interview Q&A:**
+1. *Does CORS protect your API from attackers?* No. It protects users of browsers from other
+   websites. A script or `curl` does not care. The API is protected by the login, the rate
+   limits and the check of the owner on every query.
+2. *Why did the order of your middleware matter?* An error answer is written by whoever catches
+   the error. My outer middleware writes the 500 after a crash. If CORS sat inside it, that 500
+   would have no allow header, and the page could not read it. So the headers go on the outside.
+3. *Why no `Access-Control-Allow-Credentials`?* It tells the browser to send cookies along. My
+   login is a bearer token in a header, set by my own code. With credentials off, another site
+   that gets a user to open it has nothing that the browser would add for it.
+
+**Gotchas:**
+- **Chrome blocked my first real test for both origins.** The test pages were made up by
+  Playwright and had no server. Chrome treats such a page as "from outside" and does not let it
+  call localhost. With two real local servers for the pages, the result was as expected.
+- **A lambda with a default argument as a FastAPI override** (`lambda limiter=limiter: limiter`)
+  became a query parameter and crashed the request. One object that the test changes is simpler.
+- **Starlette adds one CORS header for every origin,** so the test "a foreign origin gets none of
+  them" was wrong. It now checks the one header that gives permission.

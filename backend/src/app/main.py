@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.rate_limits import limits_of
@@ -16,7 +17,11 @@ from app.core.config import Settings, get_settings
 from app.core.database import create_engine, create_session_factory
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
-from app.core.middleware import BodySizeLimitMiddleware, RequestContextMiddleware
+from app.core.middleware import (
+    BodySizeLimitMiddleware,
+    RequestContextMiddleware,
+    SecurityHeadersMiddleware,
+)
 from app.core.rate_limit import RateLimiter
 from app.core.redis import create_redis
 from app.llm.local_provider import LocalProvider, create_local_client
@@ -40,6 +45,12 @@ from app.vectorstore.chroma import ChromaStore, collection_name
 from app.websearch.tavily import TavilySearch, create_tavily_client
 
 API_V1_PREFIX = "/api/v1"
+DOCS_URL = f"{API_V1_PREFIX}/docs"
+# What a page of an allowed origin may do. Our frontend sends nothing else.
+CORS_METHODS = ["GET", "POST"]
+CORS_REQUEST_HEADERS = ["Authorization", "Content-Type", "X-Request-ID"]
+# What its code may read of an answer. Without this, a browser hides Retry-After from it.
+CORS_EXPOSED_HEADERS = ["Retry-After", "X-Request-ID"]
 MAX_BODY_BYTES = 1024 * 1024  # for everything except uploads
 
 
@@ -162,24 +173,48 @@ def create_app() -> FastAPI:
     A factory lets every test create its own isolated app instead of sharing
     one global object.
     """
+    settings = get_settings()
+    docs = settings.api_docs_enabled
     app = FastAPI(
         title="DocuMind API",
         version="0.1.0",
         description="Multimodal RAG assistant that answers with exact sources.",
-        openapi_url=f"{API_V1_PREFIX}/openapi.json",
-        docs_url=f"{API_V1_PREFIX}/docs",
+        openapi_url=f"{API_V1_PREFIX}/openapi.json" if docs else None,
+        docs_url=DOCS_URL if docs else None,
         redoc_url=None,
+        # A second page with a script in it, for a kind of login that we do not have.
+        swagger_ui_oauth2_redirect_url=None,
         lifespan=lifespan,
     )
+    # Each middleware wraps the ones that were added before it. So the last one sees a
+    # request first, and an answer last.
     app.add_middleware(
         BodySizeLimitMiddleware,
         default_limit=MAX_BODY_BYTES,
         limits_by_path={
-            f"{API_V1_PREFIX}/documents": get_settings().max_upload_bytes + FORM_OVERHEAD_BYTES
+            f"{API_V1_PREFIX}/documents": settings.max_upload_bytes + FORM_OVERHEAD_BYTES
         },
     )
-    # Added last, so it wraps the one above: its errors need a request_id as well.
+    # Wraps the one above: its errors need a request_id as well.
     app.add_middleware(RequestContextMiddleware)
+    if settings.cors_origins:
+        # Around the two above, so that their own answers (413, and 500 after a crash) get
+        # the CORS headers too. Without them, the browser hides the answer from the page.
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(settings.cors_origins),
+            allow_methods=CORS_METHODS,
+            allow_headers=CORS_REQUEST_HEADERS,
+            expose_headers=CORS_EXPOSED_HEADERS,
+            # The login is a token in the Authorization header, never a cookie. So the
+            # browser has nothing of its own to add, and must not be asked to.
+            allow_credentials=False,
+            max_age=600,  # seconds that a browser may remember the answer to a preflight
+        )
+    # The outermost one: no answer leaves without the security headers.
+    app.add_middleware(
+        SecurityHeadersMiddleware, hsts=settings.hsts_enabled, docs_path=DOCS_URL if docs else None
+    )
     register_exception_handlers(app)
     app.include_router(v1_router, prefix=API_V1_PREFIX)
     return app

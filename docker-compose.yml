@@ -10,6 +10,10 @@ x-backend: &backend
     DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-documind}:${POSTGRES_PASSWORD:-documind}@postgres:5432/${POSTGRES_DB:-documind}
     REDIS_URL: redis://redis:6379/0
     LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    # Browser security. The defaults are for local development: see .env.example.
+    CORS_ORIGINS: ${CORS_ORIGINS:-}
+    HSTS_ENABLED: ${HSTS_ENABLED:-false}
+    API_DOCS_ENABLED: ${API_DOCS_ENABLED:-true}
     # How often one client may call the API. The single limits are in .env.example.
     RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
     # No default on purpose. Compose stops with this message if it is missing.
