@@ -9,6 +9,7 @@ from pydantic import (
     AnyUrl,
     Field,
     HttpUrl,
+    PlainValidator,
     PositiveInt,
     RedisDsn,
     SecretStr,
@@ -16,7 +17,9 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from app.core.rate_limit import Limit, parse_limit
 
 # backend/src/app/core/config.py -> four folders up from this one is the repo root.
 _REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -40,6 +43,10 @@ OpenAIEmbeddingModel = Literal["text-embedding-3-small"]
 OpenAITranscriptionModel = Literal["gpt-transcribe"]
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
+
+# In the environment: "5/60". In the code: Limit(5, 60).
+# NoDecode: without it, pydantic-settings reads the value of such a type as JSON first.
+RateLimit = Annotated[Limit, NoDecode, PlainValidator(parse_limit)]
 
 
 class Settings(BaseSettings):
@@ -123,6 +130,18 @@ class Settings(BaseSettings):
     web_searches_per_month: Annotated[int, Field(ge=0, le=1000)] = 300
 
     log_level: LogLevel = "INFO"
+
+    # How often one client may call the API. Written as "times/seconds": "5/60" is 5 times
+    # in 60 seconds. false switches all of these limits off, which is only for tests.
+    rate_limit_enabled: bool = True
+    rate_limit_login_ip: RateLimit = Limit(5, 60)  # logins from one address
+    rate_limit_login_account: RateLimit = Limit(10, 900)  # logins to one account
+    rate_limit_register: RateLimit = Limit(3, 3600)  # new accounts from one address
+    rate_limit_chat: RateLimit = Limit(20, 60)  # questions of one user
+    rate_limit_upload: RateLimit = Limit(10, 3600)  # uploads of one user
+    rate_limit_general: RateLimit = Limit(120, 60)  # everything else of one user
+    # How long a request waits for the counter in Redis, in seconds.
+    rate_limit_timeout_seconds: Annotated[float, Field(gt=0, le=5)] = 0.5
 
     @property
     def max_upload_bytes(self) -> int:

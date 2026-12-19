@@ -2,6 +2,9 @@ import { QueryClient } from '@tanstack/react-query'
 import { ApiError } from '@/api/client'
 
 const MAX_RETRIES = 2
+// The server works, and has refused on purpose: it cannot count requests right now.
+// Asking again at once would only add load. The user sees the message and can try again.
+const REFUSED_FOR_NOW = 'rate_limit_unavailable'
 
 export function createQueryClient(): QueryClient {
   return new QueryClient({
@@ -12,7 +15,8 @@ export function createQueryClient(): QueryClient {
         retry: (failures, error) =>
           failures < MAX_RETRIES &&
           error instanceof ApiError &&
-          (error.status === 0 || error.status >= 500),
+          (error.status === 0 || error.status >= 500) &&
+          error.code !== REFUSED_FOR_NOW,
       },
     },
   })

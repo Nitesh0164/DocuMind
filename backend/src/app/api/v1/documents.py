@@ -3,11 +3,12 @@
 from http import HTTPStatus
 from uuid import UUID
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 
 from app.api.dependencies import CurrentUser, DocumentServiceDep, UploadingUser
+from app.api.rate_limits import GENERAL, UPLOAD
 from app.api.uploads import UPLOAD_BODY, receive_file
-from app.api.v1.auth import errors
+from app.api.v1.auth import RATE_LIMITED, errors
 from app.models import Document
 from app.schemas.document import DocumentListResponse, DocumentResponse
 
@@ -19,12 +20,13 @@ _PRIVATE_FILE = {
     "X-Content-Type-Options": "nosniff",
 }
 
-router = APIRouter(prefix="/documents", tags=["documents"])
+router = APIRouter(prefix="/documents", tags=["documents"], responses=RATE_LIMITED)
 
 
 @router.post(
     "",
     status_code=HTTPStatus.CREATED,
+    dependencies=[Depends(UPLOAD)],  # before the file is received
     response_model=DocumentResponse,
     openapi_extra=UPLOAD_BODY,
     responses={
@@ -50,7 +52,7 @@ async def upload_document(
     return document
 
 
-@router.get("", responses=errors(HTTPStatus.UNAUTHORIZED))
+@router.get("", dependencies=[Depends(GENERAL)], responses=errors(HTTPStatus.UNAUTHORIZED))
 async def list_documents(user: CurrentUser, service: DocumentServiceDep) -> DocumentListResponse:
     """Return your documents, newest first, at most 100."""
     documents = await service.list_newest(user.id)
@@ -61,6 +63,7 @@ async def list_documents(user: CurrentUser, service: DocumentServiceDep) -> Docu
 
 @router.get(
     "/{document_id}",
+    dependencies=[Depends(GENERAL)],
     response_model=DocumentResponse,
     responses=errors(
         HTTPStatus.UNAUTHORIZED, HTTPStatus.NOT_FOUND, HTTPStatus.UNPROCESSABLE_ENTITY
@@ -74,6 +77,7 @@ async def get_document(
 
 @router.get(
     "/{document_id}/thumbnail",
+    dependencies=[Depends(GENERAL)],
     response_class=Response,
     responses={
         200: {"content": {"image/jpeg": {}}, "description": "A small copy of your image"},
@@ -93,6 +97,7 @@ async def get_thumbnail(
 
 @router.get(
     "/{document_id}/video",
+    dependencies=[Depends(GENERAL)],
     response_class=Response,
     responses={
         200: {"content": {"video/mp4": {}}, "description": "Your video"},

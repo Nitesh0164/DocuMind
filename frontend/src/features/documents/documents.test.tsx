@@ -119,6 +119,36 @@ describe('live status', () => {
       expect(countLists(requests)).toBe(before)
     },
   )
+
+  it.each([
+    [503, 'rate_limit_unavailable'],
+    [429, 'rate_limited'],
+  ])(
+    'asks less often after a refusal (%i), and at the old pace when it works again',
+    async (...refusal) => {
+      let isRefusing = false
+      const processing = [aDocument({ status: 'processing' })]
+      const requests = fakeApi((sent) => {
+        if (sent.path !== '/documents') return workingBackend(sent)
+        return isRefusing ? apiError(...refusal) : json(200, { items: processing })
+      })
+      openApp('/documents')
+      expect(await mainList()).toHaveTextContent('Processing…')
+
+      isRefusing = true
+      await wait(2_100) // the next question is refused
+      const refused = countLists(requests)
+      await wait(12_000) // six questions at the usual pace
+      expect(countLists(requests)).toBe(refused)
+      expect(await mainList()).toHaveTextContent('Processing…') // the list stays on the screen
+
+      isRefusing = false
+      await wait(3_500) // 15 seconds after the refusal
+      expect(countLists(requests)).toBe(refused + 1)
+      await wait(2_100)
+      expect(countLists(requests)).toBe(refused + 2)
+    },
+  )
 })
 
 describe('upload', () => {

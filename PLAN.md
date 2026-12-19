@@ -152,7 +152,9 @@ Phase 8 — Agent (feat/agent)
 
 Phase 9 — Production hardening (feat/hardening)
 
-9.1 Rate limiting (slowapi + Redis), answer cache in Redis, security headers,
+9.1 Rate limiting (own async limiter on Redis: atomic Lua fixed-window counters; not
+
+&#x20;   slowapi, which blocks the event loop), answer cache in Redis, security headers,
 
 &#x20;   strict CORS, upload virus-safe checks (MIME sniffing), pagination.
 

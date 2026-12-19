@@ -69,7 +69,7 @@ the working rules are in `CLAUDE.md`.
 
 ### Phase 8 — Agent
 
-- [ ] 8.1 Function-calling agent loop with tools
+- [x] 8.1 Function-calling agent loop with tools
 
 ### Phase 9 — Production hardening
 
@@ -4700,3 +4700,240 @@ docker compose up -d --build frontend
   with a dropped end becomes "Cats sleep [1]". My first expected value was wrong, not the code.
 - **Backup before the migration:** `pg_dump -Fc`, restored into a scratch database and compared
   by counts and a checksum of the messages, then the scratch database was dropped.
+
+## 2026-12-19 — Phase 9.1a: Rate limits
+
+**Built:** Every route of the API now has a limit on how often one client may call it. The
+counters are in Redis, in a small limiter of our own. A request over the limit gets a 429 with
+`Retry-After`. If Redis does not answer, logins, new accounts, questions and uploads get a 503,
+and reading still works. No new package and no migration.
+
+**Dependency change:** PLAN.md and CLAUDE.md name **slowapi**. It is **not used and not installed**.
+I read the source of slowapi 0.1.10 before adding it: it imports the synchronous `limits.storage`
+and calls `self.limiter.hit(...)` without `await`, inside its `async` wrapper. So every check
+would be a blocking network call on the event loop. With a Redis that hangs, the whole API would
+stand still, answer streams included. It also cannot read the email of a login (its key function
+gets only the request, and is not async), and it cannot refuse some routes and let others pass
+when Redis fails. Approved replacement: about 100 lines on the Redis client that the app already
+has. CLAUDE.md and PLAN.md still say "slowapi": they are yours to change.
+
+**Files:**
+- New: `backend/src/app/core/rate_limit.py` (the limiter), `backend/src/app/api/rate_limits.py`
+  (which route has which rule).
+- Changed: `api/v1/auth.py`, `api/v1/chat.py`, `api/v1/documents.py`, `core/config.py`, `main.py`,
+  `.env.example`, `docker-compose.yml`.
+- Tests: new `tests/test_rate_limit.py`, `tests/test_rate_limit_routes.py`,
+  `tests/rate_limit_fakes.py`, `tests/integration/test_rate_limit.py`; changed `tests/conftest.py`;
+  frontend `src/App.test.tsx`.
+
+**The limits** (settings, written as `times/seconds`):
+
+| Rule | Routes | Limit | Counted for | Redis down |
+|---|---|---|---|---|
+| `login` | `POST /auth/login` | 5 in 60 s | the address | 503 |
+| `login_account` | the same | 10 in 900 s | the account, from all addresses | 503 |
+| `register` | `POST /auth/register` | 3 in 3600 s | the address | 503 |
+| `chat` | `POST /chat` | 20 in 60 s | the user | 503 |
+| `upload` | `POST /documents` | 10 in 3600 s | the user | 503 |
+| `general` | every other route, also `POST /auth/refresh` | 120 in 60 s | the user | passes |
+| none | `GET /health` | | | |
+
+The budgets did not change: $0.025 per user and day, $0.01 per run of the agent.
+
+**How it works:**
+1. Each route names its rule in the decorator: `dependencies=[Depends(CHAT)]`. FastAPI runs these
+   before the dependencies in the parameters. So the limit is checked before the user is loaded
+   from the database, before the body is checked, and before anything is searched or hashed.
+2. The rule decides whose counter it is. For `chat`, `upload` and `general` it is the user ID
+   from the access token. Only the signature and the dates of the token are checked for this,
+   which needs no database. Without a good token, the address counts. The rule never lets
+   anybody in: `get_current_user` still runs afterwards and decides that.
+3. `RateLimiter.hit()` sends one Lua script to Redis: `INCR` the counter, and if it has no end
+   yet, give it one with `PEXPIRE`. It returns the count and the milliseconds until the end.
+4. Count over the limit: `RateLimitedError`, a 429 with `Retry-After` = the milliseconds left,
+   rounded up to seconds, at least 1.
+5. No answer from Redis within 0.5 seconds, or an error: a rule with `must_work` raises
+   `RateLimitUnavailableError` (503). The `general` rule writes a warning and lets the request pass.
+6. A login is counted twice. First for the address, in the decorator. Then for the account, in
+   the route, with the email that the login looks up (checked, in lowercase). Both happen before
+   the password is hashed. An attempt that the address limit stops is not counted for the account.
+7. The key of a counter is `rl:<rule>:<32 hex characters>`. The characters are an HMAC-SHA256 of
+   the client, with a key made from `JWT_SECRET`. No email, address, user ID or token is in Redis.
+
+**Key concepts:**
+- **Fixed window:** the first request starts a window, and all requests in it are counted. It is
+  one key and one number per client, which is cheap. **Its known weakness: around the end of a
+  window, up to twice the limit gets through in a short time.** Example with 5 per minute: one
+  login at second 0, four at second 59, five more at second 60. That is 9 logins in 2 seconds.
+  The limits are chosen so that twice the number is still harmless. A sliding window would need a
+  second key and a longer script.
+- **Atomic:** "read the count, then add one" as two commands is a race: 50 requests at once could
+  all read 4 and all pass. Redis runs a Lua script as one step, so nothing can come between `INCR`
+  and `PEXPIRE`. A test sends 50 requests at the same moment: exactly 5 pass, and the counter is 50.
+- **Non-blocking:** `await` gives the event loop back while Redis works. One thread serves all
+  requests, so one blocking call stops everybody. `asyncio.timeout(0.5)` ends the wait.
+- **Fail closed and fail open:** what to do when the guard itself is broken. Closed (503) where a
+  missing limit costs money or lets somebody guess passwords. Open where it only costs a little
+  load, so that people can still read. A new access token is "open" too: without it, reading
+  would end for everybody after 15 minutes.
+- **HMAC and not a plain hash:** emails are easy to guess. With SHA-256 alone, somebody who sees
+  the keys could hash a list of emails and find who tried to log in. HMAC needs our secret too.
+
+**Decisions:**
+- **Our own limiter, not slowapi.** See "Dependency change". Also rejected: the `limits` library
+  used directly. It is correct, but a new package, its async Redis needs a second Redis client
+  (`coredis`), and the 503 rules would still be our code.
+- **Count every login attempt, not only the failed ones.** Rejected: count after a wrong password.
+  Then the check and the count are two steps again, and many guesses at the same moment all pass
+  the check before the first one is counted.
+- **Per user where somebody is logged in, per address only for login and registration.** Many
+  people can share one address, and one attacker can have many.
+- **Every route names its rule, and a test checks it.** Rejected: one limit for the whole router.
+  A test that asks every published route is harder to forget than a default that hides a mistake.
+- **`times/seconds` in the settings.** Rejected: "5/minute". It needs a parser for words, for no gain.
+
+**Known limits:**
+- **The fixed-window burst** above.
+- **Somebody who knows an email can lock its login** for up to 15 minutes, with 10 wrong
+  passwords. That is the price of counting per account. People who are logged in keep working.
+- **Behind a proxy, all users share one address.** In Docker, the API sees the address of the
+  Vite proxy. So "5 logins a minute per address" is for everybody together until Phase 10 tells
+  the server which proxy to trust. `X-Forwarded-For` is not read: any client can write it.
+- **Not tested with the real Redis stopped.** I did not stop your Redis container. The failure
+  tests use the real Redis client against a port where nothing listens, and against a server that
+  accepts the connection and never answers.
+- A request with a wrong body (422) still counts. A refused request (429) counts too, but it
+  does not make the window longer.
+
+**Commands:**
+```
+# backend/
+uv run pytest tests/test_rate_limit.py tests/test_rate_limit_routes.py
+uv run pytest -m integration tests/integration/test_rate_limit.py     # needs the Docker Redis
+# see the counters (the names show no email and no address)
+docker compose exec redis redis-cli --scan --pattern "rl:*"
+# the sixth login within a minute is refused
+curl -i -X POST http://127.0.0.1:8000/api/v1/auth/login -H "Content-Type: application/json" \
+  -d '{"email":"nobody@example.com","password":"wrong-password"}'
+```
+
+**Measured with the real app and the real Redis** (API started locally on port 8010, six logins
+for an account that does not exist): five answers 401 in about 40 ms each, the sixth 429 in 5 ms
+with `Retry-After: 58`. In Redis: `rl:login:…` = 6, `rl:login_account:…` = 5.
+
+**Interview Q&A:**
+1. *Why did you not use a library for rate limiting?* I read its code first. It called Redis
+   without `await` inside async routes, which blocks the event loop of the whole API. My limiter
+   is one Lua script and one awaited call with a timeout, and I can explain every line of it.
+2. *How do you make "count and check" safe when many requests come at once?* The count happens
+   in Redis, in one script: `INCR` and `PEXPIRE` together. Redis runs a script without letting
+   another command in between. `INCR` itself returns the new number, so no request reads an old one.
+3. *What happens when Redis is down?* It depends on what the route can cost. Login, registration,
+   questions and uploads are refused with 503. Reading passes, and a warning is logged. The
+   health route has no limit at all, so the monitoring still sees what is wrong.
+
+**Gotchas:**
+- **pydantic-settings tried to read "5/60" as JSON,** because the type of the setting is a
+  dataclass. `NoDecode` in the annotation tells it to pass the text on as it is.
+- **This FastAPI version hides the routes of an included router** (`_IncludedRouter`), so a test
+  that walked `app.routes` found nothing. The test now takes the routes from `app.openapi()` and
+  sends a real request to each. That is better anyway: it proves that the rule runs, and runs first.
+- **The tests had no Redis,** and the limit is on by default. `tests/conftest.py` switches it off,
+  and the tests of the limits pass their own limiter.
+- **A cleanup that would have touched your Redis:** a test with `SCRIPT FLUSH` clears the scripts
+  of the whole server. I removed it. The tests use database 1 and delete only their own keys.
+- **The first start of the local API took about 40 seconds** with little free memory. I waited
+  for the health route instead of a fixed time.
+
+## 2026-12-19 — Phase 9.1a: Review changes (refresh fails closed, no retry loops)
+
+**Built:** After the review, a new access token is also refused with 503 when Redis does not
+answer. Now no route that changes something goes on without its counter, and a test keeps it so.
+The page keeps the login during such a refusal, asks only once, and can still log out.
+CLAUDE.md and PLAN.md name the async Redis limiter instead of slowapi.
+
+**Accepted in the review:** 10 login attempts per account in 15 minutes, and the fixed-window
+burst. Telling the server which proxy to trust stays open for Phase 10.
+
+**Files:**
+- Backend: `api/rate_limits.py` (new rule `REFRESH`), `api/v1/auth.py`, `.env.example`,
+  `tests/test_rate_limit_routes.py`.
+- Frontend: `lib/queryClient.ts`, `features/documents/useDocuments.ts`, and tests in
+  `api/client.test.ts`, `App.test.tsx`, `features/documents/documents.test.tsx`.
+- Docs: `CLAUDE.md`, `PLAN.md`, this entry.
+
+**How it works:**
+1. `REFRESH = RateLimited("general", by="address", must_work=True)`. It uses the counter and the
+   limit of `general` (120 in 60 s), so there is no new setting. Only two things differ: the
+   address counts, because nobody is logged in at a refresh, and a Redis failure is a 503.
+2. The table of the earlier entry changes in one line: `POST /auth/refresh` is 503 when Redis is
+   down. Only `GET` routes still pass, and `GET /health` has no limit.
+3. In the page, only a 401 from the refresh ends a login. A 503 or a 429 is passed on as an
+   error, and the refresh token stays in the tab. This was already so; now tests say it.
+4. TanStack Query repeats a failed request twice if the status is 500 or more. Not any more for
+   the code `rate_limit_unavailable`: the server works and has said "not now".
+5. The document list asks every 2 seconds while a document is processed. After a request that
+   failed, it now waits 15 seconds, and returns to 2 seconds when a request works again.
+6. Logging out needs no server: it deletes the refresh token in the tab and cancels all running
+   requests. So it works whatever the API answers.
+
+**Review of the routes that change something:** there are five, all `POST`: login, registration,
+refresh, upload and question. All five are `must_work` now. The second counter of a login (per
+account) is `must_work` too. The test of all routes now also checks
+`rule.must_work is (method != "get")`, so a new `POST` or `DELETE` route with the `general` rule
+fails the test.
+
+**Key concepts:**
+- **The price of fail closed here:** an access token lives 15 minutes, and after a reload of the
+  page it is gone at once. If Redis is down for longer, nobody gets a new one, so reading stops
+  too, although the reading routes themselves would pass. Before this change, reading would have
+  gone on. That is the safer side: a route that gives out logins is never without its limit.
+- **Transient and final errors:** 401 from a refresh means "this login is over", and the page
+  forgets it. 429 and 503 mean "not now", and the page must keep the login. Mixing them up would
+  log everybody out during every short outage.
+- **Retry storm:** when a server is in trouble, clients that repeat at once make it worse. So the
+  page does not repeat a deliberate refusal by itself, and asks for news less often after one.
+
+**Decisions:**
+- **One counter for refresh and general, not a new rule with its own number.** Rejected: a
+  setting `RATE_LIMIT_REFRESH`. It would be a new limit that nobody has approved, for a route
+  that a page calls once in 15 minutes.
+- **No automatic retry for `rate_limit_unavailable` only.** Rejected: no retry for every 503.
+  Other 503s (the local model is busy, a video check timed out) can pass a moment later, and
+  their retry was decided in earlier phases.
+- **Slower polling after any failed request, not only after this code.** One rule is easier to
+  explain, and a server that answers 500 also gains nothing from a question every 2 seconds.
+
+**Known limits:**
+- The page shows the message and a "Try again" button. It does not try again by itself when
+  Redis is back, except for the slow polling of the document list.
+- A question or an upload that gets a 503 is not repeated. That was already so for all changes.
+- All earlier limits stay: the fixed-window burst, the account lock by a stranger, and one
+  shared address behind a proxy until Phase 10.
+
+**Commands:**
+```
+# backend/
+uv run pytest tests/test_rate_limit.py tests/test_rate_limit_routes.py tests/test_auth_routes.py
+# frontend/
+npm run lint && npm test && npm run build
+```
+
+**Interview Q&A:**
+1. *Your refresh route fails closed. What does that cost?* During a long Redis outage, nobody
+   can get a new access token, so after at most 15 minutes even reading stops. I accept that,
+   because a route that hands out logins without any limit is the worse failure.
+2. *How does the client tell "log in again" from "try again later"?* By the status of the
+   refresh. Only 401 ends the session. 429 and 503 keep the refresh token and show the message
+   of the server, and the next request simply tries the refresh again.
+3. *How do you stop clients from hammering a server that is in trouble?* Changes are never
+   repeated automatically. Reads are repeated twice for real server errors, but not for a
+   deliberate "not now". And the one place that polls slows down from 2 to 15 seconds after a failure.
+
+**Gotchas:**
+- **Prettier re-wrapped one old line** in `client.test.ts` although I gave it the project's
+  options. The diff check for removed lines showed it, and I put the line back.
+- **A test of a retry would be slow:** with two repeats, the error appears only after about three
+  seconds. The new test waits at most one second for it, so it fails if the repeats come back.
+- **The earlier entry of today says** that refresh passes when Redis is down, and that CLAUDE.md
+  and PLAN.md still name slowapi. Both are out of date since this entry.

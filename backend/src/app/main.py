@@ -9,6 +9,7 @@ import httpx
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.api.rate_limits import limits_of
 from app.api.uploads import FORM_OVERHEAD_BYTES
 from app.api.v1.router import router as v1_router
 from app.core.config import Settings, get_settings
@@ -16,6 +17,7 @@ from app.core.database import create_engine, create_session_factory
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import BodySizeLimitMiddleware, RequestContextMiddleware
+from app.core.rate_limit import RateLimiter
 from app.core.redis import create_redis
 from app.llm.local_provider import LocalProvider, create_local_client
 from app.llm.openai_embeddings import EMBEDDING_MODEL, OpenAIEmbeddings
@@ -87,6 +89,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.engine = create_engine(settings)
     app.state.session_factory = create_session_factory(app.state.engine)
     app.state.redis = create_redis(settings)
+    # The same client as the job queue uses. None: no route counts anything.
+    app.state.rate_limiter = (
+        RateLimiter(
+            app.state.redis,
+            limits_of(settings),
+            secret=settings.jwt_secret,
+            timeout=settings.rate_limit_timeout_seconds,
+        )
+        if settings.rate_limit_enabled
+        else None
+    )
     app.state.storage = LocalStorage(settings.upload_dir)
     openai_client = create_openai_client(settings)
     tracer = LLMTracer(

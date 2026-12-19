@@ -26,7 +26,11 @@ Backend: Python 3.11, FastAPI, Pydantic v2, pydantic-settings,
 
 SQLAlchemy 2.0 (async) + Alembic, PostgreSQL 16, Redis 7, arq (background jobs),
 
-ChromaDB, LlamaIndex, OpenAI SDK, PyMuPDF, ffmpeg, Langfuse, structlog, slowapi.
+ChromaDB, LlamaIndex, OpenAI SDK, PyMuPDF, ffmpeg, Langfuse, structlog.
+
+Rate limits: our own async limiter on Redis (app/core/rate_limit.py). Not slowapi: it
+
+calls Redis without await and blocks the event loop (see NOTES.md, Phase 9.1a).
 
 Frontend: React 18 + Vite + TypeScript + Tailwind CSS + shadcn/ui + TanStack Query.
 
@@ -65,6 +69,12 @@ GitHub Actions, Render.
 \- Multi-tenant safety: every document query is filtered by owner\_id.
 
 \- Storage behind an interface (local disk now, S3-ready later).
+
+\- Rate limits: every route names one rule from app/api/rate_limits.py in its decorator.
+
+&#x20; Counters are atomic Lua fixed windows in Redis, awaited with a timeout. A route that
+
+&#x20; changes something must fail closed (503) when Redis does not answer.
 
 
 
