@@ -48,6 +48,7 @@ def test_missing_value_is_rejected(monkeypatch: pytest.MonkeyPatch, name: str) -
         ("LANGFUSE_HOST", "not an address"),
         ("DAILY_COST_LIMIT_USD", "0"),
         ("MAX_UPLOAD_MB", "0"),
+        ("MAX_DOCUMENTS_PER_USER", "0"),
         ("MAX_VIDEO_SECONDS", "-1"),
         ("MAX_PDF_PAGES", "0"),
         ("CHROMA_URL", "chroma:8000"),
@@ -266,3 +267,13 @@ def test_limit_of_a_run_must_fit_into_the_day_but_only_if_the_agent_is_on(
     monkeypatch.setenv("AGENT_ENABLED", "true")
     with pytest.raises(ValidationError, match="AGENT_MAX_COST_USD"):
         Settings(_env_file=None)
+
+
+def test_one_user_may_have_fifty_documents_unless_the_environment_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MAX_DOCUMENTS_PER_USER", raising=False)
+    assert Settings(_env_file=None).max_documents_per_user == 50
+
+    monkeypatch.setenv("MAX_DOCUMENTS_PER_USER", "7")
+    assert Settings(_env_file=None).max_documents_per_user == 7

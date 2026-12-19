@@ -1,9 +1,10 @@
 """Uploading documents and following their status: /api/v1/documents/..."""
 
 from http import HTTPStatus
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 
 from app.api.dependencies import CurrentUser, DocumentServiceDep, UploadingUser
 from app.api.rate_limits import GENERAL, UPLOAD
@@ -34,6 +35,7 @@ router = APIRouter(prefix="/documents", tags=["documents"], responses=RATE_LIMIT
         **errors(
             HTTPStatus.UNAUTHORIZED,
             HTTPStatus.REQUEST_TIMEOUT,
+            HTTPStatus.CONFLICT,
             HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
             HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
             HTTPStatus.UNPROCESSABLE_ENTITY,
@@ -44,7 +46,11 @@ router = APIRouter(prefix="/documents", tags=["documents"], responses=RATE_LIMIT
 async def upload_document(
     user: UploadingUser, request: Request, response: Response, service: DocumentServiceDep
 ) -> Document:
-    """Upload a PDF, PNG, JPG or MP4 in the form field "file"."""
+    """Upload a PDF, PNG, JPG or MP4 in the form field "file".
+
+    You get a 409 with the code `document_limit_reached` if you have as many documents as
+    one user may have. A file that you have uploaded before is still answered with 200.
+    """
     async with receive_file(request) as file:
         document, is_new = await service.upload(user.id, file.filename or "", file.file)
     if not is_new:
@@ -52,13 +58,23 @@ async def upload_document(
     return document
 
 
-@router.get("", dependencies=[Depends(GENERAL)], responses=errors(HTTPStatus.UNAUTHORIZED))
-async def list_documents(user: CurrentUser, service: DocumentServiceDep) -> DocumentListResponse:
-    """Return your documents, newest first, at most 100."""
-    documents = await service.list_newest(user.id)
-    return DocumentListResponse(
-        items=[DocumentResponse.model_validate(document) for document in documents]
-    )
+@router.get(
+    "",
+    dependencies=[Depends(GENERAL)],
+    responses=errors(HTTPStatus.UNAUTHORIZED, HTTPStatus.UNPROCESSABLE_ENTITY),
+)
+async def list_documents(
+    user: CurrentUser,
+    service: DocumentServiceDep,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    cursor: Annotated[str | None, Query(max_length=200)] = None,
+) -> DocumentListResponse:
+    """Return your documents, newest first, one page at a time.
+
+    Send `next_cursor` as `cursor` to get the next page. It is null on the last one.
+    `total` counts all your documents.
+    """
+    return await service.list_newest(user.id, limit, cursor)
 
 
 @router.get(

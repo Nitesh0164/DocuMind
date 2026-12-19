@@ -120,6 +120,9 @@ class Settings(BaseSettings):
     max_upload_mb: PositiveInt = 20
     max_video_seconds: PositiveInt = 180
     max_pdf_pages: PositiveInt = 500
+    # How many documents one user may have, whatever their status. Who has more than this
+    # keeps them all, but cannot add new ones.
+    max_documents_per_user: PositiveInt = 50
 
     # The vector database. It has no login, so it must never be reachable from outside.
     chroma_url: HttpUrl = HttpUrl("http://127.0.0.1:8001")

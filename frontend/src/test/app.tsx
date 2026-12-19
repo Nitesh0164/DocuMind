@@ -39,7 +39,7 @@ export const AGENT_WITH_WEB: AgentOffer = { available: true, web_search: true, m
 /** A backend in which everything works. The access token is the name of the user. */
 export function workingBackend({ path, token, body }: FakeRequest): Response {
   if (path === '/auth/me') return json(200, userNamed(token ?? ''))
-  if (path === '/documents') return json(200, { items: [] })
+  if (path.startsWith('/documents?')) return json(200, { items: [], next_cursor: null, total: 0 })
   if (path === '/chat/models') return json(200, { items: [DEFAULT_MODEL] })
   if (path === '/chat/agent') return json(200, NO_AGENT)
   if (path.startsWith('/chat/sessions?')) return json(200, { items: [], next_cursor: null })

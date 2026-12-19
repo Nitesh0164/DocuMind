@@ -137,6 +137,12 @@ interface Page {
   next_cursor: string | null
 }
 
+export interface DocumentPage extends Page {
+  items: UserDocument[]
+  /** All documents of the user, not only those of this page. */
+  total: number
+}
+
 export interface SavedChat {
   id: string
   /** The start of the first question. */

@@ -5,15 +5,15 @@ someone else. The only exception is list_waiting(), which is for the worker.
 """
 
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, and_, func, or_, select, text, update
+from sqlalchemy import ColumnElement, and_, func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import Document, DocumentStatus
+from app.models import Document, DocumentStatus, User
 
 
 class DuplicateDocumentError(Exception):
@@ -48,14 +48,39 @@ class DocumentRepository:
             select(Document).where(Document.owner_id == owner_id, Document.file_hash == file_hash)
         )
 
-    async def list_newest(self, owner_id: UUID, limit: int) -> Sequence[Document]:
-        result = await self._session.scalars(
-            select(Document)
-            .where(Document.owner_id == owner_id)
-            .order_by(Document.created_at.desc(), Document.id)
-            .limit(limit)
+    async def list_newest(
+        self, owner_id: UUID, limit: int, *, after: tuple[datetime, UUID] | None = None
+    ) -> Sequence[Document]:
+        """The newest first. `after` is created_at and ID of the last one known.
+
+        Neither of the two ever changes, so a document keeps its place in this order.
+        """
+        query = select(Document).where(Document.owner_id == owner_id)
+        if after is not None:
+            # Compares the time, and the ID only if the times are equal.
+            query = query.where(tuple_(Document.created_at, Document.id) < after)
+        newest_first = (Document.created_at.desc(), Document.id.desc())
+        return (await self._session.scalars(query.order_by(*newest_first).limit(limit))).all()
+
+    async def count(self, owner_id: UUID) -> int:
+        """All documents of this owner, whatever their status."""
+        total = await self._session.scalar(
+            select(func.count()).select_from(Document).where(Document.owner_id == owner_id)
         )
-        return result.all()
+        return total or 0
+
+    async def count_alone(self, owner_id: UUID) -> int:
+        """Like count(), but nobody else can count for this owner until our transaction ends.
+
+        Two uploads at the same moment would both count 49 and both add one. The lock on
+        the row of the owner makes the second one wait, and then it counts 50. It is FOR
+        NO KEY UPDATE (key_share=True): reading the user and saving rows that point to them
+        stay possible. The count runs after the wait, so it sees what the first one saved.
+        """
+        await self._session.execute(
+            select(User.id).where(User.id == owner_id).with_for_update(key_share=True)
+        )
+        return await self.count(owner_id)
 
     async def list_ready(self, owner_id: UUID, limit: int) -> tuple[Sequence[Document], int]:
         """The newest ready documents of this owner, and how many ready ones there are."""

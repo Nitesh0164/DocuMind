@@ -58,14 +58,15 @@ function Section({ title, icon, children }: SectionProps) {
 }
 
 function MyDocuments({ onNavigate }: { onNavigate?: () => void }) {
-  const { data: documents, error } = useDocuments()
+  const { documents, total, query } = useDocuments()
+  const { error } = query
   let note: string | undefined
   if (error && !documents) note = 'Your documents could not be loaded.'
   else if (!documents) note = 'Loading…'
   else if (documents.length === 0) note = 'No documents yet.'
 
   return (
-    <Section title={documents ? `My Documents (${documents.length})` : 'My Documents'}>
+    <Section title={total === undefined ? 'My Documents' : `My Documents (${total})`}>
       {note && <p className="text-muted-foreground px-3.5 py-2 text-[15px]">{note}</p>}
       <ul className="flex flex-col gap-1">
         {documents?.slice(0, SHOWN_DOCUMENTS).map((document) => (
@@ -80,7 +81,7 @@ function MyDocuments({ onNavigate }: { onNavigate?: () => void }) {
           </li>
         ))}
       </ul>
-      {documents && documents.length > SHOWN_DOCUMENTS && (
+      {total !== undefined && total > SHOWN_DOCUMENTS && (
         <NavLink
           to="/documents"
           onClick={onNavigate}

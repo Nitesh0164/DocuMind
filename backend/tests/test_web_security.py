@@ -62,7 +62,7 @@ class FakeDocuments:
     async def read_thumbnail(self, owner_id: UUID, document_id: UUID) -> bytes:
         return b"\xff\xd8\xff-a-small-picture"
 
-    async def list_newest(self, owner_id: UUID) -> list[object]:
+    async def list_newest(self, owner_id: UUID, limit: int, cursor: str | None) -> object:
         raise RuntimeError("a crash that nobody expected")
 
 

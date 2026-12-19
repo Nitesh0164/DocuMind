@@ -37,6 +37,7 @@ from app.main import create_app
 from app.models import ContentType, Document, DocumentStatus, User, UserRole
 from app.schemas.auth import AccessTokenResponse, TokenPairResponse
 from app.schemas.chat import ChatDone, ChatText
+from app.schemas.document import DocumentListResponse
 from app.services.health import HealthService
 from tests.files import PDF
 from tests.rate_limit_fakes import FakeRedis, limiter_with
@@ -122,9 +123,11 @@ class FakeDocuments:
         )
         return document, True
 
-    async def list_newest(self, owner_id: UUID) -> list[Document]:
+    async def list_newest(
+        self, owner_id: UUID, limit: int, cursor: str | None
+    ) -> DocumentListResponse:
         self.lists += 1
-        return []
+        return DocumentListResponse(items=[], next_cursor=None, total=0)
 
 
 class FakeChat:

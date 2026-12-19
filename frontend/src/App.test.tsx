@@ -113,7 +113,7 @@ describe('registration', () => {
       '/auth/register',
       '/auth/login',
       '/auth/me',
-      '/documents',
+      '/documents?limit=20',
       '/chat/sessions?limit=20',
       '/chat/models',
       '/chat/agent',

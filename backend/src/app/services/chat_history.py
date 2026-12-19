@@ -4,15 +4,11 @@ A cursor says where the next page starts. Page numbers would not work here: a ne
 moves its conversation to the top, so others would appear twice or be skipped.
 """
 
-import base64
-from datetime import UTC, datetime
-from http import HTTPStatus
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.exceptions import AppError
-from app.models import ChatSession, Message, MessageRole
+from app.models import Message, MessageRole
 from app.repositories.chat import ChatRepository
 from app.schemas.chat import (
     ChatHistoryResponse,
@@ -22,35 +18,9 @@ from app.schemas.chat import (
 )
 from app.services.agent.report_tool import GenerateReport
 from app.services.chat import ChatNotFoundError
+from app.services.cursors import InvalidCursorError, decode_cursor, encode_cursor
 
 REPORT_TOOL = GenerateReport.name
-
-
-class InvalidCursorError(AppError):
-    status_code = HTTPStatus.UNPROCESSABLE_ENTITY
-    code = "invalid_cursor"
-
-    def __init__(self) -> None:
-        super().__init__("This cursor is not valid. Start again without it.")
-
-
-def encode_cursor(chat: ChatSession) -> str:
-    """Base64 is not a protection. It only tells clients: pass it back, do not read it."""
-    value = f"{chat.updated_at.astimezone(UTC).isoformat()}|{chat.id}"
-    return base64.urlsafe_b64encode(value.encode()).decode().rstrip("=")
-
-
-def decode_cursor(cursor: str) -> tuple[datetime, UUID]:
-    try:
-        padding = "=" * (-len(cursor) % 4)
-        value = base64.urlsafe_b64decode(cursor + padding).decode()
-        moment, _, chat_id = value.partition("|")
-        updated_at = datetime.fromisoformat(moment)
-        if updated_at.tzinfo is not UTC:  # everything else was not made by us
-            raise InvalidCursorError
-        return updated_at, UUID(chat_id)
-    except ValueError:
-        raise InvalidCursorError from None
 
 
 def is_report(message: Message) -> bool:
@@ -91,7 +61,9 @@ class ChatHistoryService:
         page = found[:limit]
         return ChatSessionListResponse(
             items=[ChatSessionResponse.model_validate(chat) for chat in page],
-            next_cursor=encode_cursor(page[-1]) if len(found) > limit else None,
+            next_cursor=(
+                encode_cursor(page[-1].updated_at, page[-1].id) if len(found) > limit else None
+            ),
         )
 
     async def get_session(

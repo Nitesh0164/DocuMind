@@ -5071,3 +5071,149 @@ curl -s -D - -o /dev/null http://127.0.0.1:8000/api/v1/health -H "Origin: https:
   became a query parameter and crashed the request. One object that the test changes is simpler.
 - **Starlette adds one CORS header for every origin,** so the test "a foreign origin gets none of
   them" was wrong. It now checks the one header that gives permission.
+
+## 2026-12-19 — Phase 9.1c: Document pages and the limit of 50 documents
+
+**Built:** The list of documents now comes in pages of 20, with a cursor and a "Load more"
+button. One user may have at most 50 documents. The count and the insert are one step under
+a lock, so uploads at the same moment cannot pass the limit. No new package, no migration.
+
+**Files:**
+- New: `backend/src/app/services/cursors.py` (the cursor code, moved out of `chat_history.py`
+  so that chats and documents share it).
+- Backend changed: `repositories/document.py` (`list_newest` with `after`, `count`,
+  `count_alone`), `services/documents.py` (`DocumentLimitError`, pages, the two checks),
+  `services/chat_history.py`, `schemas/document.py` (`next_cursor`, `total`),
+  `api/v1/documents.py` (`limit`, `cursor`, 409), `core/config.py`
+  (`MAX_DOCUMENTS_PER_USER`), `.env.example`, `docker-compose.yml`.
+- Frontend changed: `api/documents.ts`, `api/client.ts` (`pageQuery`, moved from `chat.ts`),
+  `api/types.ts`, `features/documents/useDocuments.ts`, `DocumentsPage.tsx`,
+  `UploadProvider.tsx`, `layout/Sidebar.tsx`, `features/chat/Conversation.tsx`.
+- Tests: `backend/tests/integration/test_documents.py` (12 new), `backend/tests/test_config.py`,
+  two fakes in other backend tests, `frontend/src/features/documents/documents.test.tsx`
+  (6 new), `frontend/src/test/app.tsx`, `frontend/src/App.test.tsx`.
+
+**How it works: pages**
+1. `GET /api/v1/documents?limit=20&cursor=...` answers `{items, next_cursor, total}`. `limit`
+   is 1 to 100, and 20 if it is missing. `total` counts all documents of the user.
+2. The order is `created_at` newest first, and the larger `id` first if two times are equal.
+   Neither value ever changes. So a document keeps its place for ever, also when its status
+   changes.
+3. The cursor is the time and the ID of the last document of the page, in Base64. The next page
+   is "everything of this user that comes after this pair": `(created_at, id) < (time, id)`.
+4. The service reads one row more than asked. If it gets it, there is another page.
+5. The owner comes from the login, never from the cursor. With a cursor of somebody else, a
+   user still sees only their own documents.
+
+**How it works: the frontend**
+1. `useDocuments()` is now `useInfiniteQuery`, like the chats. It keeps the loaded pages.
+   "Load more" asks for the page after the last cursor. The button goes away on the last page.
+2. The sidebar shows `total`, so "My Documents (37)" is right when only 20 are loaded.
+3. **Live status:** while a loaded document is waiting or processing, all loaded pages are
+   read again. That is one request per page. So the pause is 2 seconds times the number of
+   loaded pages: one page as before, two pages every 4 seconds. The requests per minute stay
+   at 30, far below the rate limit of 120.
+4. A new upload is put at the top of the first page at once, and `total` grows by one. If the
+   list was loaded again in between and has it already, it is not added a second time.
+
+**How it works: the limit**
+1. Every row counts, whatever its status: waiting, processing, ready and failed.
+2. **First look, without a lock,** after the file was checked and before it is stored. Above the
+   limit, the upload ends here with 409 `document_limit_reached`. Nothing was stored.
+3. **The count that decides,** in the transaction that saves the row: `SELECT id FROM users
+   WHERE id = ... FOR NO KEY UPDATE`, then `count(*)`, then the insert, then commit. A second
+   upload of the same user waits at the first statement. When it continues, its count sees the
+   row of the first one.
+4. An upload that loses there has stored its file already. The file is deleted, the row was
+   never saved, and no job is queued: a job is only queued after a new row.
+5. A file that the user already has is answered as before (200), also at the limit. It adds
+   no document. A failed one is still repaired that way.
+6. Users who already have more than 50 keep everything. They can only not add new files.
+
+**Key concepts:**
+- **Cursor (keyset) pagination:** "give me the rows after this one" instead of "skip 40 rows".
+  With `OFFSET`, a new upload moves every row one place down, and the next page shows one
+  document twice. A cursor points at a row, not at a position, so nothing moves.
+- **Stable order:** a cursor only works if the sort key never changes and is unique. A time
+  alone is not unique, so the ID is the second part of the key.
+- **Race condition (check then act):** two requests both read "49", both decide "there is
+  room", both insert. Each one is correct alone. Together they are wrong.
+- **Row lock as a mutex:** `SELECT ... FOR NO KEY UPDATE` on the row of the user lets only one
+  transaction of that user pass at a time. It ends with the transaction, also after a crash.
+  It is the weak kind of lock: reading the user and inserting rows that point to the user are
+  not blocked. Other users are not affected at all.
+- **READ COMMITTED:** in PostgreSQL every statement sees what was committed before the
+  statement began. So the count after the wait sees the row of the upload that went first.
+
+**Decisions:**
+- **A lock on the row of the user.** Rejected: a counter column on `users` with a CHECK. It is
+  also atomic, but it needs a migration and must be kept right by every code path that adds or
+  removes a document. Also rejected: counting without a lock, which is exactly the race.
+  The cost guard already uses the same lock for the daily budget, for the same reason.
+- **409 Conflict** for the limit. Rejected: 429, which means "slower, try again later". Here
+  waiting does not help. And 413 is about one file being too large.
+- **Two checks, not one.** The first look alone would not be atomic. The locked count alone
+  would store a file of up to 20 MB first, only to delete it again.
+- **The file is received before the limit is checked.** Rejected: refusing before the body is
+  read. Then a user at the limit could no longer upload a failed file again to repair it.
+- **`useInfiniteQuery` with a slower pace for more pages.** Rejected: a 2 second pace for every
+  page. With three pages that is 90 requests per minute, close to the limit of 120.
+- **The cursor code moved to one shared file.** A second copy for documents would be the
+  alternative. The two lists must refuse bad cursors in exactly the same way.
+
+**Checked:**
+- Real PostgreSQL: ten different uploads at once with two free places give two times 201 and
+  eight times 409, five rows, two files, two jobs. **Without the lock, the same test fails
+  with ten times 201.** I removed the lock once to see that, and put it back.
+- Real API with the real database (local, port 8010, read only): three documents in pages of
+  two came as 2 + 1, each once, with `total` 3.
+- `ruff`, `mypy`, backend unit tests of 7 affected files, 114 integration tests of 5 files,
+  `npm run lint`, `npm test` (191), `npm run build`.
+
+**Known limits:**
+- **A user cannot delete a document.** No such route exists. So a user at 50 documents is
+  stuck until an admin raises `MAX_DOCUMENTS_PER_USER`. This should be planned.
+- A refused upload has still been sent whole (up to 20 MB), and it counts for the upload rate
+  limit of 10 per hour. The page does not stop the files that wait behind it.
+- The page does not show "37 of 50". The user learns of the limit when an upload is refused.
+- With several pages loaded, a new status appears a little later (4 seconds with two pages).
+- A document that is repaired on a page that is not loaded is not followed. It is not on the
+  screen either.
+- The index is `(owner_id, created_at)`. The ID as second sort key is sorted by PostgreSQL
+  itself. With at most some dozen rows per user, that costs nothing.
+- Not opened in a browser against the real stack: the containers were not rebuilt. The API
+  and the frontend must be rebuilt together. The new page needs `total`.
+
+**Commands:**
+```
+# backend/ (the second one needs the Docker stack)
+uv run pytest tests/test_config.py
+uv run pytest -m integration tests/integration/test_documents.py
+# frontend/
+npx vitest run src/features/documents
+# by hand, after rebuilding api and frontend
+curl -s "http://127.0.0.1:8000/api/v1/documents?limit=2" -H "Authorization: Bearer <token>"
+```
+
+**Interview Q&A:**
+1. *Why a cursor and not page numbers?* Page numbers mean OFFSET. The list grows at the top, so
+   every upload shifts the rows, and page 2 repeats the last row of page 1. The database also
+   has to read and throw away all skipped rows. A cursor is a place in the index.
+2. *How do you make "at most 50" safe when two uploads arrive together?* I lock the row of the
+   user, count, insert and commit in one transaction. The second upload waits for the lock and
+   then counts again. I proved it with ten uploads at once against a real PostgreSQL, and by
+   seeing the test fail when I removed the lock.
+3. *What happens to the file of an upload that is refused?* Usually nothing was stored, because
+   a first count refuses it before the storage is touched. If it loses the race at the locked
+   count, its file is deleted in the same error path as for a duplicate. A job is only queued
+   after the row is committed, so there is never a job without a document.
+
+**Gotchas:**
+- **My test rows broke two rules of the table:** the hash must be 64 hex characters, and a
+  "ready" or "processing" document needs a claim. The database refused them, as it should.
+- **A fixture read "the only user"** and failed as soon as a test had two users. It now asks
+  for Alice by her email.
+- **A frontend test waited for an error that never came:** the query client tries a 500 two
+  more times. The test now uses a 400, which is not tried again.
+- **`findByText('b.pdf')` found two elements,** because the sidebar shows the newest documents
+  as well. The tests now look inside the main list.

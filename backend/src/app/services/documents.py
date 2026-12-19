@@ -7,12 +7,11 @@ which nobody sees. A row without its file would be a broken document.
 
 import asyncio
 import hashlib
-from collections.abc import Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import BinaryIO
+from typing import BinaryIO, NoReturn
 from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -23,13 +22,14 @@ from app.core.logging import get_logger
 from app.core.threads import run_in_thread
 from app.models import ContentType, Document, DocumentStatus
 from app.repositories.document import DocumentRepository, DuplicateDocumentError
+from app.schemas.document import DocumentListResponse, DocumentResponse
+from app.services.cursors import decode_cursor, encode_cursor
 from app.services.file_validation import HEAD_BYTES, check_format, check_video, clean_filename
 from app.services.job_queue import JobQueue
 from app.storage.base import Storage, StorageError, StoredFileMissingError, thumbnail_key
 
 logger = get_logger(__name__)
 
-MAX_LISTED = 100  # Phase 9.1 adds pages
 _COPY_BYTES = 1024 * 1024
 
 
@@ -52,6 +52,16 @@ class VideoNotFoundError(AppError):
 
     status_code = HTTPStatus.NOT_FOUND
     code = "video_not_found"
+
+
+class DocumentLimitError(AppError):
+    """The user has as many documents as one user may have."""
+
+    status_code = HTTPStatus.CONFLICT
+    code = "document_limit_reached"
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(f"You have reached the limit of {limit} documents.")
 
 
 class FileTooLargeError(AppError):
@@ -105,6 +115,7 @@ class DocumentService:
         self._queue = queue
         self._max_bytes = settings.max_upload_bytes
         self._max_video_seconds = settings.max_video_seconds
+        self._max_documents = settings.max_documents_per_user
 
     async def get(self, owner_id: UUID, document_id: UUID) -> Document:
         async with self._session_factory() as session:
@@ -141,9 +152,24 @@ class DocumentService:
             await self._storage.load(key, path)
             return await run_in_thread(path.read_bytes)
 
-    async def list_newest(self, owner_id: UUID) -> Sequence[Document]:
+    async def list_newest(
+        self, owner_id: UUID, limit: int, cursor: str | None
+    ) -> DocumentListResponse:
+        """One page, the newest first. Raises InvalidCursorError."""
+        after = None if cursor is None else decode_cursor(cursor)
         async with self._session_factory() as session:
-            return await DocumentRepository(session).list_newest(owner_id, MAX_LISTED)
+            repository = DocumentRepository(session)
+            # One more than needed, to know if there is another page.
+            found = await repository.list_newest(owner_id, limit + 1, after=after)
+            total = await repository.count(owner_id)
+        page = found[:limit]
+        return DocumentListResponse(
+            items=[DocumentResponse.model_validate(document) for document in page],
+            next_cursor=(
+                encode_cursor(page[-1].created_at, page[-1].id) if len(found) > limit else None
+            ),
+            total=total,
+        )
 
     async def upload(
         self, owner_id: UUID, raw_filename: str, source: BinaryIO
@@ -151,7 +177,7 @@ class DocumentService:
         """Check and save a file, and have it processed.
 
         Returns the document, and False if it already existed. If that one has failed, it is
-        processed again.
+        processed again. Raises DocumentLimitError if the user has no room for a new one.
         """
         filename = clean_filename(raw_filename)
         # Removed at the end of the block, also after an error or a cancellation.
@@ -164,6 +190,9 @@ class DocumentService:
             existing = await self._find_by_hash(owner_id, file.sha256)
             if existing is not None:
                 return await self._restart_if_failed(existing, file.path), False
+            # A first look without a lock. It saves writing a file that would be deleted
+            # again. The count that decides is in _save_row().
+            await self._check_room(owner_id)
 
             document_id = uuid4()
             document = Document(
@@ -199,6 +228,16 @@ class DocumentService:
             await self._queue.ingest(document.owner_id, document.id)
         return await self.get(document.owner_id, document.id)
 
+    async def _check_room(self, owner_id: UUID) -> None:
+        async with self._session_factory() as session:
+            count = await DocumentRepository(session).count(owner_id)
+        if count >= self._max_documents:
+            self._refuse(owner_id)
+
+    def _refuse(self, owner_id: UUID) -> NoReturn:
+        logger.info("document_limit_reached", user_id=str(owner_id), limit=self._max_documents)
+        raise DocumentLimitError(self._max_documents)
+
     async def _find_by_hash(self, owner_id: UUID, file_hash: str) -> Document | None:
         async with self._session_factory() as session:
             return await DocumentRepository(session).get_by_hash(owner_id, file_hash)
@@ -214,10 +253,16 @@ class DocumentService:
     async def _save_row(self, document: Document) -> tuple[Document, bool]:
         try:
             async with self._session_factory() as session:
-                await DocumentRepository(session).add(document)
+                repository = DocumentRepository(session)
+                # Counting and adding are one step: see count_alone(). Every status counts,
+                # also "failed". Such a document still has its row and its file.
+                if await repository.count_alone(document.owner_id) >= self._max_documents:
+                    self._refuse(document.owner_id)
+                await repository.add(document)
                 await session.commit()
-        except DuplicateDocumentError:
-            # The same file was uploaded twice at the same moment, and the other was faster.
+        except (DuplicateDocumentError, DocumentLimitError):
+            # Another upload at the same moment was faster. It was the same file, or it took
+            # the last free place. If it was both, the user gets that document.
             await self._remove_file(document)
             existing = await self._find_by_hash(document.owner_id, document.file_hash)
             if existing is None:
