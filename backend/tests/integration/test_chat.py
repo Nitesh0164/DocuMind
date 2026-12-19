@@ -5,7 +5,7 @@ Most tests also replace the search, to choose the passages themselves.
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
 from decimal import Decimal
 from uuid import UUID, uuid4
@@ -55,7 +55,9 @@ class FakeRetrieval(RetrievalService):
         self.passages = passages
         self.searches = 0
 
-    async def search(self, owner_id: UUID, question: str) -> list[Passage]:
+    async def search(
+        self, owner_id: UUID, question: str, *, indexes: Sequence[UUID] | None = None
+    ) -> list[Passage]:
         self.searches += 1
         return self.passages
 

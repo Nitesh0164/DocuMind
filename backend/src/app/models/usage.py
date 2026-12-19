@@ -1,4 +1,7 @@
-"""One row per model call that cost money, or may have. Source of all cost reports."""
+"""One row per model call that cost money, or may have, and one per answer from the cache.
+
+Source of all cost reports.
+"""
 
 from decimal import Decimal
 from uuid import UUID
@@ -7,6 +10,12 @@ from sqlalchemy import CheckConstraint, ForeignKey, Index, Numeric, String, fals
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, CreatedAtMixin, IdMixin
+
+
+# A row for a chat answer that came from the answer cache. No model was asked, so its cost
+# is always 0. It is there so that reports can count what the cache saved.
+CACHE_HIT_OPERATION = "chat_cached"
+CACHE_PROVIDER = "cache"
 
 
 class UsageLog(IdMixin, CreatedAtMixin, Base):

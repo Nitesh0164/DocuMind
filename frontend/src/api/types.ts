@@ -182,3 +182,72 @@ export interface SavedMessage {
 export interface SavedChatPage extends SavedChat, Page {
   messages: SavedMessage[]
 }
+
+// --- The admin page. Numbers and account data, and nothing that a user wrote. ---
+
+/** Costs in US dollars, as exact text like "0.00031200". */
+export interface AdminCosts {
+  /** Known exactly: the provider said what each of these calls used. */
+  recorded_usd: string
+  /** An upper limit for calls whose real cost is not known. Not part of `recorded_usd`. */
+  estimated_usd: string
+  /** Calls of a model, paid or free. Without answers from the cache. */
+  model_calls: number
+  estimated_calls: number
+  /** Answers that came from the cache. Each cost nothing. */
+  cache_hits: number
+}
+
+export interface AdminDailyCosts extends AdminCosts {
+  /** A day in UTC, like "2026-12-19". */
+  day: string
+}
+
+export interface AdminGroup {
+  documents: number
+  size_bytes: number
+}
+
+export interface AdminSummary {
+  users: number
+  documents: number
+  storage_bytes: number
+  by_status: (AdminGroup & { status: UserDocument['status'] })[]
+  by_type: (AdminGroup & { type: UserDocument['type'] })[]
+  /** Of all time. */
+  costs: AdminCosts
+}
+
+export interface AdminUser {
+  id: string
+  email: string
+  full_name: string | null
+  role: User['role']
+  is_active: boolean
+  created_at: string
+  documents: number
+  storage_bytes: number
+  recorded_usd: string
+  estimated_usd: string
+}
+
+/** A document as an admin sees it: without its name and without its content. */
+export interface AdminDocument {
+  id: string
+  owner_id: string
+  owner_email: string
+  type: UserDocument['type']
+  size_bytes: number
+  status: UserDocument['status']
+  created_at: string
+}
+
+export interface AdminUserPage extends Page {
+  items: AdminUser[]
+  total: number
+}
+
+export interface AdminDocumentPage extends Page {
+  items: AdminDocument[]
+  total: number
+}

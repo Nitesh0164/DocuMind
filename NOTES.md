@@ -5376,3 +5376,167 @@ docker compose exec redis redis-cli --scan --pattern "answer:*"
 - **The cost in the event is text:** `"0.00017000"`. The test compares numbers, not strings.
 - **The fake search of the older chat tests has no `ready_indexes`.** With it, the cache makes
   no key and stays out of the way. The new tests have their own fake with documents.
+
+## 2026-12-19 — Phase 9.1d, addition after the review: the search is held to the cache key
+
+**Built:** The review asked to confirm two things about the answer cache. Both hold, and the
+second one is now strict.
+- **Incomplete answers are never cached.** An answer is stored only if the model ended with
+  `finish_reason == "stop"`, it is no refusal, and no text was removed from it. A stream that
+  fails or is cancelled never reaches the store step. Tests cover each case.
+- **A document change during an answer cannot cause a stale hit.** Before, the key was made
+  from the ready indexes, and the search read the ready indexes again a moment later. Now
+  `ChatService` reads them once, makes the key from them, and gives exactly these indexes to
+  the search (`RetrievalService.search(..., indexes=...)`). So an answer is always made from
+  the documents that its key names. The check after the answer stays: if the key is different
+  then, the answer is not stored.
+
+**Files:** `backend/src/app/services/chat.py` (`CacheSlot`, `_cache_slot`),
+`backend/src/app/services/retrieval.py` (`search(..., indexes=None)`), the search fakes in
+`backend/tests/agent_fakes.py`, `backend/tests/integration/test_chat.py`, `evals/run_evals.py`,
+and two new tests in `tests/integration/test_answer_cache.py` and `test_retrieval.py`.
+
+**Why the after-check is still needed:** PostgreSQL confirms every passage. If a document
+stops being ready during the answer, its passages are dropped, and the answer comes from fewer
+documents than the key names. The key made after the answer is then different, so nothing is
+stored.
+
+**Gotcha:** three helpers override `search()`. mypy refused them until they had the same new
+parameter (`[override]`). A subclass must accept everything its parent accepts.
+
+## 2026-12-19 — Phase 9.2: Read-only admin page
+
+**Built:** A page `/admin` for admins with numbers about all accounts: users, documents,
+storage, API costs of all time and of each of the last 30 days, and two lists with pages
+(users, documents). Four new GET routes under `/api/v1/admin`. Every route asks for an admin
+on the server; a normal user gets 403. Nothing can be changed there. No new package, no
+migration.
+
+**Files:**
+- New backend: `backend/src/app/api/v1/admin.py`, `services/admin.py`,
+  `repositories/admin.py`, `schemas/admin.py`.
+- Changed backend: `api/dependencies.py` (`get_admin_service`), `api/v1/router.py`,
+  `models/usage.py` (the names `CACHE_HIT_OPERATION` and `CACHE_PROVIDER` moved here from
+  `services/chat.py`, so the repository can use them).
+- New tests: `backend/tests/test_admin_routes.py` (11), `backend/tests/integration/test_admin.py`
+  (11). Changed: `tests/test_rate_limit_routes.py` (the four routes and their rule).
+- New frontend: `src/api/admin.ts`, `src/features/admin/AdminPage.tsx`, `DailyCosts.tsx`,
+  `useAdmin.ts`, `admin.test.tsx` (17).
+- Changed frontend: `src/App.tsx` (route), `features/auth/RouteGuards.tsx` (`AdminRoute`),
+  `layout/Sidebar.tsx` (link for admins), `api/types.ts`, `lib/format.ts` (`formatAmount`,
+  `formatStorage`, `formatDay`, `formatCount`), `components/icons.tsx` (`ChartIcon`),
+  `features/documents/DocumentStatusLabel.tsx` (needs only the status now), `index.css`
+  (one colour `--chart` for bars).
+
+**How it works:**
+1. The routes are `GET /admin/summary`, `/admin/costs/daily?days=30`, `/admin/users` and
+   `/admin/documents` (the last two with `limit` and `cursor`).
+2. Each route has the parameter `admin: AdminUser`. That is the dependency `require_admin`:
+   it first finds the logged-in user (401 without a valid token), then looks at `user.role`
+   and raises `PermissionDeniedError` (403) if it is not `admin`. The role is read from the
+   database at every request. It is not in the token, so taking the role away works at once.
+3. `AdminRepository` is the only code that reads across users on purpose. It selects single
+   columns and aggregates (`COUNT`, `SUM`), never whole rows. So a password hash, a file name,
+   a storage key or a chat text cannot leave through it.
+4. Costs come from `usage_logs`. One query makes five numbers with `FILTER`:
+   - `recorded_usd`: sum of rows with `is_estimate = false`. Known exactly.
+   - `estimated_usd`: sum of rows with `is_estimate = true`. An upper limit for calls that
+     still run or never said what they used. It is not part of `recorded_usd`.
+   - `model_calls`: rows whose provider is not `cache`.
+   - `estimated_calls`: rows with `is_estimate = true`.
+   - `cache_hits`: rows with provider `cache`. Each has cost 0.
+5. Daily costs group the rows by `date_trunc('day', created_at, 'UTC')`. The database returns
+   only days with rows. The service fills the other days with zeros, so the answer always has
+   exactly 30 entries, today first.
+6. The lists use the same keyset pagination as documents and chats: order by
+   `(created_at, id)` descending, read `limit + 1` rows, and send a cursor if there is one more.
+7. Frontend: the sidebar shows the link only if `user.role === 'admin'`. `AdminRoute` sends
+   everybody else to `/` and asks the server nothing. The page asks for the summary first and
+   for the rest only when it has arrived, so a refused admin sees one message, not four.
+8. The bar chart is plain `div`s (no chart package). A bar is the recorded cost of one day.
+   Estimates and cached answers are not drawn on top: they are in the line that appears when
+   you point at a bar, and in the table "Numbers of each day".
+
+**Key concepts:**
+- **Authorization vs authentication:** authentication answers "who are you" (401 if unknown).
+  Authorization answers "may you do this" (403 if not). The admin check is authorization and
+  must be on the server. Hiding a link in the browser is only comfort.
+- **RBAC (role-based access control):** the right belongs to a role (`admin`), and a user has
+  a role. The route asks for the role, not for a name.
+- **Dependency as a guard:** in FastAPI a parameter type like `AdminUser` runs code before the
+  route. If it raises, the route body never runs. A test lists all admin paths from the
+  OpenAPI description and checks each one, so a new route without the guard fails the test.
+- **Aggregate with FILTER:** `SUM(cost) FILTER (WHERE is_estimate)` makes several sums in one
+  pass over the table. It is shorter and faster than one query per sum.
+- **Correlated scalar subquery:** per user row, a small `SELECT COUNT(*) FROM documents WHERE
+  owner_id = users.id`. It runs only for the rows of the page (10 or 20), and it cannot
+  multiply rows the way two JOINs with GROUP BY would.
+- **Data minimization:** show only what the task needs. The admin sees sizes and states, not
+  names and content. The response schemas list every field one by one.
+
+**Decisions:**
+- **Recorded and estimated costs are two numbers, never one sum.** Rejected: one "total cost".
+  An estimate is the highest a call can have cost. Adding it would make the total too high
+  and hide which part is known.
+- **Cached answers are counted, not priced.** They are rows with cost 0 and provider `cache`.
+  They are left out of `model_calls`, so "calls" means real model calls.
+- **No file names in the admin list.** Rejected: showing the name like in the user's own list.
+  A name such as "medical-report.pdf" says what is in the file. Also not shown: the error
+  message of a failed document, because the text comes from processing a private file.
+- **Emails are shown.** An admin must be able to tell accounts apart. It is account data, not
+  content.
+- **Own div bars instead of a chart library.** Rejected: adding Recharts. 30 bars need no
+  package, and the stack rule says no new framework without asking.
+- **One blue for the bars (`--chart: #257de0`).** Rejected: black bars. A palette check said
+  black reads as text, not as data. The rest of the page stays black on white.
+- **`AdminRoute` redirects normal users.** Rejected: showing a "forbidden" page. The server
+  already answers 403; the redirect only saves a page full of errors.
+- **Field name `cache_hits`, not `cached_answers`.** A test refuses every admin field whose
+  name contains words like "answer", "text" or "content". The first name tripped it. Renaming
+  was better than adding an exception to the test.
+
+**Commands:**
+```
+cd backend
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+uv run pytest tests/test_admin_routes.py tests/test_rate_limit_routes.py
+uv run pytest -m integration tests/integration/test_admin.py
+cd ../frontend
+npm run lint && npm test && npm run build
+```
+Make an account an admin (there is no route for it, on purpose):
+```
+docker compose exec postgres psql -U documind -d documind -c "UPDATE users SET role='admin' WHERE email='you@example.com'"
+```
+
+**Interview Q&A:**
+1. *How do you make sure that every admin route is protected?* Each route has the dependency
+   `AdminUser`, which raises 403 for other roles before the route runs. A test reads all paths
+   under `/admin` from the OpenAPI description and calls each one without a login (401), as a
+   normal user (403) and as an admin (200). A new route without the guard fails that test. I
+   proved it: I removed the guard from one route and the test failed.
+2. *Why is the role not stored in the JWT?* A token lives up to 15 minutes. If the role were in
+   it, a removed admin would stay admin until it expires. We load the user per request anyway
+   (to see if the account is still active), so reading the role there costs nothing extra.
+3. *How do you report costs when some are only estimates?* Each usage row has `is_estimate`.
+   A row is written before the call with the highest possible cost and corrected after it. If
+   the correction never comes, it stays an estimate. The report sums both kinds apart: one
+   number is known, the other is an upper limit. Cache hits are a third count with cost 0.
+
+**Gotchas:**
+- **mypy and SQLAlchemy:** a helper returning `select(...).where(...)` had the wrong type for
+  use inside another select. Returning `.scalar_subquery()` (`ScalarSelect[Any]`) fixed it.
+- **`Costs(recorded_usd=0)`:** an `int` where a `Decimal` is expected. mypy caught it. I first
+  added a `type: ignore`, then removed it and wrote `Decimal(0)`: never silence the checker.
+- **`ruff format` re-wrapped two long lines** before my edit script ran, so its exact old text
+  was not found. Check the current text first.
+- **The every-route rate-limit test failed** as soon as the routes existed. That is its job:
+  each new route must be named there with its rule (`GENERAL` for these four).
+- **TypeScript `noUncheckedIndexedAccess`:** `data.pages[0].total` and `days[0].day` are
+  "possibly undefined". Used `?.` with a fallback.
+- **"1 calls"** in a tile. Seen only in the real browser picture, not in the tests. Now
+  `formatCount()` writes "1 call" / "3 calls".
+
+**Not verified:** the page against the real running API. The containers still run Phase 8
+code and were not rebuilt. The browser check used the built frontend with invented numbers
+answered inside the test script.

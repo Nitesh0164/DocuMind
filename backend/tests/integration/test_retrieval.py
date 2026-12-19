@@ -344,6 +344,28 @@ async def test_ready_indexes_change_with_every_change_that_matters_and_with_no_o
     assert set(await retrieval.ready_indexes(owner)) == {again.claim_id, second.claim_id}
 
 
+async def test_search_can_be_held_to_the_indexes_that_a_cache_key_names(
+    world: World, owner: UUID
+) -> None:
+    first = await add_ready(world, owner, QUESTION)
+    assert first.claim_id is not None
+    named = await service(world).ready_indexes(owner)
+    second = await add_ready(world, owner, QUESTION + " And dogs?")  # ready a moment later
+
+    held = await service(world).search(owner, QUESTION, indexes=named)
+    free = await service(world).search(owner, QUESTION)
+
+    assert {passage.document_id for passage in held} == {first.id}
+    assert {passage.document_id for passage in free} == {first.id, second.id}
+    # An index that is not valid any more finds nothing, and so does one of somebody else.
+    stranger = await world.add_user("b@example.com")
+    theirs = await add_ready(world, stranger, QUESTION)
+    assert theirs.claim_id is not None
+    assert await service(world).search(owner, QUESTION, indexes=[uuid4()]) == []
+    assert await service(world).search(owner, QUESTION, indexes=[theirs.claim_id]) == []
+    assert await service(world).search(owner, QUESTION, indexes=[]) == []
+
+
 async def test_cached_answer_buys_no_embedding_and_a_new_document_ends_it(
     world: World, owner: UUID
 ) -> None:

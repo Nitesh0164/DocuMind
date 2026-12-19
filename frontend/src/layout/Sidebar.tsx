@@ -1,6 +1,7 @@
 import { startTransition, useState, type ReactNode } from 'react'
 import { NavLink, useLocation, useNavigate } from 'react-router'
 import {
+  ChartIcon,
   ChatIcon,
   ChevronDownIcon,
   ClockIcon,
@@ -10,6 +11,7 @@ import {
   UploadIcon,
 } from '@/components/icons'
 import { Button } from '@/components/ui/button'
+import { useAuth } from '@/features/auth/auth-context'
 import { useChat } from '@/features/chat/chat-context'
 import { useChats } from '@/features/chat/useChats'
 import { TYPE_LABELS } from '@/features/documents/document-types'
@@ -28,6 +30,8 @@ const LINKS = [
   { to: '/', label: 'Chat', Icon: ChatIcon },
   { to: '/documents', label: 'Documents', Icon: LayersIcon },
 ]
+// Only admins see this one. The server checks the role again at every request.
+const ADMIN_LINK = { to: '/admin', label: 'Admin', Icon: ChartIcon }
 
 interface SectionProps {
   title: string
@@ -136,6 +140,9 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const { isAnswering, startNew } = useChat()
   const navigate = useNavigate()
   const { pathname } = useLocation()
+  const auth = useAuth()
+  const isAdmin = auth.status === 'signed_in' && auth.user.role === 'admin'
+  const links = isAdmin ? [...LINKS, ADMIN_LINK] : LINKS
   return (
     <nav aria-label="Main" className="flex flex-col gap-1 px-1.5 py-2">
       <Button
@@ -154,7 +161,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
         <PlusIcon />
         New Chat
       </Button>
-      {LINKS.map(({ to, label, Icon }) => (
+      {links.map(({ to, label, Icon }) => (
         <NavLink
           key={to}
           to={to}

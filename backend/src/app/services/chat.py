@@ -10,7 +10,7 @@ No database connection is held while we wait for OpenAI or the user.
 
 Before step 2, the answer cache is asked: has this user asked the same question about the
 same documents within the last hour? Then steps 2 and 3 are skipped, and the saved answer
-is given again. Only the default model's answers are cached: see _cache_key().
+is given again. Only the default model's answers are cached: see _cache_slot().
 
 If the user asks for the agent, steps 2 and 3 are done by AgentService instead: see
 answer_with_agent(). Everything else is the same, and answer() does not know the agent.
@@ -33,6 +33,7 @@ from app.core.logging import get_logger
 from app.llm.base import DEFAULT_MAX_OUTPUT_TOKENS, ChatMessage
 from app.llm.prompts import ANSWER, get_prompt
 from app.models import ChatSession, Message, MessageRole, UsageLog, UserRole
+from app.models.usage import CACHE_HIT_OPERATION, CACHE_PROVIDER
 from app.repositories.chat import ChatRepository
 from app.repositories.usage import UsageRepository
 from app.schemas.chat import (
@@ -58,9 +59,6 @@ from app.services.retrieval import Passage, RetrievalService
 logger = get_logger(__name__)
 
 OPERATION = "chat"  # the name in cost reports
-# A usage row for an answer that came from the cache. It always costs 0: no model was asked.
-CACHE_HIT_OPERATION = "chat_cached"
-CACHE_PROVIDER = "cache"
 REFUSAL = "I could not find the answer in your documents."
 TITLE_LENGTH = 200
 # Passages are normally far below this. It keeps strange texts from using up the budget.
@@ -121,6 +119,14 @@ class WebSearchNotAvailableError(AppError):
 
     def __init__(self) -> None:
         super().__init__("Web search is not available. Ask without it.")
+
+
+@dataclass(frozen=True)
+class CacheSlot:
+    """Where an answer belongs in the cache, and the documents that its key names."""
+
+    key: str
+    indexes: list[UUID]  # the valid index of each ready document, when the key was made
 
 
 @dataclass(frozen=True)
@@ -317,7 +323,8 @@ class ChatService:
         # Marks the usage rows of this answer. Never from the client, so it is unique.
         execution_id = uuid4().hex
         started_at = time.perf_counter()
-        cache_key = await self._cache_key(user_id, question, llm)
+        slot = await self._cache_slot(user_id, question, llm)
+        cache_key = None if slot is None else slot.key
         if cache_key is not None:
             cached = await self._find_cached(user_id, cache_key, llm)
             if cached is not None:
@@ -331,7 +338,13 @@ class ChatService:
                 return
 
         with bound_contextvars(execution_id=execution_id):
-            passages = limit_size(await self._retrieval.search(user_id, question))
+            if slot is None:
+                found = await self._retrieval.search(user_id, question)
+            else:
+                # Exactly the documents that the key names, and not what is ready a moment
+                # later. So an answer can never be stored under the name of other documents.
+                found = await self._retrieval.search(user_id, question, indexes=slot.indexes)
+            passages = limit_size(found)
         citations = CitationFilter(len(passages))
         pieces: list[str] = []
         outcome = StreamOutcome()
@@ -398,8 +411,8 @@ class ChatService:
             yield ChatText(text=REFUSAL)
         yield done
 
-    async def _cache_key(self, user_id: UUID, question: str, llm: LLMService) -> str | None:
-        """The key of the answer cache for this question, or None if it must not be used.
+    async def _cache_slot(self, user_id: UUID, question: str, llm: LLMService) -> CacheSlot | None:
+        """The place of this question in the answer cache, or None if it must not be used.
 
         Only the default model is cached. The local model costs nothing, and its answers
         are an experiment that must be seen fresh. The agent never comes here: it has its
@@ -419,7 +432,8 @@ class ChatService:
                 "max_passages_bytes": MAX_PASSAGES_BYTES,
                 "max_output_tokens": DEFAULT_MAX_OUTPUT_TOKENS,
             }
-            return self._cache.key(user_id, question, indexes=indexes, settings=settings)
+            key = self._cache.key(user_id, question, indexes=indexes, settings=settings)
+            return CacheSlot(key, indexes)
         except Exception:
             logger.exception("answer_cache_skipped", step="key")
             return None
@@ -520,11 +534,13 @@ class ChatService:
     ) -> None:
         """Put the answer into the cache, unless the documents changed while it was written.
 
-        The key was made before the search. If a document became ready, or stopped being
-        ready, in the meantime, the passages may come from another set of documents than
-        the key names. So the key is made again now, and both must be equal.
+        The search has read only the indexes that the key names. But PostgreSQL confirms
+        each passage, and drops those of a document that stopped being ready in the
+        meantime. Then the answer was made from fewer documents than the key names. So the
+        key is made again now, and both must be equal.
         """
-        if self._cache is None or await self._cache_key(user_id, question, llm) != key:
+        now = await self._cache_slot(user_id, question, llm)
+        if self._cache is None or now is None or now.key != key:
             logger.info("answer_not_cached", reason="documents_changed")
             return
         await self._cache.put(key, message_id)

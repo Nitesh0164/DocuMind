@@ -5,7 +5,7 @@ itself uses database 0.
 """
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -66,6 +66,8 @@ class Documents(FakeRetrieval):
         self.settings: dict[str, str | int] = {"embedding_model": "small", "top_k": 5}
         self.asked_for_indexes = 0
         self.during_search: list[UUID] | None = None
+        self.after_search: list[UUID] | None = None
+        self.searched: list[list[UUID] | None] = []  # the indexes that each search was given
 
     def describe(self) -> dict[str, str | int]:
         return dict(self.settings)
@@ -74,10 +76,16 @@ class Documents(FakeRetrieval):
         self.asked_for_indexes += 1
         return list(self.indexes.get(owner_id, self.indexes[None]))
 
-    async def search(self, owner_id: UUID, question: str) -> list[Passage]:
-        if self.during_search is not None:  # a document becomes ready at this moment
+    async def search(
+        self, owner_id: UUID, question: str, *, indexes: Sequence[UUID] | None = None
+    ) -> list[Passage]:
+        self.searched.append(None if indexes is None else list(indexes))
+        if self.during_search is not None:  # the documents change at this moment
             self.indexes[None] = self.during_search
-        return await super().search(owner_id, question)
+        found = await super().search(owner_id, question)
+        if self.after_search is not None:  # and change again before the answer is stored
+            self.indexes[None] = self.after_search
+        return found
 
 
 class World(Setup):
@@ -393,6 +401,27 @@ async def test_document_that_changes_while_the_answer_is_written_is_not_cached(
     world.documents.during_search = None
     text, second = await ask(chat, user, QUESTION)
     assert (text, second.cached) == ("Dogs [2].", False)  # the model was asked again
+
+
+async def test_answer_is_made_from_exactly_the_documents_that_its_key_names(
+    world: World, user: UUID
+) -> None:
+    """A document comes and goes while the answer is written. The key is the same before and
+    after, so the answer is stored. That is right: the search never saw the other document."""
+    openai = FakeOpenAI(cats().response())
+    chat = world.chat(openai)
+    before = list(world.documents.indexes[None])
+    world.documents.during_search = [*before, uuid4()]
+    world.documents.after_search = before
+
+    await ask(chat, user, QUESTION)
+
+    assert world.documents.searched == [before]  # not "whatever is ready now"
+    [key] = await world.keys()
+    assert key == world.cache.key(user, QUESTION, indexes=before, settings=chat_settings(world))
+    world.documents.during_search = world.documents.after_search = None
+    _, again = await ask(chat, user, QUESTION)
+    assert again.cached is True
 
 
 async def test_other_model_other_prompt_and_other_search_settings_change_the_key(

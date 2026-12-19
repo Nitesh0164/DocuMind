@@ -221,6 +221,10 @@ async def test_every_route_has_its_rule_and_the_rule_runs_before_everything_else
         ("get", "/api/v1/chat/agent"): GENERAL,
         ("get", "/api/v1/chat/sessions"): GENERAL,
         ("get", "/api/v1/chat/sessions/{session_id}"): GENERAL,
+        ("get", "/api/v1/admin/summary"): GENERAL,
+        ("get", "/api/v1/admin/costs/daily"): GENERAL,
+        ("get", "/api/v1/admin/users"): GENERAL,
+        ("get", "/api/v1/admin/documents"): GENERAL,
         ("get", "/api/v1/health"): None,  # must answer whatever happens
     }
     world = World()

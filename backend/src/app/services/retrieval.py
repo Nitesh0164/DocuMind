@@ -5,6 +5,7 @@ vectors of unfinished attempts, so it is only asked about the valid index of eac
 document, and every ID it returns is looked up in PostgreSQL again.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from http import HTTPStatus
@@ -85,12 +86,17 @@ class RetrievalService:
         async with self._session_factory() as session:
             return await DocumentRepository(session).list_ready_indexes(owner_id)
 
-    async def search(self, owner_id: UUID, question: str) -> list[Passage]:
+    async def search(
+        self, owner_id: UUID, question: str, *, indexes: Sequence[UUID] | None = None
+    ) -> list[Passage]:
         """Return up to top_k passages, the best one first.
 
+        `indexes`: search only these, as ready_indexes() has returned them a moment ago. The
+        answer cache names them in its key, so the answer must be made from exactly them.
+        PostgreSQL still confirms every passage, so an index that is gone finds nothing.
         Raises DailyLimitError, LLMError or SearchUnavailableError.
         """
-        index_ids = await self.ready_indexes(owner_id)
+        index_ids = list(indexes) if indexes is not None else await self.ready_indexes(owner_id)
         if not index_ids:
             return []  # nothing to search, so do not pay for an embedding
 

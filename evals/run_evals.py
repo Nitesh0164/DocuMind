@@ -498,9 +498,11 @@ class RecordingRetrieval(RetrievalService):
 
     found: Sequence[Passage] = ()
 
-    async def search(self, owner_id: UUID, question: str) -> list[Passage]:
+    async def search(
+        self, owner_id: UUID, question: str, *, indexes: Sequence[UUID] | None = None
+    ) -> list[Passage]:
         self.found = ()
-        passages = await super().search(owner_id, question)
+        passages = await super().search(owner_id, question, indexes=indexes)
         self.found = passages
         return passages
 

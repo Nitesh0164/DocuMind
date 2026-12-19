@@ -68,7 +68,9 @@ class FakeRetrieval(RetrievalService):
     def highest_cost(self, question: str) -> Decimal:
         return Decimal("0.000006")
 
-    async def search(self, owner_id: UUID, question: str) -> list[Passage]:
+    async def search(
+        self, owner_id: UUID, question: str, *, indexes: Sequence[UUID] | None = None
+    ) -> list[Passage]:
         self.searches.append((owner_id, question))
         if self.problem:
             raise self.problem
