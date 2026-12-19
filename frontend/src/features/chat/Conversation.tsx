@@ -17,6 +17,7 @@ import { Composer } from './Composer.tsx'
 import { ExchangeView } from './ExchangeView.tsx'
 import { mergeExchanges, toExchanges } from './saved-chat.ts'
 import { SourcesColumn, SourcesDialog } from './SourcesPanel.tsx'
+import { describeStep } from './steps.ts'
 import { useSavedChat } from './useChats.ts'
 import { useFollowBottom } from './useFollowBottom.ts'
 
@@ -65,7 +66,11 @@ function LoadingProblem({ error, onRetry }: { error: Error; onRetry: () => void 
 
 /** Tells screen readers about the answer once, and not again with each piece of text. */
 function describeProgress(exchange: Exchange | undefined): string {
-  if (exchange?.status === 'running') return 'Searching your documents.'
+  if (exchange?.status === 'running') {
+    const step = exchange.steps?.at(-1)
+    if (step) return describeStep(step) // each step once, when it arrives
+    return exchange.steps ? 'The agent is working.' : 'Searching your documents.'
+  }
   if (exchange?.status === 'stopped') return 'The answer was stopped.'
   if (exchange?.result?.metrics) return 'The answer is complete.' // not for saved answers
   return ''

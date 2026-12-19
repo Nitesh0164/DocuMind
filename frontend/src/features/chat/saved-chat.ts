@@ -17,11 +17,13 @@ export function toExchanges(pages: SavedChatPage[]): Exchange[] {
         askedAt: new Date(question.created_at),
         answer: message.content,
         status: 'done',
+        steps: message.steps ?? undefined, // null: the agent did not write this answer
         result: {
           messageId: message.id,
           answeredAt: new Date(message.created_at),
           refused: message.refused,
           sources: message.sources,
+          report: message.report ?? false,
           model: message.model,
         },
       })

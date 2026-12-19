@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react'
-import type { ChatModel, ChatSource, ModelChoice } from '@/api/types'
+import type { AnySource, ChatModel, ChatStep, ModelChoice } from '@/api/types'
 
 /** One question and its answer. */
 export interface Exchange {
@@ -11,12 +11,19 @@ export interface Exchange {
   status: 'running' | 'done' | 'stopped' | 'failed'
   /** Says what went wrong, if the status is "failed". */
   problem?: string
+  /**
+   * The tools that the agent used, in their order. Grows while the agent works. Missing if
+   * the agent was not asked. Empty if it was asked and used no tool.
+   */
+  steps?: ChatStep[]
   /** Only for complete answers. */
   result?: {
     messageId: string
     answeredAt: Date
     refused: boolean
-    sources: ChatSource[]
+    sources: AnySource[]
+    /** True if the answer is a report in Markdown, which can be saved as a file. */
+    report?: boolean
     /** The model that wrote it, if the server says so. */
     model?: string | null
     /** Missing for saved answers, because the server does not tell us. */
@@ -46,6 +53,16 @@ export interface Chat {
   /** Who answers the next question. Always one of `models`, or the default. */
   model: ModelChoice
   setModel: (model: ModelChoice) => void
+  /** What the server offers. Both are false until it says otherwise. */
+  agentOffer: { agent: boolean; webSearch: boolean }
+  /** False if another model than the default is chosen: the agent works only with that one. */
+  canUseAgent: boolean
+  /** True if the agent answers the next question. Only the user switches it on. */
+  agentMode: boolean
+  setAgentMode: (isOn: boolean) => void
+  /** The user's yes to one web search. It is for the next question only. */
+  webSearch: boolean
+  setWebSearch: (isAllowed: boolean) => void
   /** Sends the draft to a chat. Does nothing while another answer is written. */
   ask: (chatId: string | null) => void
   stop: () => void

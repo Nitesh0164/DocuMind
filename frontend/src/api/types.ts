@@ -40,6 +40,8 @@ export interface UserDocument {
 
 /** Where a cited passage comes from. `number` is 1 for "[1]" in the answer. */
 export interface ChatSource {
+  /** Missing in answers from before the agent. Those are all passages. */
+  kind?: 'passage'
   number: number
   document_id: string
   chunk_id: string
@@ -50,6 +52,48 @@ export interface ChatSource {
   /** Only videos have a time. It is in seconds from the start of the video. */
   start_seconds: number | null
   end_seconds: number | null
+}
+
+/** A cited summary of a whole document. Only the agent writes one. */
+export interface SummarySource {
+  kind: 'summary'
+  number: number
+  document_id: string
+  filename: string
+  type: UserDocument['type']
+}
+
+/** A cited page from the public web. Only the agent finds one, if the user allowed it. */
+export interface WebSource {
+  kind: 'web'
+  number: number
+  /** Somebody else's text. It becomes a link only through getWebLink() in sources.ts. */
+  url: string
+  title: string
+}
+
+/** `kind` says which of the three it is. */
+export type AnySource = ChatSource | SummarySource | WebSource
+
+/** A tool that the agent has used. The server writes it, and never repeats the model. */
+export interface ChatStep {
+  /** From 1. */
+  number: number
+  /** For example "search_documents", or "unknown". */
+  tool: string
+  /** False if the tool was refused or has failed. The answer can still follow. */
+  ok: boolean
+  /** One sentence about what happened. */
+  note: string
+  /** The numbers of the sources that this step has read. */
+  sources: number[]
+}
+
+/** What the agent can do on this server. Both are off unless the server says otherwise. */
+export interface AgentOffer {
+  available: boolean
+  web_search: boolean
+  model: string | null
 }
 
 /** What the user can choose for an answer. "local" runs on the server's own machine. */
@@ -76,12 +120,14 @@ export interface ChatDone {
   message_id: string
   /** True if the documents do not contain the answer. */
   refused: boolean
-  sources: ChatSource[]
+  sources: AnySource[]
   /** As text, because a JSON number can lose digits. null if it could not be read. */
   cost_usd: string | null
   cost_is_estimate: boolean
   /** The model that wrote the answer. Missing from servers before Phase 7.3. */
   model?: string | null
+  /** True if the answer is a report in Markdown. Only the agent writes one. */
+  report?: boolean
 }
 
 /** A list that comes in pages. `next_cursor` leads to the next one. null on the last one. */
@@ -106,10 +152,14 @@ export interface SavedMessage {
   id: string
   role: 'user' | 'assistant'
   content: string
-  sources: ChatSource[]
+  sources: AnySource[]
   refused: boolean
   /** The model that wrote an answer. null for questions. */
   model?: string | null
+  /** The tools that the agent used. null or missing if the agent did not write this. */
+  steps?: ChatStep[] | null
+  /** True if `content` is a report in Markdown. */
+  report?: boolean
   created_at: string
 }
 

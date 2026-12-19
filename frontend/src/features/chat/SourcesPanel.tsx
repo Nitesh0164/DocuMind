@@ -1,15 +1,15 @@
 import { Dialog } from 'radix-ui'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import type { ChatSource } from '@/api/types'
+import type { AnySource, ChatSource, WebSource } from '@/api/types'
 import { BookIcon, CloseIcon } from '@/components/icons'
 import { Button } from '@/components/ui/button'
 import { Thumbnail } from '@/features/documents/Thumbnail'
 import { VideoPlayer } from '@/features/documents/VideoPlayer'
 import { cn } from '@/lib/utils'
-import { formatTimeRange } from './sources.ts'
+import { formatTimeRange, getSourceName, getWebLink } from './sources.ts'
 
 interface SourceListProps {
-  sources: ChatSource[]
+  sources: AnySource[]
   /** The number of the citation that was clicked. */
   highlighted: number | null
   /** The question whose answer has these sources, if the chat has several. */
@@ -20,7 +20,38 @@ interface SourcesPanelProps extends SourceListProps {
   onClose: () => void
 }
 
-function SourceCard({ source, isHighlighted }: { source: ChatSource; isHighlighted: boolean }) {
+const PLACE = 'text-muted-foreground mt-0.5 text-[13px]'
+
+/**
+ * Where a web source leads. The only link on the page that goes to another website.
+ *
+ * - The address was checked: see getWebLink(). Without a good one, there is no link.
+ * - It opens in a new tab, and "noopener" keeps that page from reaching back into ours.
+ * - "noreferrer" and the policy keep it from learning that the visitor comes from here.
+ * - The site is always shown, because a title can claim to be anything.
+ */
+function WebPlace({ source }: { source: WebSource }) {
+  const link = getWebLink(source)
+  return (
+    <>
+      <p className={PLACE}>Web page{link && ` · ${link.hostname}`}</p>
+      <p className={PLACE}>From the public web, not from your documents.</p>
+      {link && (
+        <a
+          href={link.href}
+          target="_blank"
+          rel="noopener noreferrer nofollow"
+          referrerPolicy="no-referrer"
+          className="mt-1.5 inline-block text-[13px] font-semibold underline underline-offset-2"
+        >
+          Open the page in a new tab
+        </a>
+      )}
+    </>
+  )
+}
+
+function SourceCard({ source, isHighlighted }: { source: AnySource; isHighlighted: boolean }) {
   const card = useRef<HTMLLIElement>(null)
   useEffect(() => {
     if (isHighlighted) card.current?.scrollIntoView({ block: 'nearest' })
@@ -42,29 +73,44 @@ function SourceCard({ source, isHighlighted }: { source: ChatSource; isHighlight
         {source.number}
       </span>
       <div className="min-w-0 flex-1">
-        <p className="text-[15px] font-semibold break-words">{source.filename}</p>
-        {source.page !== null && (
-          <p className="text-muted-foreground mt-0.5 text-[13px]">Page {source.page}</p>
-        )}
-        {source.type === 'video' && source.start_seconds !== null && (
-          <>
-            <p className="text-muted-foreground mt-0.5 mb-2.5 text-[13px]">
-              {formatTimeRange(source)}
-            </p>
-            <VideoPlayer
-              documentId={source.document_id}
-              filename={source.filename}
-              start={source.start_seconds}
-            />
-          </>
-        )}
-        {source.type === 'image' && (
-          <div className="mt-2.5">
-            <Thumbnail documentId={source.document_id} filename={source.filename} />
-          </div>
+        <p className="text-[15px] font-semibold break-words">{getSourceName(source)}</p>
+        {source.kind === 'web' ? (
+          <WebPlace source={source} />
+        ) : source.kind === 'summary' ? (
+          <p className={PLACE}>Summary of this document</p>
+        ) : (
+          <PassagePlace source={source} />
         )}
       </div>
     </li>
+  )
+}
+
+/** The page or the moment of a passage, with the video or the image if there is one. */
+function PassagePlace({ source }: { source: ChatSource }) {
+  return (
+    <>
+      {source.page !== null && (
+        <p className="text-muted-foreground mt-0.5 text-[13px]">Page {source.page}</p>
+      )}
+      {source.type === 'video' && source.start_seconds !== null && (
+        <>
+          <p className="text-muted-foreground mt-0.5 mb-2.5 text-[13px]">
+            {formatTimeRange(source)}
+          </p>
+          <VideoPlayer
+            documentId={source.document_id}
+            filename={source.filename}
+            start={source.start_seconds}
+          />
+        </>
+      )}
+      {source.type === 'image' && (
+        <div className="mt-2.5">
+          <Thumbnail documentId={source.document_id} filename={source.filename} />
+        </div>
+      )}
+    </>
   )
 }
 

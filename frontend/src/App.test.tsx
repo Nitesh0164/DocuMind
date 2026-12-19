@@ -97,6 +97,7 @@ describe('registration', () => {
       '/documents',
       '/chat/sessions?limit=20',
       '/chat/models',
+      '/chat/agent',
     ])
     // The second password is missing here on purpose: only the browser checks it.
     expect(requests[0]?.body).toEqual({

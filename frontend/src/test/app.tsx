@@ -2,7 +2,7 @@ import { QueryClientProvider } from '@tanstack/react-query'
 import { render } from '@testing-library/react'
 import userEvent, { type UserEvent } from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router'
-import type { ChatModel } from '@/api/types'
+import type { AgentOffer, ChatModel } from '@/api/types'
 import App from '@/App'
 import { AuthProvider } from '@/features/auth/AuthProvider'
 import { createQueryClient } from '@/lib/queryClient'
@@ -32,11 +32,16 @@ export const LOCAL_MODEL: ChatModel = { id: 'local', name: 'documind-qwen', loca
 /** As the server offers it to an admin while LOCAL_MODEL_EXPERIMENTAL is on. */
 export const EXPERIMENTAL_MODEL: ChatModel = { ...LOCAL_MODEL, experimental: true }
 
+/** As a server answers on which nobody has switched the agent on. */
+export const NO_AGENT: AgentOffer = { available: false, web_search: false, model: null }
+export const AGENT_WITH_WEB: AgentOffer = { available: true, web_search: true, model: 'gpt-6-luna' }
+
 /** A backend in which everything works. The access token is the name of the user. */
 export function workingBackend({ path, token, body }: FakeRequest): Response {
   if (path === '/auth/me') return json(200, userNamed(token ?? ''))
   if (path === '/documents') return json(200, { items: [] })
   if (path === '/chat/models') return json(200, { items: [DEFAULT_MODEL] })
+  if (path === '/chat/agent') return json(200, NO_AGENT)
   if (path.startsWith('/chat/sessions?')) return json(200, { items: [], next_cursor: null })
   const { email } = body as { email: string }
   if (path === '/auth/register') return json(201, userNamed(email.replace('@example.com', '')))

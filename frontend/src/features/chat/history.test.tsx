@@ -56,11 +56,16 @@ type Answers = Record<string, (sent: FakeRequest) => Response | Promise<Response
 /**
  * Answers by the start of the path. The longest one that fits wins.
  *
- * "/chat" stands for a question. The list of models has the same start, so it gets its own
- * line: otherwise it would take the answer that a test has prepared for the question.
+ * "/chat" stands for a question. The list of models and the offer of the agent have the
+ * same start, so they get their own lines: otherwise they would take the answer that a
+ * test has prepared for the question.
  */
 function backendWith(given: Answers) {
-  const answers: Answers = { '/chat/models': workingBackend, ...given }
+  const answers: Answers = {
+    '/chat/models': workingBackend,
+    '/chat/agent': workingBackend,
+    ...given,
+  }
   return fakeApi((sent) => {
     const path = Object.keys(answers)
       .filter((start) => sent.path.startsWith(start))

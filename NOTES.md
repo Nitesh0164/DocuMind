@@ -4360,3 +4360,136 @@ offers `generate_report`. Each message in the history has `"report": false`. The
   digits. With the number 1 it leaves 2 bytes free.
 - **Numbers that only look like citations.** `[ 7 ]` or `[1-3]` are no citations for the filter, so
   they would have stayed in the text and looked checked. They are taken out too.
+
+## 2026-12-19 — Phase 8.1f: The agent in the browser
+
+**Built:** The chat page can ask the agent. Two checkboxes under the input switch on agent mode and
+allow one web search. The answer shows the steps of the agent, tells the three kinds of sources
+apart, and shows a report with a button that saves it as a Markdown file. No library was added, and
+the backend was not changed.
+
+**Files:**
+- New: `frontend/src/features/chat/AgentSteps.tsx`, `steps.ts`, `DownloadReportButton.tsx`,
+  `report.ts`, `agent.test.tsx`, `sources.test.ts`, `frontend/e2e/agent.spec.ts`.
+- Changed: `src/api/types.ts`, `src/api/chat.ts`, `src/components/icons.tsx`, and in
+  `src/features/chat`: `ChatProvider.tsx`, `chat-context.ts`, `Composer.tsx`, `Conversation.tsx`,
+  `ExchangeView.tsx`, `AnswerText.tsx`, `answer-format.ts`, `SourcesPanel.tsx`, `sources.ts`,
+  `saved-chat.ts`, `useChats.ts`, `CopyButton.tsx`.
+- Tests changed: `App.test.tsx`, `history.test.tsx`, `answer-format.test.ts`, `src/test/app.tsx`.
+
+**How it works:**
+1. `ChatProvider` asks `GET /chat/agent` once. If the server does not offer the agent, or the
+   request fails, nothing new is on the page. The normal chat needs none of it.
+2. The checkbox "Agent mode" is off after every page load. With it on, a second checkbox appears:
+   "Allow one web search for this question". It only exists if the server offers the web search.
+3. A question with agent mode sends `"agent": true` and `"web_search": true|false`. A question
+   without it sends exactly what it sent before: no new key.
+4. `readAnswer()` knows a new event, `step`. Each one is added to `exchange.steps`, and
+   `AgentSteps` draws the list. A saved chat gives the same list in `message.steps`.
+5. `done.report` says if the text is a report. Then `AnswerText` reads it with
+   `parseAnswer(text, true)`, and the button "Download report (.md)" appears.
+
+**The switches, exactly:**
+- Agent mode stays on until the user switches it off. It is not saved, so a reload ends it.
+- The yes to the web search is for one question. Sending a question unticks it. Switching agent
+  mode off, choosing another model and "New Chat" untick it too.
+- The agent works with the default model only. With another model chosen, the checkbox is disabled
+  and says why. The page never changes the model: the default one costs money. Going back to the
+  default model does not switch the agent on again.
+
+**The report without a Markdown library:** the server writes the report with a fixed set of Markdown:
+headings, bullets, `**bold**` and `[n]`. Our own parser already knew all four. The one new thing is
+the backslash: `\<` means "show `<`". `parseInline()` first takes these pairs out of the line, and
+looks for bold text and citations only in the rest. So `\[1\]` can never become a citation. The
+parser has no code path that makes a link, an image or HTML, so there is nothing to switch off.
+
+**Links:** the page has exactly one kind of link to another website, in the card of a web source.
+`getWebLink()` builds it from the `url` field of the source, never from text. It must be `http` or
+`https` and have no user name in it. The link has `target="_blank"`, `rel="noopener noreferrer
+nofollow"` and `referrerPolicy="no-referrer"`, and the card always shows the site. The address in
+the "Sources" part of a report is plain text.
+
+**Problems:**
+- **Loading:** "The agent is working. This can take up to a minute…", then each step as it arrives.
+  Screen readers hear one sentence per step.
+- **Timeout** (`agent_timeout`): the steps stay, and the message says that no answer was saved but
+  the steps still count towards the daily limit.
+- **Stop:** as before. The steps that arrived stay on the page.
+- **Budget** (`agent_budget_too_low`): the message of the server, and that a question without agent
+  mode costs less and may still be possible. The checkbox is not changed for the user.
+- **Switched off on the server** (`agent_not_available`, `web_search_not_available`): the message,
+  and the page asks again what the server offers, so the checkbox goes away.
+- In every case the question goes back into the input, and it is never asked again by itself.
+
+**Key concepts:**
+- **Discriminated union:** `AnySource` is one of three shapes, and `kind` says which. After
+  `source.kind === 'web'`, TypeScript knows that `url` exists. A missing `kind` is a passage.
+- **Derived state:** `agentMode = wantsAgent && canUseAgent`. The wish is stored, the truth is
+  computed. So the page can never send a combination that the server refuses.
+- **Per-use consent:** a permission that ends after one use. A checkbox that stays ticked would
+  send the words of a later, private question to the web search.
+- **Reverse tabnabbing:** a page opened with `target="_blank"` can reach the opener through
+  `window.opener` and send it to a fake login. `rel="noopener"` cuts that.
+- **Blob download:** `new Blob([text])` plus `URL.createObjectURL()` gives the text an address that
+  only this tab knows. A link with the `download` attribute saves it. No request is made.
+- **Allow-list parser:** it knows a short list of things, and everything else is text. The opposite
+  is a block-list: parse everything, then remove what is dangerous. That one fails open.
+
+**Decisions:**
+- **Our own parser, no Markdown library.** Rejected: `react-markdown`. It would be a new dependency
+  for a format that we write ourselves, and it must be set up to refuse HTML, links and images.
+- **The web permission is for one question.** Rejected: a switch that stays on. The backend already
+  says "for this question only", and the page should not be looser than the API.
+- **Checkboxes, not a new switch component.** They are native, work with the keyboard and need no
+  code. The model picker is a plain `<select>` for the same reason.
+- **Steps are always shown, not folded away.** A run has at most a handful, and a `<details>` that
+  React opens and closes fights with the user who clicks it.
+- **The file name is the date.** Rejected: the question as the name. It is text of the user that
+  would need cleaning for every file system.
+
+**Not built:** the numbers of the sources that each step read are in the data but not on the page:
+some of them are not cited, so they would point at nothing. A report has no table of contents.
+
+**Commands:**
+```
+cd frontend
+npm run lint
+npm test
+npm run build
+npm run test:e2e   # a real Chrome, a made-up backend
+```
+
+**Verified:** `npm run lint` clean. `npm test`: 168 tests in 11 files passed (59 are new).
+`npm run build` works. `npm run test:e2e`: 42 passed (2 are new), among them the old pixel check of
+the design and a real download whose file is equal to the report of the server. Backend, unchanged:
+ruff, ruff format and mypy clean, 190 unit tests in 4 files and 48 integration tests in 2 files.
+I looked at three screenshots of the new parts at 1440 px and 390 px.
+
+**Not verified:** a real run. The frontend has only talked to made-up servers, so no real step, note
+or report of gpt-6-luna has been on this page yet. That is step 8.1g, and it needs a paid call.
+
+**Interview Q&A:**
+1. *How do you show Markdown from an LLM safely?* The model does not write the Markdown, the server
+   does, from checked pieces. The browser then uses a parser that only knows headings, lists, bold
+   text and citations. It cannot produce a link or an image, so a prompt injection has nothing to
+   aim at. React escapes every text on top of that.
+2. *Why is a "javascript:" link dangerous, and how do you stop it?* The browser runs it as code of
+   our page, with the login of the user. We parse the address with `new URL()` and accept only the
+   protocols `http:` and `https:`. A list of bad protocols would miss the next one.
+3. *How does the page stay in step with a server that streams steps?* Server-Sent Events: one
+   request, many named events. `step` adds to a list, `text` adds to the answer, `done` ends it, and
+   `error` ends it with a message. The same list comes back from the history, so a reload shows
+   the same thing.
+
+**Gotchas:**
+- **`npx prettier --write` again, and again without a config.** It reformatted 29 files. I restored
+  the 14 that I had not edited with `git checkout`, ran it with `--no-semi --single-quote
+  --print-width 100` on my own files, and put four old lines back by hand: Prettier keeps an object
+  on several lines once it was broken. The rule is in the notes of Phase 5.1c: only your own files,
+  and always with these options.
+- **A new endpoint under `/chat` took the answers of old tests.** A test helper answers by the start
+  of the path, so `/chat/agent` got the reply that was meant for the question.
+- **Helpers in a component file break the lint rule for fast refresh.** `describeStep()` and
+  `getReportFilename()` moved into `steps.ts` and `report.ts`.
+- **Behind an open dialog, the page is hidden from screen readers.** A test that looks for the
+  conversation by its role must ask for hidden elements.
