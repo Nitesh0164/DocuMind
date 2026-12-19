@@ -5217,3 +5217,162 @@ curl -s "http://127.0.0.1:8000/api/v1/documents?limit=2" -H "Authorization: Bear
   more times. The test now uses a 400, which is not tried again.
 - **`findByText('b.pdf')` found two elements,** because the sidebar shows the newest documents
   as well. The tests now look inside the main list.
+
+## 2026-12-19 — Phase 9.1d: Answer cache in Redis
+
+**Built:** If a user asks the same question again about the same documents within one hour,
+the saved answer is given again. No embedding is bought and no model is asked. The answer
+shows "Cached" and costs $0. Only the normal chat with the default OpenAI model is cached.
+No new package, no migration.
+
+**To resolve before the public deployment (from the review of 9.1c):** users cannot delete
+their documents. No route does it. With the limit of 50 documents, a user who reaches it
+cannot add files any more. This is now item 10.0 in PLAN.md. A delete must remove the row,
+the file and the vectors. The answer cache needs no extra step for it: see below.
+
+**Files:**
+- New: `backend/src/app/services/answer_cache.py`,
+  `backend/tests/integration/test_answer_cache.py` (32 tests).
+- Backend changed: `services/chat.py` (the cache path), `services/llm.py` (`StreamOutcome`),
+  `services/retrieval.py` (`ready_indexes`, `describe`), `repositories/chat.py` (`get_answer`),
+  `schemas/chat.py` (`cached`), `core/config.py`, `main.py`, `.env.example`,
+  `docker-compose.yml`.
+- Frontend changed: `api/types.ts`, `features/chat/chat-context.ts`, `ChatProvider.tsx`,
+  `ExchangeView.tsx`.
+- Tests changed: `tests/integration/test_retrieval.py` (2 new), `tests/test_llm_stream.py`,
+  `tests/test_config.py`, `tests/test_main.py`, `tests/test_chat_routes.py`,
+  `frontend/src/features/chat/chat.test.tsx` (3 new).
+- `PLAN.md`: item 10.0.
+
+**The settings** (explained in `.env.example`):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ANSWER_CACHE_ENABLED` | `true` | `false`: every question is answered by the model |
+| `ANSWER_CACHE_TTL_SECONDS` | `3600` | How long an answer is given again. 1 to 86400 |
+| `ANSWER_CACHE_TIMEOUT_SECONDS` | `0.5` | How long the cache waits for Redis |
+
+**How it works:**
+1. **The key** is `answer:<user id>:<SHA-256>`. The hash is made of: the user, the question
+   (spaces and line breaks made equal, nothing else), the valid index of every ready document,
+   the chat model, the embedding model, the prompt with its version (`answer@1`), `top_k`, the
+   limits for passages and output, and a version number of the cache code.
+2. **The value** is only the ID of an answer that is saved in PostgreSQL. No text of a document
+   or of a chat is copied into Redis.
+3. **A question arrives.** After the checks of the model and the conversation, the service
+   reads the ready indexes of the user (one small query) and makes the key. Then `GET` in Redis.
+4. **A hit.** The answer is read from PostgreSQL, with the ID of the user in the query. It must
+   be a whole answer of the same model, with sources, not written by the agent. Then the
+   question and the answer are saved as two new messages in the conversation of the user, a
+   usage row with the cost 0 is written (`operation = chat_cached`, `provider = cache`), and the
+   text and the `done` event with `"cached": true` are sent.
+5. **A miss.** Everything as before. After the answer is saved, it is put into Redis with
+   `SET key id EX 3600`, but only if all of this is true: it is not a refusal, the model ended
+   with `stop`, no text was removed from its end, and the documents are still the same.
+6. **Redis fails or is slow.** `get` and `put` catch the error and the timeout. The question
+   is then answered by the model as always, with the usual cost check.
+
+**How stale answers are prevented, without deleting anything:**
+- Every document gets a new index ID (`claim_id`) each time it is processed. The key contains
+  the index IDs of all ready documents. So when a document becomes ready, fails, is removed or
+  is indexed again, the list changes, the key changes, and the old entry is never read again.
+  It expires by itself after at most one hour.
+- **A change while an answer is written:** the key is made before the search. After the answer,
+  the key is made again. If the two differ, nothing is stored. So an answer is never stored
+  under the name of documents that it was not made from.
+- Because nothing is deleted, the usual race of a cache is impossible: "delete the entry, and
+  an answer that was already on its way puts the old value back".
+
+**Key concepts:**
+- **Cache-aside:** the code asks the cache first, and on a miss does the work and stores the
+  result. The cache is an extra: without it everything still works, only slower and for money.
+- **TTL (time to live):** Redis deletes the key by itself after this time. It is the upper
+  limit for every mistake that a cache can make.
+- **Versioned keys instead of invalidation:** put everything that the result depends on into
+  the key. Then "invalidate" means "the key is different now". No delete can be forgotten or
+  come too late.
+- **Optimistic check:** read a version, do the work, read the version again, and keep the
+  result only if both are equal. No lock is held while the model writes.
+- **Fail open, on purpose:** the rate limiter refuses requests when Redis is down, because it
+  protects something. The cache protects nothing, it only saves work. So it gives up quietly.
+- **Exact-match cache:** only the same question hits. A "semantic cache" would also answer
+  similar questions, but it can give a wrong answer to a question that only looks similar.
+
+**Decisions:**
+- **A pointer in Redis, not the answer.** Rejected: the answer as JSON in Redis. That is the
+  usual way and saves one query. But then texts of documents lie in a second store, and the
+  isolation of users hangs on the key alone. Here PostgreSQL checks the owner once more.
+- **Document state in the key, not deletes on every change.** Rejected: deleting the keys of a
+  user in the upload, the worker and a later delete route. Every new code path would have to
+  remember it, and the race above would need a lock.
+- **A usage row with cost 0 for a hit.** Rejected: no row. Then no report could say how much
+  the cache saved. The admin page of 9.2 can count these rows.
+- **Not cached: the local model.** It costs nothing, and its answers are an experiment.
+- **Not cached: the agent,** with or without web search. It has its own method, which does not
+  touch the cache at all. Its answers depend on tools and on what the web says today.
+- **A hit does not ask for the budget.** It costs nothing. A user whose daily budget is used up
+  still gets a cached answer, and is still refused every new question.
+- **`StreamOutcome`:** the chat did not know why a stream ended. The LLM service now fills a
+  small object if the caller gives one. Rejected: a new kind of event at the end of the stream,
+  which every caller and every fake would have to handle.
+
+**Checked:**
+- 32 new integration tests with the real Redis (database 1, own prefix) and the real
+  PostgreSQL, and 2 more with the real search in ChromaDB. Among them: a hit asks neither the search nor the model;
+  another user never gets the answer, also if a key is forged to point at it; changed, failed
+  and re-indexed documents get a fresh answer; refusals, cut answers, failed answers and the
+  local model are not cached; the agent neither reads nor fills the cache; Redis down or silent
+  means a normal answer; the daily limit still refuses with a broken cache.
+- `ruff`, `mypy`, 501 backend unit tests of 8 files, 144 integration tests of 7 files,
+  `npm run lint`, `npm test` (194), `npm run build`.
+
+**Known limits:**
+- **Not seen with the real OpenAI.** A first real answer costs money, and no paid call was
+  allowed. The containers were not rebuilt either. The first real hit will be seen after that.
+- Two equal questions at the same moment are both answered by the model. Nobody waits.
+- A hit comes in one piece, not word by word. It is there at once.
+- "Cached" is shown with the live answer, next to its cost. In the history, an answer shows no
+  cost and no time, and so no "Cached" either. The usage row keeps the fact.
+- Only the exact question hits. "How long do cats sleep?" and "how long do cats sleep?" are
+  two questions.
+- Old entries are not removed when the documents change. They wait for their hour to end. One
+  entry is less than 200 bytes.
+- An answer is given again as it was. If OpenAI changes the model behind the same name, a user
+  gets the older answer for up to one hour.
+- A miss reads the ready indexes three times (key, search, check). Each is one small query.
+- The evals build their own `ChatService` without a cache, so they always measure the model.
+
+**Commands:**
+```
+# backend/ (needs the Docker stack)
+uv run pytest -m integration tests/integration/test_answer_cache.py
+uv run pytest tests/test_llm_stream.py tests/test_config.py tests/test_main.py
+# frontend/
+npx vitest run src/features/chat/chat.test.tsx
+# by hand, after rebuilding api and frontend: ask the same question twice. The second
+# answer shows "Cached" and $0. Then look at the keys (they hold IDs only):
+docker compose exec redis redis-cli --scan --pattern "answer:*"
+```
+
+**Interview Q&A:**
+1. *How do you make sure a cached answer is not stale after a document changes?* The key
+   contains the index ID of every ready document. A document that is added, removed or indexed
+   again changes that list, so the next question has another key. I never delete entries, so
+   there is no moment in which a delete and a write can race.
+2. *What if a document changes while the model is writing?* The key was made before the
+   search. I make it again after the answer and store only if both are equal. Otherwise the
+   answer is shown to the user but not cached.
+3. *How do you keep users apart in a shared cache?* Three ways. The user ID is in the hashed
+   key. It is also the readable prefix of the key. And Redis holds only a message ID: the
+   answer itself is read from PostgreSQL with `WHERE user_id = ...`. A test forges a key that
+   points at the answer of somebody else, and the answer is still refused.
+
+**Gotchas:**
+- **An existing test compared the whole `done` event** and failed because of the new field
+  `cached`. The same happened with `text_removed` in Phase 8. An exact comparison is a good
+  alarm for a changed API.
+- **`except Exception` around the cache also catches an `AssertionError`.** A test fake that
+  "fails the test when it is used" would have been swallowed. The agent test counts calls instead.
+- **The cost in the event is text:** `"0.00017000"`. The test compares numbers, not strings.
+- **The fake search of the older chat tests has no `ready_indexes`.** With it, the cache makes
+  no key and stays out of the way. The new tests have their own fake with documents.

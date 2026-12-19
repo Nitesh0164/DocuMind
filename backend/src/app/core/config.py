@@ -171,6 +171,14 @@ class Settings(BaseSettings):
     # false: no page of the API docs and no openapi.json. For a public deployment.
     api_docs_enabled: bool = True
 
+    # Answers of the normal chat are remembered in Redis. The same question of the same
+    # user about the same documents then gets the saved answer, without asking a model.
+    answer_cache_enabled: bool = True
+    # How long an answer is remembered. At most one day.
+    answer_cache_ttl_seconds: Annotated[int, Field(ge=1, le=86_400)] = 3600
+    # How long the cache waits for Redis before it gives up and the model is asked.
+    answer_cache_timeout_seconds: Annotated[float, Field(gt=0, le=5)] = 0.5
+
     # How often one client may call the API. Written as "times/seconds": "5/60" is 5 times
     # in 60 seconds. false switches all of these limits off, which is only for tests.
     rate_limit_enabled: bool = True

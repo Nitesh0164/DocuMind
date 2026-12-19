@@ -72,13 +72,25 @@ class RetrievalService:
         """
         return self._embeddings.highest_cost(len(question.encode()))
 
+    def describe(self) -> dict[str, str | int]:
+        """What decides which passages a question finds, apart from the documents."""
+        return {"embedding_model": self._embeddings.model, "top_k": self._top_k, "spare": _SPARE}
+
+    async def ready_indexes(self, owner_id: UUID) -> list[UUID]:
+        """The valid index of each ready document of this owner: exactly what search() reads.
+
+        A document gets a new index whenever it is processed. So this list changes if a
+        document is added, removed or indexed again, and stays the same otherwise.
+        """
+        async with self._session_factory() as session:
+            return await DocumentRepository(session).list_ready_indexes(owner_id)
+
     async def search(self, owner_id: UUID, question: str) -> list[Passage]:
         """Return up to top_k passages, the best one first.
 
         Raises DailyLimitError, LLMError or SearchUnavailableError.
         """
-        async with self._session_factory() as session:
-            index_ids = await DocumentRepository(session).list_ready_indexes(owner_id)
+        index_ids = await self.ready_indexes(owner_id)
         if not index_ids:
             return []  # nothing to search, so do not pay for an embedding
 

@@ -7,7 +7,7 @@ from uuid import UUID
 from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import ChatSession, Message
+from app.models import ChatSession, Message, MessageRole
 
 
 class ChatRepository:
@@ -63,6 +63,18 @@ class ChatRepository:
         return (
             await self._session.scalars(query.order_by(Message.sequence.desc()).limit(limit))
         ).all()
+
+    async def get_answer(self, user_id: UUID, message_id: UUID) -> Message | None:
+        """An answer by its ID, but only out of a conversation of this user."""
+        return await self._session.scalar(
+            select(Message)
+            .join(ChatSession, ChatSession.id == Message.session_id)
+            .where(
+                ChatSession.user_id == user_id,
+                Message.id == message_id,
+                Message.role == MessageRole.ASSISTANT,
+            )
+        )
 
     async def lock(self, user_id: UUID, session_id: UUID) -> ChatSession | None:
         """Others who want to write to this conversation wait until our transaction ends."""

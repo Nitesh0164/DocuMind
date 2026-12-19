@@ -120,6 +120,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
           latencyMs: performance.now() - startedAt,
           costUsd: done.cost_usd,
           isEstimate: done.cost_is_estimate,
+          cached: done.cached ?? false,
         },
       }
       change({ status: 'done', result }, { chatId: done.session_id })

@@ -324,6 +324,33 @@ describe('an answer', () => {
     },
   )
 
+  it('marks an answer that came from the cache, and shows that it cost nothing', async () => {
+    const done = { cached: true, cost_usd: '0', model: 'gpt-6-luna' }
+    backendWith(() => answerWith('Yes [1].', done))
+    const user = openApp('/')
+    await user.type(await input(), 'Why?{Enter}')
+    await screen.findByText(COMPLETE)
+
+    expect(screen.getByText('Cached')).toBeVisible()
+    expect(screen.getByText('$0')).toBeVisible()
+    // It is a whole answer like any other: with its source and its model.
+    expect(screen.getByRole('button', { name: 'Copy the answer' })).toBeVisible()
+    expect(conversation()).toHaveTextContent('gpt-6-luna')
+  })
+
+  it.each([{ cached: false }, {}])(
+    'does not mark an answer that a model wrote (%o)',
+    async (changes) => {
+      backendWith(() => answerWith('Yes [1].', changes))
+      const user = openApp('/')
+      await user.type(await input(), 'Why?{Enter}')
+      await screen.findByText(COMPLETE)
+
+      expect(screen.queryByText('Cached')).not.toBeInTheDocument()
+      expect(screen.getByText('$0.00031')).toBeVisible()
+    },
+  )
+
   it('does not call an unknown cost free', async () => {
     backendWith(() => answerWith('Yes.', { cost_usd: null }))
     const user = openApp('/')

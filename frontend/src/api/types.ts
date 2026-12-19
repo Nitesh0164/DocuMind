@@ -130,6 +130,11 @@ export interface ChatDone {
   report?: boolean
   /** True if the end of the answer named no source and was removed by the server. */
   text_removed?: boolean
+  /**
+   * True if this is the saved answer to the same question about the same documents, from
+   * within the last hour. No model was asked, so it cost nothing.
+   */
+  cached?: boolean
 }
 
 /** A list that comes in pages. `next_cursor` leads to the next one. null on the last one. */

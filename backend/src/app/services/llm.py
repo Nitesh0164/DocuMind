@@ -3,6 +3,7 @@
 import time
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
+from dataclasses import dataclass
 from decimal import Decimal
 from uuid import UUID
 
@@ -29,6 +30,19 @@ logger = get_logger(__name__)
 
 def milliseconds_since(started_at: float) -> int:
     return round((time.perf_counter() - started_at) * 1000)  # includes retries
+
+
+@dataclass
+class StreamOutcome:
+    """How a stream has ended. stream() fills it in, for a caller that wants to know."""
+
+    # "stop": the model said all that it wanted to say. "length": it was cut off.
+    # None: the stream has not ended, or it ended without saying why.
+    finish_reason: str | None = None
+
+    @property
+    def is_complete(self) -> bool:
+        return self.finish_reason == "stop"
 
 
 class LLMService:
@@ -192,11 +206,12 @@ class LLMService:
         user_id: UUID,
         prompt: Prompt,
         max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+        outcome: StreamOutcome | None = None,
     ) -> AsyncGenerator[str]:
         """Like complete(), but yields the answer piece by piece. Use it with aclosing().
 
         If the caller stops early, we never learn the real cost. Then the highest cost of
-        each attempt that was made is charged.
+        each attempt that was made is charged. `outcome` is filled in when the stream ends.
         """
         price = self._provider.price
         highest = self._highest_charge(messages, max_output_tokens)  # per attempt
@@ -246,6 +261,8 @@ class LLMService:
                 )
             raise
         latency_ms = milliseconds_since(started_at)
+        if outcome is not None and finished is not None:
+            outcome.finish_reason = finished.finish_reason
         uncertain_attempts = started.uncertain_attempts if started else 0
         if finished is None or finished.usage is None:
             logger.error("llm_usage_missing", model=self._provider.model)

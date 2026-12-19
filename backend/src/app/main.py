@@ -33,6 +33,7 @@ from app.services.agent.report_tool import GenerateReport
 from app.services.agent.service import AgentService
 from app.services.agent.tools import Tool, Toolbox
 from app.services.agent.web_tool import SearchWeb
+from app.services.answer_cache import AnswerCache
 from app.services.chat import ChatService
 from app.services.cost_guard import CostGuard
 from app.services.embeddings import EmbeddingService
@@ -145,6 +146,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     agent = create_agent(
         settings, app.state.session_factory, retrieval, vectors, llm, tracer, web_client
     )
+    # The same Redis client again. None: every question is answered by the model.
+    answer_cache = (
+        AnswerCache(
+            app.state.redis,
+            ttl_seconds=settings.answer_cache_ttl_seconds,
+            timeout=settings.answer_cache_timeout_seconds,
+        )
+        if settings.answer_cache_enabled
+        else None
+    )
     app.state.chat_service = ChatService(
         app.state.session_factory,
         retrieval,
@@ -153,6 +164,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         local_is_experimental=not settings.local_model_enabled,
         agent=agent,
         web_search=web_client is not None,
+        cache=answer_cache,
     )
     try:
         yield

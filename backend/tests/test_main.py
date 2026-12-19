@@ -12,6 +12,7 @@ from app.llm.tracing import LLMTracer
 from app.main import create_app
 from app.models import UserRole
 from app.services.agent.tools import Tool, Toolbox
+from app.services.answer_cache import AnswerCache
 from app.services.chat import ChatService
 
 
@@ -53,6 +54,23 @@ async def test_startup_creates_the_chat_service_and_shutdown_works() -> None:
 
     async with app.router.lifespan_context(app):
         assert isinstance(app.state.chat_service, ChatService)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_chat_service_gets_the_answer_cache_only_if_it_is_switched_on(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    settings = Settings(_env_file=None, answer_cache_enabled=enabled, answer_cache_ttl_seconds=90)
+    monkeypatch.setattr("app.main.get_settings", lambda: settings)
+    app = create_app()
+
+    async with app.router.lifespan_context(app):
+        cache = app.state.chat_service._cache
+
+    assert (cache is not None) is enabled
+    if cache is not None:
+        assert isinstance(cache, AnswerCache)
+        assert cache._ttl_seconds == 90
 
 
 @pytest.mark.parametrize(

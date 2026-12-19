@@ -166,6 +166,12 @@ Phase 9 — Production hardening (feat/hardening)
 
 Phase 10 — Ship (feat/ship)
 
+10.0 Before the public deployment: let users delete their own documents (the row,
+
+&#x20;    the file, the vectors). No route does this today, so a user who has reached
+
+&#x20;    the limit of 50 documents (Phase 9.1c) cannot add files any more.
+
 10.1 Production Dockerfiles (multi-stage, non-root), compose for prod.
 
 10.2 GitHub Actions: backend (ruff, mypy, pytest + coverage), frontend (lint,

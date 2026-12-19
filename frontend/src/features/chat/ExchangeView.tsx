@@ -50,6 +50,14 @@ function Metrics({ result }: { result: NonNullable<Exchange['result']> }) {
         <>
           <span title="Time until the answer was complete">{formatSeconds(metrics.latencyMs)}</span>
           <span aria-hidden="true">·</span>
+          {metrics.cached && (
+            <>
+              <span title="You asked this before about the same documents. This is the saved answer, and no model was asked.">
+                Cached
+              </span>
+              <span aria-hidden="true">·</span>
+            </>
+          )}
           {metrics.costUsd === null ? (
             <span>Cost not available</span>
           ) : (

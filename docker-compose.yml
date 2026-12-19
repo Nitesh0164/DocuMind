@@ -16,6 +16,9 @@ x-backend: &backend
     API_DOCS_ENABLED: ${API_DOCS_ENABLED:-true}
     # How often one client may call the API. The single limits are in .env.example.
     RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+    # Give a saved answer again for the same question about the same documents.
+    ANSWER_CACHE_ENABLED: ${ANSWER_CACHE_ENABLED:-true}
+    ANSWER_CACHE_TTL_SECONDS: ${ANSWER_CACHE_TTL_SECONDS:-3600}
     # No default on purpose. Compose stops with this message if it is missing.
     JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env. See .env.example}
     ACCESS_TOKEN_MINUTES: ${ACCESS_TOKEN_MINUTES:-15}
