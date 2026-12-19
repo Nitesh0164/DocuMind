@@ -108,6 +108,7 @@ async def test_passages_without_room_are_left_out_whole_and_the_model_is_told() 
     result = read(outcome)
     assert [entry["text"] for entry in result["passages"]] == [passages[0].text, passages[1].text]
     assert result["left_out"] == 3
+    assert run.not_read == 3  # a report of this run will say so
     assert "3 more passages were found" in result["note"]
     assert size_of(outcome.content) <= 1500
     assert outcome.note == (
@@ -295,6 +296,7 @@ async def test_long_document_is_read_from_its_beginning_and_everybody_is_told() 
     assert (result["parts_read"], result["parts_in_document"]) == (5, 30)
     assert "Only the first 5 of 30 parts" in result["note"]
     assert outcome.note == "Summarized the beginning of handbook.pdf: 5 of 30 parts were read."
+    assert run.not_read == 25
 
 
 @pytest.mark.parametrize("alias", ["D2", "D999"])

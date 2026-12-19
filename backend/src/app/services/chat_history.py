@@ -20,7 +20,10 @@ from app.schemas.chat import (
     ChatSessionResponse,
     MessageResponse,
 )
+from app.services.agent.report_tool import GenerateReport
 from app.services.chat import ChatNotFoundError
+
+REPORT_TOOL = GenerateReport.name
 
 
 class InvalidCursorError(AppError):
@@ -50,6 +53,14 @@ def decode_cursor(cursor: str) -> tuple[datetime, UUID]:
         raise InvalidCursorError from None
 
 
+def is_report(message: Message) -> bool:
+    """A report is an answer whose report step has worked. That step ends the run, so
+    the saved content is what it wrote. No column of its own is needed for this."""
+    return any(
+        step.get("tool") == REPORT_TOOL and step.get("ok") is True for step in message.steps or []
+    )
+
+
 def to_response(message: Message) -> MessageResponse:
     return MessageResponse(
         id=message.id,
@@ -60,6 +71,7 @@ def to_response(message: Message) -> MessageResponse:
         refused=message.role is MessageRole.ASSISTANT and not message.sources,
         model=message.model,
         steps=message.steps,
+        report=is_report(message),
         created_at=message.created_at,
     )
 

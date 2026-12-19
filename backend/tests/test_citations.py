@@ -7,7 +7,7 @@ import pytest
 
 from app.llm.prompts import ANSWER, get_prompt
 from app.services.chat import MAX_PASSAGES_BYTES, build_messages, limit_size
-from app.services.citations import CitationFilter
+from app.services.citations import CitationFilter, split_citations
 from app.services.retrieval import Passage
 from tests.conftest import ReadLogs
 
@@ -85,3 +85,19 @@ def test_passages_that_do_not_fit_are_left_out() -> None:
 
     assert limit_size([normal, normal]) == [normal, normal]
     assert limit_size([normal, huge, normal]) == [normal]
+
+
+@pytest.mark.parametrize(
+    ("text", "sources", "rest", "valid"),
+    [
+        ("Three months [1].", 2, "Three months .", [1]),
+        ("A [2][1] and [1, 2] again [2].", 2, "A  and  again .", [2, 1]),  # once, in order
+        ("A [3] b [0] c [999].", 2, "A  b  c .", []),  # taken out, but not valid
+        ("No number, and [x] is none.", 5, "No number, and [x] is none.", []),
+        ("[1]", 0, "", []),  # nothing is valid if there are no sources
+    ],
+)
+def test_citations_can_be_taken_out_of_a_text(
+    text: str, sources: int, rest: str, valid: list[int]
+) -> None:
+    assert split_citations(text, sources) == (rest, valid)

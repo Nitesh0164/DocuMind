@@ -122,4 +122,8 @@ class AgentRun:
     budget: RunBudget
     sources: Sources = field(default_factory=Sources)
     tool_runs: dict[str, int] = field(default_factory=dict)  # how often each tool has run
+    # What a report must admit. Passages, web results and parts of a document that were
+    # found but not read, because there was no room for them.
+    not_read: int = 0
+    failed_steps: int = 0  # calls of a tool that did not work
     calls_made: set[tuple[str, str]] = field(default_factory=set)  # tool and arguments

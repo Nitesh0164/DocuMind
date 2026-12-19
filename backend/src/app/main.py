@@ -22,6 +22,7 @@ from app.llm.openai_embeddings import EMBEDDING_MODEL, OpenAIEmbeddings
 from app.llm.openai_provider import OpenAIProvider, create_openai_client
 from app.llm.tracing import LLMTracer, create_langfuse_client
 from app.services.agent.document_tools import SearchDocuments, SummarizeDocument
+from app.services.agent.report_tool import GenerateReport
 from app.services.agent.service import AgentService
 from app.services.agent.tools import Tool, Toolbox
 from app.services.agent.web_tool import SearchWeb
@@ -60,6 +61,7 @@ def create_agent(
     tools: list[Tool[Any]] = [
         SearchDocuments(retrieval),
         SummarizeDocument(vectors, MediaTexts(session_factory), llm),
+        GenerateReport(),
     ]
     if web_client is not None and settings.tavily_api_key is not None:
         searches = WebSearchService(

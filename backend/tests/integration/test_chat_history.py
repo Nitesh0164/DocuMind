@@ -121,8 +121,10 @@ async def test_conversations_and_messages(
         "refused",
         "model",
         "steps",
+        "report",
         "created_at",
     }
+    assert (question["report"], answer["report"]) == (False, False)
     assert (question["steps"], answer["steps"]) == (None, None)  # written without the agent
     assert (question["model"], answer["model"]) == (None, "gpt-6-luna")  # who wrote the answer
     assert (question["role"], question["content"], question["refused"]) == ("user", "user 0", False)
@@ -364,3 +366,40 @@ async def test_sources_from_before_the_agent_are_passages(
 
     assert page.json()["messages"][1]["sources"] == [old | {"kind": "passage"}]
     assert page.json()["messages"][1]["steps"] is None
+
+
+@pytest.mark.parametrize(
+    ("steps", "report"),
+    [
+        ([{"number": 1, "tool": "generate_report", "ok": True, "note": "x", "sources": [1]}], True),
+        # A report that was refused wrote nothing: the content is a normal answer then.
+        (
+            [{"number": 1, "tool": "generate_report", "ok": False, "note": "x", "sources": []}],
+            False,
+        ),
+        (
+            [{"number": 1, "tool": "search_documents", "ok": True, "note": "x", "sources": [1]}],
+            False,
+        ),
+        ([], False),
+        (None, False),
+    ],
+)
+async def test_message_is_a_report_only_if_its_report_step_worked(
+    client: AsyncClient,
+    alice: Headers,
+    chats: Chats,
+    steps: list[dict[str, Any]] | None,
+    report: bool,
+) -> None:
+    chat = await chats.add(alice, "About cats")
+    async with chats.sessions() as session:
+        await session.execute(
+            update(Message).where(Message.role == "assistant").values(steps=steps)
+        )
+        await session.commit()
+
+    page = await client.get(f"{URL}/{chat.id}", headers=alice)
+
+    question, answer = page.json()["messages"]
+    assert (question["report"], answer["report"]) == (False, report)

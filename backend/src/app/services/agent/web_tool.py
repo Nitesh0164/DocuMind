@@ -125,6 +125,7 @@ class SearchWeb(Tool[WebSearchArguments]):
 
         shown = results[: number_that_fit(results, room, make_entry, wrap)]
         left_out = len(results) - len(shown)
+        run.not_read += left_out
         if not shown:
             raise ToolFailedError(
                 "Results were found, but there is no room left to read them. Answer with"

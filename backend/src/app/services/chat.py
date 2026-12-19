@@ -416,6 +416,7 @@ class ChatService:
         logger.info(
             "question_answered",
             agent=True,
+            report=result.report,
             refused=result.refused,
             sources=len(sources),
             steps=len(steps),
@@ -433,6 +434,7 @@ class ChatService:
             cost_usd=cost,
             cost_is_estimate=is_estimate,
             model=result.model,
+            report=result.report,
         )
 
     async def _read_cost(self, user_id: UUID, execution_id: str) -> tuple[Decimal | None, bool]:

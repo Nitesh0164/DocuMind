@@ -102,6 +102,7 @@ class SearchDocuments(Tool[SearchArguments]):
 
         shown = passages[: number_that_fit(passages, room, make_entry, wrap)]
         left_out = len(passages) - len(shown)
+        run.not_read += left_out  # a report says so
         if not shown:
             raise ToolFailedError(
                 f"{left_out} passages were found, but there is no room left to read them."
@@ -185,6 +186,7 @@ class SummarizeDocument(Tool[SummarizeArguments]):
                 note="The summary was too long for the room that was left, and was not read.",
             )
         number = run.sources.add_summary(document)
+        run.not_read += total - len(parts)
         return ToolOutcome(to_json(result | {"source": number}), True, note, (number,))
 
     async def _read(self, run: AgentRun, document: DocumentRef) -> tuple[list[ChunkText], int]:

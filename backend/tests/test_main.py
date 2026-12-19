@@ -123,7 +123,7 @@ async def test_agent_can_be_switched_on_without_the_web(monkeypatch: pytest.Monk
     offered, tools = await read_agent(monkeypatch, Settings(_env_file=None, agent_enabled=True))
 
     assert offered == {"available": True, "web_search": False, "model": "gpt-6-luna"}
-    assert tools == ["search_documents", "summarize_document"]
+    assert tools == ["search_documents", "summarize_document", "generate_report"]
 
 
 async def test_web_search_needs_its_own_switch_and_a_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -138,7 +138,7 @@ async def test_web_search_needs_its_own_switch_and_a_key(monkeypatch: pytest.Mon
     )
 
     assert offered == {"available": True, "web_search": True, "model": "gpt-6-luna"}
-    assert tools == ["search_documents", "summarize_document", "web_search"]
+    assert tools == ["search_documents", "summarize_document", "generate_report", "web_search"]
 
 
 async def test_agent_always_asks_the_default_model_even_if_the_local_one_is_on(

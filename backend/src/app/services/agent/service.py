@@ -3,8 +3,9 @@
 1. Check that the day has money for a run, and list the documents of the user.
 2. Ask the model, and offer it the tools. It answers, or it asks for one tool.
 3. Check the call, run the tool, and give the result back to the model. Go to 2.
-4. If a limit is near, ask one last time without tools. Then the model must answer.
-5. Let only cited text of the answer through.
+4. If a limit is near, ask one last time. Then only tools that end the run are offered,
+   such as the report, so the model must answer or write the report.
+5. Let only cited text of the answer through. A report has checked its citations itself.
 
 The limits of a run are in limits.py. Each is checked before the work that could break it,
 never after. A model call that was cancelled or took too long is never sent again: its
@@ -26,7 +27,7 @@ from structlog.contextvars import bound_contextvars
 
 from app.core.exceptions import AppError
 from app.core.logging import get_logger
-from app.llm.base import ChatMessage, LLMResult, ToolSpec
+from app.llm.base import ChatMessage, LLMResult, ToolCall, ToolSpec
 from app.llm.pricing import highest_usage
 from app.llm.prompts import AGENT, get_prompt
 from app.repositories.document import DocumentRepository
@@ -40,7 +41,7 @@ from app.services.agent.limits import (
     RUN_SECONDS,
 )
 from app.services.agent.run import AgentRun, DocumentRef, Source
-from app.services.agent.tools import MIN_ROOM_BYTES, Toolbox
+from app.services.agent.tools import MIN_ROOM_BYTES, FinalAnswer, Toolbox, ToolOutcome
 from app.services.citations import CitationFilter
 from app.services.cost_guard import TooExpensiveError, seconds_until_tomorrow
 from app.services.llm import LLMService, milliseconds_since
@@ -101,12 +102,13 @@ class AgentStep:
 class AgentAnswer:
     """The end of a run."""
 
-    text: str = field(repr=False)  # only cited text. Empty if `refused`
+    text: str = field(repr=False)  # only cited text. Empty if `refused`. Markdown if `report`
     refused: bool  # nothing was cited, so there is no answer
     sources: tuple[Source, ...]  # the cited ones, in the order of the answer
     steps: tuple[AgentStep, ...]
     model: str
     model_calls: int
+    report: bool = False  # the answer is a report that the report tool has written
 
 
 def context_bytes(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec] = ()) -> int:
@@ -223,15 +225,19 @@ class AgentService:
         by_alias = {document.alias: document for document in documents}
         run = AgentRun(user_id, question, by_alias, web_search_allowed=web_search, budget=budget)
         specs = self._toolbox.specs(run)
+        # The tools that end the run. The last call offers them too, so their descriptions
+        # are counted wherever the room for that call is measured.
+        ending = self._toolbox.specs(run, ending_only=True)
         messages = build_messages(question, documents, more_documents)
-        if context_bytes(messages) > MAX_CONTEXT_BYTES:
-            logger.error("agent_question_too_large", size=context_bytes(messages))
+        if context_bytes(messages, ending) > MAX_CONTEXT_BYTES:
+            logger.error("agent_question_too_large", size=context_bytes(messages, ending))
             raise AgentLimitError
 
         steps: list[AgentStep] = []
         text: str | None = None
+        final: FinalAnswer | None = None  # the answer of a tool that ends the run
         gave_up = False  # a step took too long
-        while self._may_use_tools(run, messages, specs, tools_until - clock()):
+        while self._may_use_tools(run, messages, specs, ending, tools_until - clock()):
             with bound_contextvars(execution_id=execution_id):
                 try:
                     async with asyncio.timeout_at(tools_until):
@@ -248,37 +254,62 @@ class AgentService:
             call = result.tool_calls[0]  # we allow one per step. Any other is dropped
             asked = ChatMessage("assistant", "", tool_calls=(call,))
             empty_result = ChatMessage("tool", "", tool_call_id=call.id)
-            # The room is what the answer call can still take. That call sends no tool
-            # descriptions, so they are not counted here. A result that uses this room up
-            # ends the steps: _may_use_tools() then sees that the tools no longer fit.
-            room = MAX_CONTEXT_BYTES - context_bytes([*messages, asked, empty_result])
+            # The room is what the answer call can still take. That call sends only the
+            # descriptions of the tools that end the run, so only those are counted here.
+            # A result that uses this room up ends the steps: _may_use_tools() then sees
+            # that all the tools no longer fit.
+            room = MAX_CONTEXT_BYTES - context_bytes([*messages, asked, empty_result], ending)
             seconds = tools_until - clock()
-            if room < MIN_ROOM_BYTES or seconds < self._min_work_seconds:
+            ends_run = self._toolbox.ends_run(call)
+            # A tool that ends the run gives nothing back and waits for nothing, so it
+            # needs neither room nor time.
+            if not ends_run and (room < MIN_ROOM_BYTES or seconds < self._min_work_seconds):
                 # The call is not kept either: it can be large, and it has no result.
                 logger.warning("agent_tool_skipped", room=room, seconds=round(seconds, 1))
                 break
             with bound_contextvars(execution_id=execution_id):
-                outcome = await self._toolbox.run(call, run, room, seconds=seconds)
-            messages += [asked, ChatMessage("tool", outcome.content, tool_call_id=call.id)]
-            step = AgentStep(
-                number=len(steps) + 1,
-                tool=self._toolbox.name_of(call),
-                ok=outcome.ok,
-                note=outcome.note,
-                sources=outcome.sources,
-            )
+                outcome = await self._toolbox.run(
+                    call, run, room, seconds=None if ends_run else seconds
+                )
+            step = self._step(len(steps) + 1, call, outcome)
             steps.append(step)
             yield step
+            if outcome.final is not None:
+                final = outcome.final  # the run ends here. Nothing goes back to the model
+                break
+            told = ChatMessage("tool", outcome.content, tool_call_id=call.id)
+            if context_bytes([*messages, asked, told], ending) > MAX_CONTEXT_BYTES:
+                # Only after a tool that ends the run was refused while the context was
+                # full. Its message does not fit, so the model is asked to answer.
+                logger.warning("agent_result_not_kept", room=room)
+                break
+            messages += [asked, told]
 
-        if text is None:
+        if text is None and final is None:
             if gave_up and len(run.sources) == 0:
                 raise AgentTimeoutError  # there is nothing to answer from
             with bound_contextvars(execution_id=execution_id):
-                text = await self._ask_for_answer(run, messages, deadline)
+                result = await self._ask_for_answer(run, messages, ending, deadline)
+            text = result.text
+            # The model may only have chosen a tool that ends the run. Any other call is
+            # not carried out: this was the last model call, so nobody could read a result.
+            if result.tool_calls and self._toolbox.ends_run(result.tool_calls[0]):
+                with bound_contextvars(execution_id=execution_id):
+                    outcome = await self._toolbox.run(result.tool_calls[0], run, MAX_CONTEXT_BYTES)
+                step = self._step(len(steps) + 1, result.tool_calls[0], outcome)
+                steps.append(step)
+                yield step
+                final = outcome.final
+            elif result.tool_calls:
+                logger.warning("agent_last_call_asked_for_a_tool")
 
-        citations = CitationFilter(len(run.sources))
-        shown = (citations.feed(text) + citations.finish()).strip()
-        cited = tuple(run.sources.all()[number - 1] for number in citations.cited)
+        if final is not None:
+            shown, numbers = final.text, list(final.cited)
+        else:
+            citations = CitationFilter(len(run.sources))
+            shown = (citations.feed(text or "") + citations.finish()).strip()
+            numbers = citations.cited
+        cited = tuple(run.sources.all()[number - 1] for number in numbers)
         answer = AgentAnswer(
             text=shown if cited else "",
             refused=not cited,
@@ -286,6 +317,7 @@ class AgentService:
             steps=tuple(steps),
             model=self._llm.model,
             model_calls=budget.model_calls,
+            report=final is not None and bool(cited),
         )
         # Never the question, the answer or a note: they can quote private documents.
         logger.info(
@@ -296,26 +328,37 @@ class AgentService:
             sources_shown=len(run.sources),
             sources_cited=len(cited),
             refused=answer.refused,
+            report=answer.report,
             context_bytes=context_bytes(messages),
             duration_ms=milliseconds_since(started_at),
         )
         yield answer
+
+    def _step(self, number: int, call: ToolCall, outcome: ToolOutcome) -> AgentStep:
+        return AgentStep(
+            number=number,
+            tool=self._toolbox.name_of(call),
+            ok=outcome.ok,
+            note=outcome.note,
+            sources=outcome.sources,
+        )
 
     def _may_use_tools(
         self,
         run: AgentRun,
         messages: Sequence[ChatMessage],
         specs: Sequence[ToolSpec],
+        ending: Sequence[ToolSpec],
         seconds: float,
     ) -> bool:
-        """Is one more step with tools possible? Money is checked later, in _ask()."""
+        """Is one more step with all tools possible? Money is checked later, in _ask()."""
         return (
             bool(specs)
             and run.budget.model_calls_left > 1  # the last one is for the answer
             and seconds >= self._min_work_seconds
             and context_bytes(messages, specs) <= MAX_CONTEXT_BYTES
             # A step is only worth it if the result of a tool can still fit afterwards.
-            and context_bytes(messages) + _CALL_BYTES + MIN_ROOM_BYTES <= MAX_CONTEXT_BYTES
+            and context_bytes(messages, ending) + _CALL_BYTES + MIN_ROOM_BYTES <= MAX_CONTEXT_BYTES
         )
 
     async def _ask(
@@ -340,11 +383,16 @@ class AgentService:
         )
 
     async def _ask_for_answer(
-        self, run: AgentRun, messages: Sequence[ChatMessage], deadline: float
-    ) -> str:
-        """The last call. Without tools, so the model can only answer."""
-        check_context(messages)
-        estimate = self._llm.estimate(messages, ANSWER_TOKENS, max_attempts=MAX_ATTEMPTS)
+        self,
+        run: AgentRun,
+        messages: Sequence[ChatMessage],
+        ending: Sequence[ToolSpec],
+        deadline: float,
+    ) -> LLMResult:
+        """The last call. It offers only tools that end the run, so whatever the model
+        does, the run ends: it answers, or it hands in a report."""
+        check_context(messages, ending)
+        estimate = self._llm.estimate(messages, ANSWER_TOKENS, ending, max_attempts=MAX_ATTEMPTS)
         try:
             await run.budget.take_model_call(estimate.reserved, is_answer=True)
         except RunLimitError as error:
@@ -359,12 +407,13 @@ class AgentService:
                     user_id=run.user_id,
                     prompt=get_prompt(AGENT),
                     max_output_tokens=ANSWER_TOKENS,
+                    tools=ending,
                     max_attempts=MAX_ATTEMPTS,
                 )
         except TimeoutError:
             logger.warning("agent_answer_timed_out")
             raise AgentTimeoutError from None
-        return result.text
+        return result
 
     # --- What needs the database. Tests replace these three.
 

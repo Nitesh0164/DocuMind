@@ -70,6 +70,17 @@ class ToolFailedError(ToolProblemError):
 
 
 @dataclass(frozen=True)
+class FinalAnswer:
+    """An answer that a tool has made, such as a report. Then the run ends with it.
+
+    The tool has checked the citations itself, so the text is shown as it is.
+    """
+
+    text: str = field(repr=False)
+    cited: tuple[int, ...]  # the numbers of the sources in it. Never empty
+
+
+@dataclass(frozen=True)
 class ToolOutcome:
     content: str = field(repr=False)  # JSON for the model. Can quote private documents
     ok: bool
@@ -77,6 +88,7 @@ class ToolOutcome:
     # the arguments of the model. It can hold a count or the name of the user's own file.
     note: str = field(repr=False)
     sources: tuple[int, ...] = ()  # the numbers of the sources that this step has shown
+    final: FinalAnswer | None = None  # only from a tool that ends the run
 
 
 class Tool(Generic[A]):
@@ -87,6 +99,9 @@ class Tool(Generic[A]):
     arguments: type[A]
     max_per_run: ClassVar[int]
     timeout_seconds: ClassVar[float] = TOOL_TIMEOUT_SECONDS
+    # True: if the tool works, its outcome is the answer of the run, and nothing is given
+    # back to the model. So it needs no room, and it can be offered with the last call.
+    ends_run: ClassVar[bool] = False
 
     def spec(self) -> ToolSpec:
         """What the model is told. The JSON Schema comes from the same class that checks
@@ -177,9 +192,20 @@ class Toolbox:
         """The name for logs and for the user. A name that the model made up is not shown."""
         return call.name if call.name in self._tools else UNKNOWN_TOOL
 
-    def specs(self, run: AgentRun) -> list[ToolSpec]:
-        """The tools that the model is told about in this run."""
-        return [tool.spec() for tool in self._tools.values() if tool.available(run)]
+    def specs(self, run: AgentRun, *, ending_only: bool = False) -> list[ToolSpec]:
+        """The tools that the model is told about in this run.
+
+        `ending_only`: just those that end the run. They are offered with the last call too.
+        """
+        return [
+            tool.spec()
+            for tool in self._tools.values()
+            if tool.available(run) and (tool.ends_run or not ending_only)
+        ]
+
+    def ends_run(self, call: ToolCall) -> bool:
+        tool = self._tools.get(call.name)
+        return tool is not None and tool.ends_run
 
     async def run(
         self, call: ToolCall, run: AgentRun, room: int, *, seconds: float | None = None
@@ -199,7 +225,7 @@ class Toolbox:
             if trace:
                 trace.fail(type(error).__name__)
             raise
-        if size_of(outcome.content) > room:
+        if outcome.final is None and size_of(outcome.content) > room:
             # A mistake in the tool. Nothing is cut: the model is told that it got nothing.
             logger.error("agent_result_too_large", tool=name, room=room)
             outcome = _problem(
@@ -207,6 +233,8 @@ class Toolbox:
                 "The result was too large and was not read.",
             )
             reason = "size"
+        if not outcome.ok:
+            run.failed_steps += 1
         # Never the arguments or the result: both can quote private documents.
         if trace:
             trace.finish_tool(
@@ -256,7 +284,7 @@ class Toolbox:
                 f"This tool can be used {tool.max_per_run} times per question, and that is"
                 " used up.",
             ), "tool_limit"
-        if room < MIN_ROOM_BYTES:
+        if room < MIN_ROOM_BYTES and not tool.ends_run:
             return _problem(
                 "There is no room left for a result. Answer with what you have.",
                 "There was no room left to read more.",

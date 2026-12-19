@@ -434,6 +434,7 @@ async def test_steps_of_the_agent_arrive_as_events(
     assert text == ("text", {"text": "Cats sleep [1][2][3]."})
     assert done[0] == "done"
     assert done[1]["cost_usd"] == "0.0021"
+    assert done[1]["report"] is False
     assert done[1]["sources"] == [
         {
             "kind": "passage",
@@ -580,3 +581,17 @@ async def test_leaving_stops_the_agent(app: FastAPI, service: FakeService) -> No
     assert [message["type"] for message in sent] == ["http.response.start", "http.response.body"]
     assert b"event: step" in sent[1]["body"]
     assert service.closed
+
+
+async def test_done_says_if_the_answer_is_a_report(
+    client: AsyncClient, service: FakeService
+) -> None:
+    report = "# Report\n\n## Findings\n\n- Cats sleep. [1]\n"
+    service.steps = [ChatText(text=report), AGENT_DONE.model_copy(update={"report": True})]
+
+    response = await client.post(URL, json={"question": "A report, please", "agent": True})
+
+    text, done = events(response)
+    assert text == ("text", {"text": report})  # as text in JSON, never as a page
+    assert done[1]["report"] is True
+    assert response.headers["content-type"] == "text/event-stream; charset=utf-8"

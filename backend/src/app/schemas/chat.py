@@ -151,6 +151,8 @@ class AgentDone(BaseModel):
     # true if OpenAI did not tell us every part of it, for example after a step was given up
     cost_is_estimate: bool = False
     model: str | None = None
+    # true: the answer is a report in Markdown, written by the server from checked findings
+    report: bool = False
 
 
 class ChatModel(BaseModel):
@@ -198,6 +200,9 @@ class MessageResponse(BaseModel):
     model: str | None = None  # of an answer, if a model was asked
     # The tools that the agent used. None if the agent did not write this message.
     steps: list[ChatStep] | None = None
+    # true: `content` is a report in Markdown. Its text holds no link, image or HTML that
+    # the model wrote, so it can be shown as Markdown and saved as a .md file.
+    report: bool = False
     created_at: datetime
 
 

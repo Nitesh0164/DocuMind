@@ -30,6 +30,7 @@ from app.models import (
 )
 from app.schemas.chat import AgentDone, ChatDone, ChatSource, ChatStep, ChatText, WebSource
 from app.services.agent.document_tools import SearchDocuments
+from app.services.agent.report_tool import GenerateReport
 from app.services.agent.service import AgentService
 from app.services.agent.tools import Tool, Toolbox
 from app.services.agent.web_tool import SearchWeb
@@ -72,12 +73,16 @@ class Setup:
         self.retrieval = FakeRetrieval(CATS)
         self.web = FakeWebSearches(WebResult("Cats", "https://example.org/cats", "Cats sleep."))
 
-    def service(self, openai: FakeOpenAI, *, web: bool = False) -> ChatService:
+    def service(
+        self, openai: FakeOpenAI, *, web: bool = False, report: bool = False
+    ) -> ChatService:
         tracer = LLMTracer(None, capture_content=False)
         llm = LLMService(openai.provider(), tracer, CostGuard(self.sessions, Decimal(1)))
         tools: list[Tool[Any]] = [SearchDocuments(self.retrieval)]
         if web:
             tools.append(SearchWeb(self.web))
+        if report:
+            tools.append(GenerateReport())
         agent = AgentService(self.sessions, llm, Toolbox(tools), max_cost=Decimal("0.01"))
         return ChatService(self.sessions, self.retrieval, llm, agent=agent, web_search=web)
 
@@ -385,3 +390,94 @@ async def test_agent_through_the_api_with_a_login(
     assert info.json() == {"available": True, "web_search": False, "model": "gpt-6-luna"}
     assert len(openai.requests) == 2
     assert len(await setup.messages()) == 2
+
+
+# --- Reports (step 8.1e)
+
+
+def reports(*findings: str) -> httpx2.Response:
+    return tool_call_answer(("generate_report", json.dumps({"findings": list(findings)})))
+
+
+async def test_report_is_saved_as_the_answer_and_marked_in_the_history(
+    setup: Setup, user: UUID
+) -> None:
+    openai = FakeOpenAI(searches(), reports("Cats sleep 15 hours [1]."), says("never sent"))
+
+    steps, text, done = await ask(setup.service(openai, report=True), user)
+
+    assert [(step.tool, step.ok) for step in steps] == [
+        ("search_documents", True),
+        ("generate_report", True),
+    ]
+    assert (done.report, done.refused, done.model) == (True, False, "gpt-6-luna")
+    assert text.startswith(f"# Report\n\n**Question:** {QUESTION}\n\n## Findings\n\n")
+    assert "- Cats sleep 15 hours. [1]" in text
+    assert f"- [1] {CATS.filename}, page 4" in text
+    assert [source.number for source in done.sources] == [1]
+    assert len(openai.requests) == 2  # writing the report was no model call of its own
+
+    _, saved = await setup.messages()
+    assert saved.content == text
+    assert [step["tool"] for step in saved.steps or []] == ["search_documents", "generate_report"]
+    history = await ChatHistoryService(setup.sessions).get_session(user, done.session_id, 10, None)
+    assert [message.report for message in history.messages] == [False, True]
+    assert history.messages[1].content == text
+    # Both model calls, and nothing else, were paid for this answer.
+    assert done.cost_usd == 2 * COST_OF_A_CALL
+    assert [row.operation for row in await setup.usage()] == ["agent", "agent"]
+
+
+async def test_report_cites_only_what_the_user_who_asks_has_read_in_this_run(
+    setup: Setup, user: UUID
+) -> None:
+    other = await setup.add_user("b@example.com")
+    first = FakeOpenAI(searches(), reports("Cats sleep 15 hours [1]."))
+    await ask(setup.service(first, report=True), other)
+    # The second user reads nothing, and names the number that the first user's run had.
+    setup.retrieval.passages = []
+    second = FakeOpenAI(searches(), reports("Cats sleep 15 hours [1]."), says("NO_ANSWER"))
+
+    steps, text, done = await ask(setup.service(second, report=True), user)
+
+    assert [(step.tool, step.ok) for step in steps] == [
+        ("search_documents", True),
+        ("generate_report", False),
+    ]
+    assert (text, done.report, done.refused, done.sources) == (REFUSAL, False, True, [])
+    assert CATS.filename not in json.dumps(second.requests)
+    assert {message.session_id for message in await setup.messages()} == {
+        chat.id for chat in await setup.chats()
+    }
+
+
+async def test_report_through_the_api_is_text_in_an_event_and_the_history_marks_it(
+    engine: AsyncEngine, sessions: Sessions, setup: Setup
+) -> None:
+    hostile = reports("Cats <script>alert(1)</script> ![x](https://evil.example/p) sleep [1].")
+    openai = FakeOpenAI(searches(), hostile)
+    api = create_app()
+    api.state.engine, api.state.session_factory = engine, sessions
+    api.dependency_overrides[get_chat_service] = lambda: setup.service(openai, report=True)
+    async with AsyncClient(transport=ASGITransport(app=api), base_url="http://test") as client:
+        alice = await login(client, "alice@example.com")
+        bob = await login(client, "bob@example.com")
+        body = {"question": QUESTION, "agent": True}
+
+        asked = await client.post("/api/v1/chat", json=body, headers=alice)
+        done = json.loads(asked.text.rsplit("data: ", 1)[1])
+        chat_url = f"/api/v1/chat/sessions/{done['session_id']}"
+        mine = await client.get(chat_url, headers=alice)
+        theirs = await client.get(chat_url, headers=bob)
+
+    assert asked.headers["content-type"] == "text/event-stream; charset=utf-8"
+    assert done["report"] is True
+    answer = mine.json()["messages"][1]
+    assert answer["report"] is True
+    assert mine.headers["content-type"] == "application/json"
+    assert mine.headers["cache-control"] == "private, no-store"
+    # What was saved is already safe to show as Markdown.
+    assert "evil.example" not in answer["content"]
+    assert "<script>" not in answer["content"]
+    assert r"\<script\>" in answer["content"]
+    assert theirs.status_code == 404
