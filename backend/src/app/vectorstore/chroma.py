@@ -114,6 +114,14 @@ def _belongs_to(owner_id: UUID, document_id: UUID) -> list[Where]:
     return [{"owner_id": str(owner_id)}, {"doc_id": str(document_id)}]
 
 
+def _whole(value: object) -> int | None:
+    return value if isinstance(value, int) else None
+
+
+def _seconds(value: object) -> float | None:
+    return float(value) if isinstance(value, int | float) else None
+
+
 class ChromaStore:
     def __init__(self, url: HttpUrl, name: str) -> None:
         self._url = url
@@ -207,6 +215,38 @@ class ChromaStore:
             logger.warning("vectors_missing", expected=len(ids), found=len(vectors))
             raise VectorStoreError
         return vectors
+
+    async def load_texts(
+        self, owner_id: UUID, document_id: UUID, index_id: UUID, limit: int
+    ) -> tuple[list[ChunkText], int]:
+        """Return the first chunks of an index in the order of the document, and how many
+        chunks the index has in all.
+
+        The caller must take `index_id` from PostgreSQL, which knows the valid index.
+        """
+        index: list[Where] = [*_belongs_to(owner_id, document_id), {"index_id": str(index_id)}]
+        first: dict[
+            Literal["$gt", "$gte", "$lt", "$lte", "$ne", "$eq", "$and", "$or"],
+            str | int | float | bool,
+        ] = {"$lt": limit}
+        async with self._connected() as collection:
+            everything = await collection.get(where={"$and": index}, include=[])
+            found = await collection.get(
+                where={"$and": [*index, {"position": first}]}, include=["metadatas", "documents"]
+            )
+        chunks = [
+            ChunkText(
+                position=int(str(metadata["position"])),
+                page=_whole(metadata.get("page")),
+                text=text,
+                start_seconds=_seconds(metadata.get("start_seconds")),
+                end_seconds=_seconds(metadata.get("end_seconds")),
+            )
+            for text, metadata in zip(
+                found["documents"] or [], found["metadatas"] or [], strict=True
+            )
+        ]
+        return sorted(chunks, key=lambda chunk: chunk.position), len(everything["ids"])
 
     async def save(
         self, index: Index, chunks: Sequence[ChunkText], vectors: Sequence[Sequence[float]]

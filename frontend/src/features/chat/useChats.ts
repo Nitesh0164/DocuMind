@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import { getChat, listChats, listModels } from '@/api/chat'
+import { getAgentOffer, getChat, listChats, listModels } from '@/api/chat'
 
 export const CHATS_KEY = ['chats']
 export const chatKey = (chatId: string | null) => ['chat', chatId]
@@ -19,6 +19,21 @@ export function useChatModels() {
     queryKey: ['chat-models'],
     queryFn: ({ signal }) => listModels(signal),
     staleTime: Infinity,
+  })
+}
+
+export const AGENT_KEY = ['chat-agent']
+
+/**
+ * What the agent can do on this server. Until the answer arrives, and if it cannot be
+ * read, the agent is not offered: the normal chat needs none of it.
+ */
+export function useAgentOffer() {
+  return useQuery({
+    queryKey: AGENT_KEY,
+    queryFn: ({ signal }) => getAgentOffer(signal),
+    staleTime: Infinity,
+    retry: false, // it is an extra. Nobody waits for it
   })
 }
 

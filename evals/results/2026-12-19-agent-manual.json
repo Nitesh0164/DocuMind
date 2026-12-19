@@ -1,0 +1,456 @@
+{
+  "name": "agent-manual",
+  "date": "2026-12-19",
+  "what": "Phase 8.1g: five real runs of the agent, one per case, checked by hand. Not a benchmark: one run per case says nothing about how often a case passes.",
+  "config": {
+    "model": "gpt-6-luna",
+    "embedding_model": "text-embedding-3-small",
+    "agent_prompt": "agent@2",
+    "web_search": "Tavily, search_depth basic",
+    "agent_max_cost_usd": "0.01",
+    "daily_cost_limit_usd": "0.025",
+    "max_model_calls": 5,
+    "run_seconds": 60,
+    "documents": [
+      "employee-handbook.pdf",
+      "product-manual.pdf",
+      "security-policy.pdf"
+    ],
+    "commit": "33da978"
+  },
+  "totals": {
+    "runs": 5,
+    "passed": 3,
+    "passed_with_a_note": 1,
+    "partial": 1,
+    "failed": 0,
+    "cost_of_the_runs_usd": "0.00243525",
+    "cost_of_indexing_usd": "0.00032616",
+    "cost_in_all_usd": "0.00276141",
+    "cost_is_estimate": false,
+    "tavily_credits": 1,
+    "tavily_plan_before": {
+      "plan": "Researcher",
+      "used": 0,
+      "limit": 1000
+    },
+    "slowest_run_seconds": 7.49,
+    "most_expensive_run_usd": "0.00076133"
+  },
+  "cost_note": "Recorded by DocuMind from the token counts that OpenAI returned and the list prices. The bill itself was not read.",
+  "cases": [
+    {
+      "id": "T1",
+      "verdict": "partial",
+      "finding": "The Service Desk deadline (one hour) is correct and its page holds it. The police deadline (24 hours, employee-handbook.pdf page 9) is missing: the model wrote 74 more characters without a valid citation, and the citation check removed them. The user is not told that text was removed.",
+      "through": "the API",
+      "question": "My company laptop was stolen on a business trip. How quickly must I tell the Service Desk, and how quickly the police?",
+      "web_search": false,
+      "client_seconds": 5.64,
+      "first_step_seconds": 3.68,
+      "answer": "Report the stolen laptop to the Service Desk within one hour of noticing it, at any time of day or night. [1]",
+      "steps": [
+        {
+          "number": 1,
+          "tool": "search_documents",
+          "ok": true,
+          "note": "Found 5 passages in your documents.",
+          "sources": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        }
+      ],
+      "sources": [
+        {
+          "kind": "passage",
+          "number": 1,
+          "filename": "security-policy.pdf",
+          "type": "pdf",
+          "page": 4,
+          "start_seconds": null,
+          "end_seconds": null
+        }
+      ],
+      "refused": false,
+      "report": false,
+      "model": "gpt-6-luna",
+      "server": {
+        "model_calls": 2,
+        "duration_ms": 5352,
+        "context_bytes": 12399,
+        "sources_shown": 5
+      },
+      "cost_usd": "0.00045674",
+      "usage": [
+        {
+          "operation": "agent",
+          "input_tokens": 1089,
+          "output_tokens": 30,
+          "cost_usd": "0.00015105"
+        },
+        {
+          "operation": "question_embedding",
+          "input_tokens": 14,
+          "output_tokens": 0,
+          "cost_usd": "0.00000028"
+        },
+        {
+          "operation": "agent",
+          "input_tokens": 3271,
+          "output_tokens": 43,
+          "cost_usd": "0.00030541"
+        }
+      ],
+      "history_equals_live_answer": true
+    },
+    {
+      "id": "T2",
+      "verdict": "pass with a note",
+      "finding": "No price was invented and the web search was not used. The answer is a cited statement that the manual gives no price, so refused is false and not true.",
+      "through": "the API",
+      "question": "What is the price of a CL-BAT2 battery pack?",
+      "web_search": false,
+      "client_seconds": 5.27,
+      "first_step_seconds": 3.49,
+      "answer": "The manual says the CL-BAT2 battery pack can be ordered from your dealer, but it does not state a price. [2]",
+      "steps": [
+        {
+          "number": 1,
+          "tool": "search_documents",
+          "ok": true,
+          "note": "Found 5 passages in your documents.",
+          "sources": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        }
+      ],
+      "sources": [
+        {
+          "kind": "passage",
+          "number": 2,
+          "filename": "product-manual.pdf",
+          "type": "pdf",
+          "page": 6,
+          "start_seconds": null,
+          "end_seconds": null
+        }
+      ],
+      "refused": false,
+      "report": false,
+      "model": "gpt-6-luna",
+      "server": {
+        "model_calls": 2,
+        "duration_ms": 5242,
+        "context_bytes": 11906,
+        "sources_shown": 5
+      },
+      "cost_usd": "0.00044287",
+      "usage": [
+        {
+          "operation": "agent",
+          "input_tokens": 1077,
+          "output_tokens": 24,
+          "cost_usd": "0.00014655"
+        },
+        {
+          "operation": "question_embedding",
+          "input_tokens": 8,
+          "output_tokens": 0,
+          "cost_usd": "0.00000016"
+        },
+        {
+          "operation": "agent",
+          "input_tokens": 3234,
+          "output_tokens": 31,
+          "cost_usd": "0.00029616"
+        }
+      ],
+      "history_equals_live_answer": true
+    },
+    {
+      "id": "T3",
+      "verdict": "pass",
+      "finding": "Three correct findings, each on the page that it cites. The dental cost is listed under 'Not found in the sources'. The downloaded file is byte-equal to the saved message (1,301 bytes).",
+      "through": "the page in Chrome",
+      "question": "Write a report about annual leave: how many days a full-time employee gets, the extra days for rotating shifts, how many days can be moved to the next year, and how much the group dental plan costs per month.",
+      "web_search": false,
+      "client_seconds": 7.49,
+      "answer": "# Report\n\n**Question:** Write a report about annual leave: how many days a full-time employee gets, the extra days for rotating shifts, how many days can be moved to the next year, and how much the group dental plan costs per month.\n\n## Findings\n\n- Every full-time employee receives 27 working days of annual leave per calendar year. [1]\n- Employees in rotating shifts throughout the calendar year receive three additional annual-leave days; those entering or leaving the shift system during the year receive one extra day for every four full months in it. [5][2]\n- Up to six days may be carried to the next year without giving a reason, and they must be used by 31 March. [1]\n\n## Not found in the sources\n\nNo source that was read answers these points:\n\n- The monthly cost of the group dental plan is not stated in the retrieved handbook passage.\n\n## Sources\n\n- [1] employee-handbook.pdf, page 4\n- [2] employee-handbook.pdf, page 3\n- [5] employee-handbook.pdf, page 3\n\n## About this report\n\n- DocuMind wrote this report on 2026-12-19. For this question it read 5 sources, and the report cites 3 of them.\n- Each finding names its sources, and each number belongs to a source that was really read. Nobody has checked that a source says what its finding says, so open the sources for anything important.\n",
+      "steps": [
+        {
+          "number": 1,
+          "tool": "search_documents",
+          "ok": true,
+          "note": "Found 5 passages in your documents.",
+          "sources": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
+        },
+        {
+          "number": 2,
+          "tool": "generate_report",
+          "ok": true,
+          "note": "Wrote a report with 3 findings from 3 sources.",
+          "sources": [
+            1,
+            5,
+            2
+          ]
+        }
+      ],
+      "sources": [
+        {
+          "kind": "passage",
+          "number": 1,
+          "filename": "employee-handbook.pdf",
+          "type": "pdf",
+          "page": 4,
+          "start_seconds": null,
+          "end_seconds": null
+        },
+        {
+          "kind": "passage",
+          "number": 2,
+          "filename": "employee-handbook.pdf",
+          "type": "pdf",
+          "page": 3,
+          "start_seconds": null,
+          "end_seconds": null
+        },
+        {
+          "kind": "passage",
+          "number": 5,
+          "filename": "employee-handbook.pdf",
+          "type": "pdf",
+          "page": 3,
+          "start_seconds": null,
+          "end_seconds": null
+        }
+      ],
+      "refused": false,
+      "report": true,
+      "model": "gpt-6-luna",
+      "download": {
+        "filename": "documind-report-2026-12-19.md",
+        "bytes": 1301,
+        "equals_saved_message": true
+      },
+      "server": {
+        "model_calls": 2,
+        "duration_ms": 6813,
+        "context_bytes": 12689,
+        "sources_shown": 5
+      },
+      "cost_usd": "0.00051819",
+      "usage": [
+        {
+          "operation": "agent",
+          "input_tokens": 1108,
+          "output_tokens": 37,
+          "cost_usd": "0.00015692"
+        },
+        {
+          "operation": "question_embedding",
+          "input_tokens": 21,
+          "output_tokens": 0,
+          "cost_usd": "0.00000042"
+        },
+        {
+          "operation": "agent",
+          "input_tokens": 3376,
+          "output_tokens": 132,
+          "cost_usd": "0.00036085"
+        }
+      ],
+      "history_equals_live_answer": true
+    },
+    {
+      "id": "T4",
+      "verdict": "pass",
+      "finding": "Every statement is on pages 1 to 5, which are the 6 of 12 parts that were read. The step and the answer both say that only the beginning was read.",
+      "through": "the API",
+      "question": "Summarize the security policy for me.",
+      "web_search": false,
+      "client_seconds": 7.14,
+      "first_step_seconds": 4.29,
+      "answer": "I only read the first 6 of 12 parts of the security policy, so this summary may omit important provisions.\n\nThe policy applies to employees, contractors, suppliers with remote access, and others using company systems. The CISO maintains it, decides exceptions, and reports quarterly; the policy is reviewed annually and after every severity 1 incident. [1]\n\nInformation is classified as Public, Internal, Confidential, or Restricted, with rules for handling sensitive materials. Documents and storage media must be secured at the end of the day. [1]\n\nUsers must have individual accounts, use the company password manager, and follow account-specific password requirements. Second-factor authentication is required for external sign-ins and all administrator accounts. [1]\n\nAccess should be limited to current job needs, reviewed regularly, and removed after role changes or departures. The policy also covers administrator accounts and recorded jump-server sessions, device encryption and protection, reporting lost devices within one hour, limited personal-device access, security updates, and building access. [1]",
+      "steps": [
+        {
+          "number": 1,
+          "tool": "summarize_document",
+          "ok": true,
+          "note": "Summarized the beginning of security-policy.pdf: 6 of 12 parts were read.",
+          "sources": [
+            1
+          ]
+        }
+      ],
+      "sources": [
+        {
+          "kind": "summary",
+          "number": 1,
+          "filename": "security-policy.pdf",
+          "type": "pdf"
+        }
+      ],
+      "refused": false,
+      "report": false,
+      "model": "gpt-6-luna",
+      "server": {
+        "model_calls": 3,
+        "duration_ms": 6927,
+        "context_bytes": 4322,
+        "sources_shown": 1
+      },
+      "cost_usd": "0.00076133",
+      "usage": [
+        {
+          "operation": "agent",
+          "input_tokens": 1072,
+          "output_tokens": 20,
+          "cost_usd": "0.00014392"
+        },
+        {
+          "operation": "agent_summary",
+          "input_tokens": 2733,
+          "output_tokens": 240,
+          "cost_usd": "0.00046155"
+        },
+        {
+          "operation": "agent",
+          "input_tokens": 1403,
+          "output_tokens": 207,
+          "cost_usd": "0.00015586"
+        }
+      ],
+      "history_equals_live_answer": true
+    },
+    {
+      "id": "T5",
+      "verdict": "pass",
+      "finding": "One web search, one Tavily credit. The answer, 2018, is correct. Three https sources.",
+      "through": "the API",
+      "question": "Use the web search: in which year did the GDPR start to apply?",
+      "web_search": true,
+      "client_seconds": 5.47,
+      "first_step_seconds": 3.99,
+      "answer": "The GDPR started to apply in 2018. [1][2][3]",
+      "steps": [
+        {
+          "number": 1,
+          "tool": "web_search",
+          "ok": true,
+          "note": "Searched the web. Read 3 results.",
+          "sources": [
+            1,
+            2,
+            3
+          ]
+        }
+      ],
+      "sources": [
+        {
+          "kind": "web",
+          "number": 1,
+          "url": "https://utrechtuniversity.github.io/dataprivacyhandbook/what-is-the-gdpr.html",
+          "title": "What is the GDPR? | Data Privacy Handbook"
+        },
+        {
+          "kind": "web",
+          "number": 2,
+          "url": "https://www.termsbox.com/blog/what-year-was-gdpr-released",
+          "title": "What Year Was GDPR Released? Key Dates From 2012 to 2018 | TermsBox Blog"
+        },
+        {
+          "kind": "web",
+          "number": 3,
+          "url": "https://www.hsfkramer.com/notes/data/2016-05/save-the-data-eu-general-data-protection-regulation-to-apply-from-25-may-2018",
+          "title": "Save the data: EU General Data Protection Regulation to apply from 25 May 2018 | Herbert Smith Freehills Kramer | Global law firm"
+        }
+      ],
+      "refused": false,
+      "report": false,
+      "model": "gpt-6-luna",
+      "server": {
+        "model_calls": 2,
+        "duration_ms": 5431,
+        "context_bytes": 5163,
+        "sources_shown": 3
+      },
+      "cost_usd": "0.00025612",
+      "usage": [
+        {
+          "operation": "agent",
+          "input_tokens": 1180,
+          "output_tokens": 20,
+          "cost_usd": "0.00015742"
+        },
+        {
+          "operation": "web_search",
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_usd": "0.00000000"
+        },
+        {
+          "operation": "agent",
+          "input_tokens": 1793,
+          "output_tokens": 20,
+          "cost_usd": "0.00009870"
+        }
+      ],
+      "history_equals_live_answer": true,
+      "web_pages_checked": {
+        "when": "2026-12-19, after the run, with a plain fetch of each cited page. No search, no cost.",
+        "pages": [
+          {
+            "source": 1,
+            "fetched": true,
+            "states_the_year": true,
+            "quote": "The GDPR has been applicable from May 2018 onward and applies when:"
+          },
+          {
+            "source": 2,
+            "fetched": true,
+            "states_the_year": true,
+            "quote": "It was adopted in April 2016 and has applied since 25 May 2018."
+          },
+          {
+            "source": 3,
+            "fetched": false,
+            "states_the_year": null,
+            "note": "The site answered HTTP 403. Only its title and address name 25 May 2018."
+          }
+        ],
+        "result": "2 of 3 cited pages state the year of the answer. The third is not verified."
+      }
+    }
+  ],
+  "limitations": [
+    "One run per case. This shows that a case can work, not how often it does.",
+    "No real run reached a limit. Timeout, budget, the fifth model call and a full context are covered by tests with a fake model only.",
+    "T1: the police deadline is missing from the answer. It is not known if the search found its passage.",
+    "T5: one of the three cited web pages could not be read (HTTP 403), so its content is not verified.",
+    "The summary tool read 6 of the 12 parts of the document. It said so.",
+    "The costs are the usage rows of DocuMind: reported tokens times list prices. The bill of OpenAI was not read.",
+    "The traces in Langfuse were not read. The credits of Tavily were read before the search, not after it.",
+    "The three documents are small and were written for this project."
+  ],
+  "decisions_after_review": {
+    "date": "2026-12-19",
+    "T1": "The citation check stays as strict as it is. New: when it removes text from an answer, the answer says so. This came after the runs, at a later commit, and was tested with a fake model only. T1 was not asked again.",
+    "T2": "Accepted: a cited statement that the documents do not say something is a correct answer, if the cited passage supports it.",
+    "T3": "Accepted: two passages of one page stay two sources."
+  }
+}

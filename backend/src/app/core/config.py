@@ -31,6 +31,7 @@ AsyncPostgresUrl = Annotated[
 _EXAMPLE_JWT_SECRET = "change-me-to-a-long-random-string"  # noqa: S105
 
 _EXAMPLE_OPENAI_KEY = "sk-..."
+_EXAMPLE_TAVILY_KEY = "tvly-..."
 
 # The models we may use. Each one needs a price in app/llm/pricing.py, because the budget
 # is small and an unknown price would hide what we spend. Others are refused at startup.
@@ -107,6 +108,20 @@ class Settings(BaseSettings):
     # How many answers the local model may write at the same time.
     local_model_max_concurrent: Annotated[int, Field(ge=1, le=8)] = 1
 
+    # The agent (Phase 8): the model may use tools to answer. Off: the chat works as before.
+    agent_enabled: bool = False
+    # The most that one run of the agent may cost, in dollars. Money that is only reserved
+    # counts too. The daily limit above stays in force as well.
+    agent_max_cost_usd: Annotated[Decimal, Field(gt=0)] = Decimal("0.01")
+    # Web search for the agent. It sends words of the user's question to Tavily, another
+    # company. So it is off by default, and the user must also allow it for each question.
+    web_search_enabled: bool = False
+    tavily_api_key: SecretStr | None = None
+    tavily_url: HttpUrl = HttpUrl("https://api.tavily.com")
+    # Tavily gives 1,000 free searches per month. These two keep us far below that.
+    web_searches_per_user_per_day: Annotated[int, Field(ge=0, le=100)] = 5
+    web_searches_per_month: Annotated[int, Field(ge=0, le=1000)] = 300
+
     log_level: LogLevel = "INFO"
 
     @property
@@ -133,11 +148,34 @@ class Settings(BaseSettings):
             raise ValueError("OPENAI_API_KEY is still the example value. See .env.example.")
         return value
 
-    @field_validator("langfuse_public_key", "langfuse_secret_key", mode="before")
+    @field_validator("langfuse_public_key", "langfuse_secret_key", "tavily_api_key", mode="before")
     @classmethod
     def treat_empty_as_missing(cls, value: object) -> object:
         """Docker passes a variable that is not set as an empty one."""
         return None if value == "" else value
+
+    @field_validator("tavily_api_key")
+    @classmethod
+    def treat_example_key_as_missing(cls, value: SecretStr | None) -> SecretStr | None:
+        """The key is optional, so a copy of .env.example must still start."""
+        if value is not None and value.get_secret_value() == _EXAMPLE_TAVILY_KEY:
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def require_key_for_web_search(self) -> Self:
+        if self.web_search_enabled and self.tavily_api_key is None:
+            raise ValueError("WEB_SEARCH_ENABLED needs a real TAVILY_API_KEY.")
+        if self.web_search_enabled and not self.agent_enabled:
+            raise ValueError("WEB_SEARCH_ENABLED needs AGENT_ENABLED: only the agent searches.")
+        return self
+
+    @model_validator(mode="after")
+    def require_room_for_one_run_per_day(self) -> Self:
+        # Only with the agent on: an old .env with a small daily limit must still start.
+        if self.agent_enabled and self.agent_max_cost_usd > self.daily_cost_limit_usd:
+            raise ValueError("AGENT_MAX_COST_USD must not be above DAILY_COST_LIMIT_USD.")
+        return self
 
     @model_validator(mode="after")
     def require_both_langfuse_keys(self) -> Self:

@@ -3,6 +3,7 @@
 import time
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
+from decimal import Decimal
 from uuid import UUID
 
 from app.core.logging import get_logger
@@ -14,7 +15,10 @@ from app.llm.base import (
     LLMResult,
     StreamFinished,
     StreamStarted,
+    TokenUsage,
+    ToolSpec,
 )
+from app.llm.openai_provider import allowed_attempts
 from app.llm.pricing import CallCost, Charge, charge_for, expected_usage, highest_usage
 from app.llm.prompts import Prompt
 from app.llm.tracing import LLMTracer
@@ -37,18 +41,57 @@ class LLMService:
     def model(self) -> str:
         return self._provider.model
 
-    def _highest_charge(self, messages: Sequence[ChatMessage], max_output_tokens: int) -> Charge:
-        usage = highest_usage(messages, max_output_tokens, self._provider.highest_image_tokens)
+    def _highest_charge(
+        self,
+        messages: Sequence[ChatMessage],
+        max_output_tokens: int,
+        tools: Sequence[ToolSpec] = (),
+    ) -> Charge:
+        usage = highest_usage(
+            messages, max_output_tokens, self._provider.highest_image_tokens, tools=tools
+        )
         return charge_for(self._provider.price, usage)
 
-    def estimate(self, messages: Sequence[ChatMessage], max_output_tokens: int) -> CallCost:
-        """For work that needs several calls, see calculate_budget()."""
-        usage = expected_usage(messages, max_output_tokens, self._provider.expected_image_tokens)
-        highest = self._highest_charge(messages, max_output_tokens)
+    def estimate(
+        self,
+        messages: Sequence[ChatMessage],
+        max_output_tokens: int,
+        tools: Sequence[ToolSpec] = (),
+        max_attempts: int | None = None,
+    ) -> CallCost:
+        """What complete() with the same arguments will reserve, and about what it costs.
+
+        For work that needs several calls, see calculate_budget(). The agent also uses
+        `reserved` to stop before a call that could go over its own limit.
+        """
+        usage = expected_usage(
+            messages, max_output_tokens, self._provider.expected_image_tokens, tools=tools
+        )
+        highest = self._highest_charge(messages, max_output_tokens, tools)
+        attempts = allowed_attempts(self._provider.max_attempts, max_attempts)
         return CallCost(
             expected=charge_for(self._provider.price, usage).cost,
-            reserved=highest.times(self._provider.max_attempts).cost,
+            reserved=highest.times(attempts).cost,
         )
+
+    def highest_cost(
+        self, input_tokens: int, max_output_tokens: int, max_attempts: int | None = None
+    ) -> Decimal:
+        """What complete() reserves at most for messages that count as this many tokens.
+
+        The same sum as in estimate(). The agent uses it before the messages exist: for
+        the money that it keeps for its answer.
+        """
+        usage = TokenUsage(input_tokens, max_output_tokens, cache_write_tokens=input_tokens)
+        attempts = allowed_attempts(self._provider.max_attempts, max_attempts)
+        return charge_for(self._provider.price, usage).times(attempts).cost
+
+    async def check_cost(self, user_id: UUID, cost: Decimal) -> None:
+        """Raise TooExpensiveError if work that costs this much does not fit into today.
+
+        It reserves nothing. See CostGuard.check_total().
+        """
+        await self._guard.check_total(user_id, cost)
 
     async def check_budget(
         self,
@@ -69,17 +112,23 @@ class LLMService:
         user_id: UUID | None,
         prompt: Prompt | None = None,
         max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+        tools: Sequence[ToolSpec] = (),
+        max_attempts: int | None = None,
     ) -> LLMResult:
         """Ask the model, or raise DailyLimitError or LLMError.
 
         `operation` names the reason in cost reports, such as "chat". `prompt` is the one
-        that `messages` were made from. Only its name and version are recorded.
+        that `messages` were made from. Only its name and version are recorded. With
+        `tools`, the model may ask for one of them instead of answering. Nothing here runs
+        a tool: the caller decides that. `max_attempts` lowers the number of attempts, and
+        with it the money that is reserved.
         """
         price = self._provider.price
-        highest = self._highest_charge(messages, max_output_tokens)  # per attempt
+        highest = self._highest_charge(messages, max_output_tokens, tools)  # per attempt
+        attempts = allowed_attempts(self._provider.max_attempts, max_attempts)
         reservation = await self._guard.reserve(
             self._provider,
-            highest.times(self._provider.max_attempts),
+            highest.times(attempts),
             operation=operation,
             user_id=user_id,
         )
@@ -94,7 +143,9 @@ class LLMService:
         )
         started_at = time.perf_counter()
         try:
-            result = await self._provider.complete(messages, max_output_tokens=max_output_tokens)
+            result = await self._provider.complete(
+                messages, max_output_tokens=max_output_tokens, tools=tools, max_attempts=attempts
+            )
         except BaseException as error:  # also when the user leaves and the call is cancelled
             trace.fail(type(error).__name__)
             await self._guard.settle_failed(
@@ -123,6 +174,7 @@ class LLMService:
             uncertain_attempts=result.uncertain_attempts,
             latency_ms=latency_ms,
             finish_reason=result.finish_reason,
+            tools_asked=[call.name for call in result.tool_calls],  # names only, no arguments
         )
         await self._guard.settle(
             reservation,

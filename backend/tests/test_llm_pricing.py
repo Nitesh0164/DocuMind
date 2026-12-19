@@ -6,7 +6,7 @@ from typing import get_args
 import pytest
 
 from app.core.config import OpenAIModel
-from app.llm.base import ChatMessage, ImageInput, Price, TokenUsage
+from app.llm.base import ChatMessage, ImageInput, Price, TokenUsage, ToolCall, ToolSpec
 from app.llm.openai_provider import _REASONING
 from app.llm.pricing import (
     EXPECTED_IMAGE_TOKENS,
@@ -64,6 +64,46 @@ def test_highest_usage_counts_bytes_and_the_whole_output_limit(text: str) -> Non
 
     size = len("Be brief.") + len(text.encode("utf-8", "surrogatepass"))
     assert usage == TokenUsage(size + 40, 500, cache_write_tokens=size + 40)
+
+
+def test_highest_usage_also_counts_the_tools_and_the_calls_that_the_model_made() -> None:
+    tool = ToolSpec("search", "Find text.", {"type": "object"})
+    call = ToolCall("call_1", "search", '{"query": "ü"}')  # ü is two bytes
+    messages = [
+        ChatMessage("user", "Hi"),
+        ChatMessage("assistant", "", tool_calls=(call,)),
+        ChatMessage("tool", "[]", tool_call_id="call_1"),
+    ]
+
+    usage = highest_usage(messages, 100, tools=[tool])
+
+    question = 2
+    asked = len("call_1") + len("search") + 15  # in the message of the assistant
+    result = len("[]") + len("call_1")
+    described = len("search") + len("Find text.") + len('{"type": "object"}')
+    extra = 3 * 20 + 2 * 30  # three messages, and one tool and one call
+    assert usage.input_tokens == question + asked + result + described + extra == 191
+    assert usage == TokenUsage(191, 100, cache_write_tokens=191)
+
+
+def test_tools_never_make_a_call_look_cheaper() -> None:
+    tool = ToolSpec("search", "Find text.", {"type": "object", "properties": {}})
+    messages = [ChatMessage("user", "Hi " * 100)]
+    count = EXPECTED_IMAGE_TOKENS["gpt-6-luna"]
+
+    assert (
+        highest_usage(messages, 100, tools=[tool]).input_tokens
+        > highest_usage(messages, 100).input_tokens
+    )
+    assert (
+        expected_usage(messages, 100, count, tools=[tool]).input_tokens
+        > expected_usage(messages, 100, count).input_tokens
+    )
+    # And the highest count stays above the expected one.
+    assert (
+        highest_usage(messages, 100, tools=[tool]).input_tokens
+        > expected_usage(messages, 100, count, tools=[tool]).input_tokens
+    )
 
 
 @pytest.mark.parametrize("price", PRICES.values())

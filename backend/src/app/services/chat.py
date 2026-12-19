@@ -7,6 +7,9 @@
 5. Read what all of this cost.
 
 No database connection is held while we wait for OpenAI or the user.
+
+If the user asks for the agent, steps 2 and 3 are done by AgentService instead: see
+answer_with_agent(). Everything else is the same, and answer() does not know the agent.
 """
 
 import json
@@ -26,7 +29,21 @@ from app.llm.prompts import ANSWER, get_prompt
 from app.models import ChatSession, Message, MessageRole, UserRole
 from app.repositories.chat import ChatRepository
 from app.repositories.usage import UsageRepository
-from app.schemas.chat import ChatDone, ChatModel, ChatSource, ChatText, ModelChoice
+from app.schemas.chat import (
+    AgentDone,
+    AnySource,
+    ChatAgentResponse,
+    ChatDone,
+    ChatModel,
+    ChatSource,
+    ChatStep,
+    ChatText,
+    ModelChoice,
+    SummarySource,
+    WebSource,
+)
+from app.services.agent.run import Source
+from app.services.agent.service import AgentAnswer, AgentService, AgentStep
 from app.services.citations import CitationFilter
 from app.services.llm import LLMService
 from app.services.retrieval import Passage, RetrievalService
@@ -58,6 +75,85 @@ class ModelNotAvailableError(AppError):
 
     def __init__(self) -> None:
         super().__init__("This model is not available. Choose another one.")
+
+
+class AgentNotAvailableError(AppError):
+    """The agent is switched off. We never answer without it instead: the user asked for it."""
+
+    status_code = HTTPStatus.CONFLICT
+    code = "agent_not_available"
+
+    def __init__(self) -> None:
+        super().__init__("The agent is not available. Ask without it.")
+
+
+class AgentModelError(AppError):
+    """The agent was asked for together with another model than the default.
+
+    The local model cannot use tools. We do not quietly ask the default model instead: that
+    one costs money, and the user has chosen a model that does not.
+    """
+
+    status_code = HTTPStatus.CONFLICT
+    code = "agent_model_not_supported"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The agent works with the default model only. Choose it, or ask without the agent."
+        )
+
+
+class WebSearchNotAvailableError(AppError):
+    """Web search is switched off. We never run the agent without it instead."""
+
+    status_code = HTTPStatus.CONFLICT
+    code = "web_search_not_available"
+
+    def __init__(self) -> None:
+        super().__init__("Web search is not available. Ask without it.")
+
+
+def to_step(step: AgentStep) -> ChatStep:
+    """What the user is shown of a step. Its note was written by our code: see ToolOutcome."""
+    return ChatStep(
+        number=step.number,
+        tool=step.tool,
+        ok=step.ok,
+        note=step.note,
+        sources=list(step.sources),
+    )
+
+
+def to_source(source: Source) -> AnySource:
+    """Raises ValueError if a source lacks what its kind needs. Then nothing is saved."""
+    if source.kind == "web":
+        if source.url is None:
+            raise ValueError("A web source has no address")
+        return WebSource(
+            kind="web", number=source.number, url=source.url, title=source.title or source.url
+        )
+    if source.document_id is None or source.filename is None or source.type is None:
+        raise ValueError("A source has no document")
+    if source.kind == "summary":
+        return SummarySource(
+            kind="summary",
+            number=source.number,
+            document_id=source.document_id,
+            filename=source.filename,
+            type=source.type,
+        )
+    if source.chunk_id is None:
+        raise ValueError("A passage has no ID")
+    return ChatSource(
+        number=source.number,
+        document_id=source.document_id,
+        chunk_id=source.chunk_id,
+        filename=source.filename,
+        type=source.type,
+        page=source.page,
+        start_seconds=source.start_seconds,
+        end_seconds=source.end_seconds,
+    )
 
 
 def build_messages(question: str, passages: Sequence[Passage]) -> list[ChatMessage]:
@@ -121,6 +217,8 @@ class ChatService:
         local: LLMService | None = None,
         *,
         local_is_experimental: bool = False,
+        agent: AgentService | None = None,
+        web_search: bool = False,
     ) -> None:
         self._session_factory = session_factory
         self._retrieval = retrieval
@@ -128,6 +226,17 @@ class ChatService:
         self._local = local  # None if the local model is switched off
         # True: the local model has not passed the quality gate, so only admins may use it.
         self._local_is_experimental = local_is_experimental
+        self._agent = agent  # None if AGENT_ENABLED is off
+        # True if the agent has the web search tool. The user must still allow each use.
+        self._web_search = web_search and agent is not None
+
+    def agent_info(self) -> ChatAgentResponse:
+        """What a question may ask for. The browser shows its switches from this."""
+        return ChatAgentResponse(
+            available=self._agent is not None,
+            web_search=self._web_search,
+            model=None if self._agent is None else self._agent.model,
+        )
 
     def _local_for(self, role: UserRole | None) -> LLMService | None:
         """The local model, if a user with this role may use it.
@@ -229,6 +338,7 @@ class ChatService:
                 content=REFUSAL if refused else "".join(pieces).strip(),
                 sources=[source.model_dump(mode="json") for source in sources],
                 model=llm.model if passages else None,
+                text_removed=citations.dropped,
             ),
             sources,
         )
@@ -247,6 +357,89 @@ class ChatService:
             yield ChatText(text=REFUSAL)
         yield done
 
+    async def answer_with_agent(
+        self,
+        user_id: UUID,
+        question: str,
+        session_id: UUID | None,
+        model: ModelChoice = "default",
+        *,
+        web_search: bool = False,
+    ) -> AsyncGenerator[ChatStep | ChatText | AgentDone]:
+        """Yield a ChatStep after each tool, the answer in one piece, then AgentDone.
+
+        Use it with aclosing(). Only call it if the user has asked for the agent in this
+        question. `user_id` must come from the login token: every tool searches with it.
+        `web_search` is the user's yes to the web, for this question only.
+        Problems that are known before the first step are raised before the first event.
+        """
+        # First, and before anything can cost money: is exactly this possible? If not,
+        # the user gets an error. Nothing else is done in its place.
+        if self._agent is None:
+            raise AgentNotAvailableError
+        if model != "default":
+            raise AgentModelError
+        if web_search and not self._web_search:
+            raise WebSearchNotAvailableError
+        if session_id is not None:
+            async with self._session_factory() as session:
+                if not await ChatRepository(session).exists(user_id, session_id):
+                    raise ChatNotFoundError
+
+        execution_id = uuid4().hex  # never from the client, so it is unique
+        result: AgentAnswer | None = None
+        steps: list[ChatStep] = []
+        run = self._agent.answer(
+            user_id, question, web_search=web_search, execution_id=execution_id
+        )
+        async with aclosing(run) as events:
+            async for event in events:
+                if isinstance(event, AgentAnswer):
+                    result = event
+                else:
+                    steps.append(to_step(event))
+                    yield steps[-1]
+        if result is None:
+            raise RuntimeError("The agent ended without an answer")
+
+        sources = [to_source(source) for source in sorted(result.sources, key=lambda s: s.number)]
+        content = REFUSAL if result.refused else result.text
+        answer = Message(
+            role=MessageRole.ASSISTANT,
+            content=content,
+            sources=[source.model_dump(mode="json") for source in sources],
+            model=result.model,
+            steps=[step.model_dump(mode="json") for step in steps],
+            text_removed=result.text_removed,
+        )
+        chat_id = await self._store(user_id, session_id, question, answer)
+        # After saving: the user has paid for the answer, so nothing may stop it now.
+        cost, is_estimate = await self._read_cost(user_id, execution_id)
+        logger.info(
+            "question_answered",
+            agent=True,
+            report=result.report,
+            refused=result.refused,
+            sources=len(sources),
+            steps=len(steps),
+            model=result.model,
+            execution_id=execution_id,
+            cost_usd=None if cost is None else f"{cost:f}",
+        )
+        # In one piece: which sentences stay is only known when the whole answer is there.
+        yield ChatText(text=content)
+        yield AgentDone(
+            session_id=chat_id,
+            message_id=answer.id,
+            refused=result.refused,
+            sources=sources,
+            cost_usd=cost,
+            cost_is_estimate=is_estimate,
+            model=result.model,
+            report=result.report,
+            text_removed=result.text_removed,
+        )
+
     async def _read_cost(self, user_id: UUID, execution_id: str) -> tuple[Decimal | None, bool]:
         """Never raises. An answer without its cost is better than no answer."""
         try:
@@ -264,6 +457,20 @@ class ChatService:
         answer: Message,
         sources: list[ChatSource],
     ) -> ChatDone:
+        chat_id = await self._store(user_id, session_id, question, answer)
+        return ChatDone(
+            session_id=chat_id,
+            message_id=answer.id,
+            refused=not sources,
+            sources=sources,
+            model=answer.model,
+            text_removed=answer.text_removed,
+        )
+
+    async def _store(
+        self, user_id: UUID, session_id: UUID | None, question: str, answer: Message
+    ) -> UUID:
+        """Save the question and the answer in one transaction. Return the ID of the chat."""
         async with self._session_factory() as session:
             repository = ChatRepository(session)
             if session_id is None:
@@ -278,10 +485,4 @@ class ChatService:
             answer.session_id = chat.id
             await repository.add_messages(chat, asked, answer)
             await session.commit()
-        return ChatDone(
-            session_id=chat.id,
-            message_id=answer.id,
-            refused=not sources,
-            sources=sources,
-            model=answer.model,
-        )
+        return chat.id

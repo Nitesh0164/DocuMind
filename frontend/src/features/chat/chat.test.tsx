@@ -301,6 +301,29 @@ describe('an answer', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
+  it('says it if the server removed text that named no source', async () => {
+    backendWith(() => answerWith('30 days [1]', { text_removed: true }))
+    const user = openApp('/')
+    await user.type(await input(), 'Why?{Enter}')
+
+    expect(await screen.findByText(/^Part of this answer named no source/)).toBeVisible()
+    expect(screen.getByText(/The answer may be incomplete\.$/)).toBeVisible()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument() // a note, not a problem
+    expect(screen.getByRole('button', { name: 'Copy the answer' })).toBeVisible()
+  })
+
+  it.each([{ text_removed: false }, {}])(
+    'says nothing about removed text otherwise',
+    async (done) => {
+      backendWith(() => answerWith('30 days [1].', done))
+      const user = openApp('/')
+      await user.type(await input(), 'Why?{Enter}')
+
+      await screen.findByText(COMPLETE)
+      expect(screen.queryByText(/named no source/)).not.toBeInTheDocument()
+    },
+  )
+
   it('does not call an unknown cost free', async () => {
     backendWith(() => answerWith('Yes.', { cost_usd: null }))
     const user = openApp('/')

@@ -1,20 +1,25 @@
 """Asking questions, and reading old conversations: /api/v1/chat/..."""
 
+from collections.abc import AsyncGenerator
 from http import HTTPStatus
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Response
+from pydantic import BaseModel
 
 from app.api.dependencies import ChatHistoryServiceDep, ChatServiceDep, ChatUser, CurrentUser
 from app.api.event_stream import EventStream
 from app.api.v1.auth import errors
 from app.schemas.chat import (
+    AgentDone,
+    ChatAgentResponse,
     ChatDone,
     ChatHistoryResponse,
     ChatModelsResponse,
     ChatRequest,
     ChatSessionListResponse,
+    ChatStep,
     ChatText,
 )
 
@@ -44,10 +49,35 @@ async def ask(request: ChatRequest, user: ChatUser, service: ChatServiceDep) -> 
 
     `model` chooses who answers. If that model is switched off, is not offered to you or does
     not answer, you get an error (409, 502 or 503). No other model answers in its place.
+
+    `"agent": true` lets the agent answer. It works in steps and may use tools: it can search
+    your documents several times and summarize one. Then there are also these events:
+
+    - `step`: a tool has finished: its name, whether it worked, one sentence about it, and
+      the numbers of the sources it has read. Never what the model sent to the tool.
+
+    The answer of the agent arrives in one `text` event, after the last step. A run can take
+    up to a minute. `"web_search": true` also lets it search the public web once, with words
+    from your question only. Both must be sent with each question that wants them. If the
+    agent or the web search is switched off, or `model` is not the default, you get a 409.
+    You never get an answer without the agent in its place.
     """
+    events: AsyncGenerator[BaseModel]
+    # The ID of the user is the one of the login token, in both cases.
+    if request.agent:
+        events = service.answer_with_agent(
+            user.id,
+            request.question,
+            request.session_id,
+            request.model,
+            web_search=request.web_search,
+        )
+    else:
+        events = service.answer(
+            user.id, request.question, request.session_id, request.model, user.role
+        )
     return EventStream(
-        service.answer(user.id, request.question, request.session_id, request.model, user.role),
-        names={ChatText: "text", ChatDone: "done"},
+        events, names={ChatText: "text", ChatDone: "done", ChatStep: "step", AgentDone: "done"}
     )
 
 
@@ -58,6 +88,16 @@ async def list_models(user: CurrentUser, service: ChatServiceDep) -> ChatModelsR
     A model with `experimental: true` has not passed the quality gate. Only admins get it.
     """
     return ChatModelsResponse(items=service.models(user.role))
+
+
+@router.get("/agent", responses=errors(HTTPStatus.UNAUTHORIZED))
+async def get_agent(user: CurrentUser, service: ChatServiceDep) -> ChatAgentResponse:
+    """Say if a question can ask for the agent, and for the web search.
+
+    Both are switched off by default. If they are on, they are still used only for a
+    question that asks for them.
+    """
+    return service.agent_info()
 
 
 def keep_private(response: Response) -> None:

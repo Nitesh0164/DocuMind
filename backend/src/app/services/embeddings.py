@@ -2,6 +2,7 @@
 
 import time
 from collections.abc import Sequence
+from decimal import Decimal
 from uuid import UUID
 
 from app.core.logging import get_logger
@@ -82,6 +83,10 @@ class EmbeddingService:
             is_estimate=result.uncertain_attempts > 0,
         )
         return result.vectors
+
+    def highest_cost(self, tokens: int) -> Decimal:
+        """What embed() reserves for texts with this many tokens in all."""
+        return self._charge(tokens).times(self._provider.max_attempts).cost
 
     def _charge(self, tokens: int) -> Charge:
         return charge_for(self._provider.price, TokenUsage(tokens, 0))

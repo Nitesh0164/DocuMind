@@ -52,9 +52,54 @@ function ModelPicker({ models, value, onChange }: ModelPickerProps) {
   )
 }
 
+const CHECKBOX = 'accent-foreground size-4 shrink-0'
+
+/**
+ * The agent, and its one web search. Both are off until the user ticks them, and the
+ * second one can only be seen while the first one is on.
+ *
+ * Plain checkboxes, for the same reason as the plain <select> above.
+ */
+function AgentOptions() {
+  const { agentOffer, canUseAgent, agentMode, setAgentMode, webSearch, setWebSearch } = useChat()
+  return (
+    <div className="text-muted-foreground mt-2 flex flex-wrap items-center justify-center gap-x-5 gap-y-1.5 text-[13px]">
+      <label className="flex items-center gap-2">
+        <input
+          type="checkbox"
+          checked={agentMode}
+          disabled={!canUseAgent}
+          onChange={(event) => setAgentMode(event.target.checked)}
+          className={CHECKBOX}
+        />
+        Agent mode
+        {!canUseAgent && ' (works with the default model only)'}
+      </label>
+      {agentMode && agentOffer.webSearch && (
+        <label className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={webSearch}
+            onChange={(event) => setWebSearch(event.target.checked)}
+            className={CHECKBOX}
+          />
+          Allow one web search for this question
+        </label>
+      )}
+    </div>
+  )
+}
+
+const NORMAL_HINT = 'Each answer ignores your earlier questions.'
+const AGENT_HINT =
+  'The agent works in steps. It can take up to a minute and costs more than a normal answer.'
+const WEB_HINT =
+  'Only words from your question are sent to the web search, never text from your documents.'
+
 /** The input at the bottom. */
 export function Composer({ chatId, isCurrent }: { chatId: string | null; isCurrent: boolean }) {
   const { current, draft, setDraft, models, model, setModel, ask, stop, isAnswering } = useChat()
+  const { agentOffer, agentMode, webSearch } = useChat()
   /** An answer is being written in another chat. */
   const mustWait = isAnswering && !isCurrent
   const { openFilePicker } = useUploads()
@@ -142,10 +187,14 @@ export function Composer({ chatId, isCurrent }: { chatId: string | null; isCurre
           </span>
         ) : mustWait ? (
           'Wait until the answer in your other chat is complete.'
+        ) : agentMode ? (
+          `${AGENT_HINT} ${webSearch ? WEB_HINT : NORMAL_HINT}`
         ) : (
-          'Each answer ignores your earlier questions.'
+          NORMAL_HINT
         )}
       </p>
+      {/* Only if the server offers the agent. Else the page is as it always was. */}
+      {agentOffer.agent && <AgentOptions />}
       {/* Only if the server offers more than one. Else nobody has to think about models. */}
       {models.length > 1 && <ModelPicker models={models} value={model} onChange={setModel} />}
     </form>

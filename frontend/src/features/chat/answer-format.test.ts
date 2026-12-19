@@ -41,4 +41,48 @@ describe('parseAnswer', () => {
   ])('leaves %s as plain text', (answer) => {
     expect(parseAnswer(answer)).toEqual([{ kind: 'paragraph', content: [text(answer)] }])
   })
+
+  it('keeps the backslashes of an answer that is no report', () => {
+    expect(parseAnswer('In C:\\\\new\\_files \\[1\\]')).toEqual([
+      { kind: 'paragraph', content: [text('In C:\\\\new\\_files \\[1\\]')] },
+    ])
+  })
+})
+
+describe('parseAnswer of a report', () => {
+  const report = (line: string) => parseAnswer(line, true)
+
+  it('shows every protected character as itself', () => {
+    expect(report('\\\\ \\` \\* \\_ \\[ \\] \\< \\> \\# \\~')).toEqual([
+      { kind: 'paragraph', content: [text('\\ ` * _ [ ] < > # ~')] },
+    ])
+  })
+
+  it.each([
+    ['\\[1\\]', '[1]'],
+    ['\\*\\*bold\\*\\*', '**bold**'],
+    ['\\<img src=x onerror=alert(1)\\>', '<img src=x onerror=alert(1)>'],
+    ['!\\[x\\]((link removed)', '![x]((link removed)'],
+    ['\\# no heading', '# no heading'],
+    ['a \\\\[1\\] b', 'a \\[1] b'],
+  ])('makes plain text of %s', (line, shown) => {
+    expect(report(line)).toEqual([{ kind: 'paragraph', content: [text(shown)] }])
+  })
+
+  it('still finds what the server wrote: headings, lists, bold text and citations', () => {
+    expect(report('## Findings\n\n- Cats \\[sleep\\]. [1][3]\n\n**Question:** Why\\?')).toEqual([
+      { kind: 'heading', content: [text('Findings')] },
+      {
+        kind: 'list',
+        items: [{ label: null, content: [text('Cats [sleep]. '), citation(1), citation(3)] }],
+      },
+      { kind: 'paragraph', content: [text('Question:', true), text(' Why\\?')] },
+    ])
+  })
+
+  it('leaves a backslash in front of other characters alone', () => {
+    expect(report('C:\\new \\!')).toEqual([
+      { kind: 'paragraph', content: [text('C:\\new \\!')] },
+    ])
+  })
 })

@@ -4,7 +4,17 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import BigInteger, ForeignKey, Identity, Index, String, Text, UniqueConstraint, text
+from sqlalchemy import (
+    BigInteger,
+    CheckConstraint,
+    ForeignKey,
+    Identity,
+    Index,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -27,7 +37,10 @@ class ChatSession(IdMixin, TimestampMixin, Base):
 
 class Message(IdMixin, CreatedAtMixin, Base):
     __tablename__ = "messages"
-    __table_args__ = (UniqueConstraint("session_id", "sequence"),)
+    __table_args__ = (
+        UniqueConstraint("session_id", "sequence"),
+        CheckConstraint("jsonb_typeof(steps) = 'array'", name="steps_is_list"),
+    )
 
     session_id: Mapped[UUID] = mapped_column(ForeignKey("chat_sessions.id", ondelete="CASCADE"))
     # Sort by this, not by created_at: rows saved in one transaction get the same time.
@@ -40,3 +53,11 @@ class Message(IdMixin, CreatedAtMixin, Base):
         JSONB, default=list, server_default=text("'[]'::jsonb")
     )
     model: Mapped[str | None] = mapped_column(String(100))  # answers only
+    # The tools that the agent used for this answer, as the user saw them. NULL for every
+    # question, and for every answer that was written without the agent. An empty list is
+    # an answer of the agent that needed no tool.
+    # none_as_null: Python's None is stored as NULL, not as the JSON value "null".
+    steps: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB(none_as_null=True))
+    # True if the citation check took text without a source out of the end of this answer.
+    # The content is what stayed. The page says so, because the answer may be incomplete.
+    text_removed: Mapped[bool] = mapped_column(default=False, server_default=text("false"))

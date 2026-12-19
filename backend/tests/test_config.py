@@ -1,6 +1,7 @@
 """Tests for application settings."""
 
 import re
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -184,3 +185,84 @@ def test_the_local_model_starts_only_when_asked_for() -> None:
     assert "./models:/models:ro" in llama
     assert "LOCAL_MODEL_ENABLED: ${LOCAL_MODEL_ENABLED:-false}" in compose
     assert "LOCAL_MODEL_EXPERIMENTAL: ${LOCAL_MODEL_EXPERIMENTAL:-false}" in compose
+
+
+def test_agent_and_web_search_are_off_and_cheap_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("AGENT_ENABLED", "WEB_SEARCH_ENABLED", "TAVILY_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+
+    for settings in (Settings(_env_file=None), Settings(_env_file=ENV_EXAMPLE)):
+        assert (settings.agent_enabled, settings.web_search_enabled) == (False, False)
+        assert settings.agent_max_cost_usd == Decimal("0.01")
+        assert settings.agent_max_cost_usd < settings.daily_cost_limit_usd
+        # The example key is no key, and a copy of .env.example must still start.
+        assert settings.tavily_api_key is None
+        assert str(settings.tavily_url) == "https://api.tavily.com/"
+        assert settings.web_searches_per_user_per_day == 5
+        assert settings.web_searches_per_month == 300
+
+
+@pytest.mark.parametrize(
+    ("agent", "key", "problem"),
+    [
+        ("true", "", "TAVILY_API_KEY"),
+        ("true", "tvly-...", "TAVILY_API_KEY"),  # the example value
+        ("false", "tvly-real-key", "AGENT_ENABLED"),
+    ],
+)
+def test_web_search_needs_a_real_key_and_the_agent(
+    monkeypatch: pytest.MonkeyPatch, agent: str, key: str, problem: str
+) -> None:
+    monkeypatch.setenv("WEB_SEARCH_ENABLED", "true")
+    monkeypatch.setenv("AGENT_ENABLED", agent)
+    monkeypatch.setenv("TAVILY_API_KEY", key)
+
+    with pytest.raises(ValidationError, match=problem):
+        Settings(_env_file=None)
+
+
+def test_web_search_can_be_switched_on_and_its_key_is_never_printed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WEB_SEARCH_ENABLED", "true")
+    monkeypatch.setenv("AGENT_ENABLED", "true")
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-real-key")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.web_search_enabled
+    assert settings.tavily_api_key is not None
+    assert settings.tavily_api_key.get_secret_value() == "tvly-real-key"
+    assert "tvly-real-key" not in repr(settings)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("AGENT_MAX_COST_USD", "0"),
+        ("WEB_SEARCHES_PER_USER_PER_DAY", "-1"),
+        ("WEB_SEARCHES_PER_MONTH", "1001"),  # more than the free plan has
+        ("TAVILY_URL", "api.tavily.com"),
+    ],
+)
+def test_limits_of_the_agent_are_checked(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValidationError, match=name.lower()):
+        Settings(_env_file=None)
+
+
+def test_limit_of_a_run_must_fit_into_the_day_but_only_if_the_agent_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DAILY_COST_LIMIT_USD", "0.005")  # below AGENT_MAX_COST_USD
+
+    assert Settings(_env_file=None).agent_enabled is False  # an old .env still starts
+
+    monkeypatch.setenv("AGENT_ENABLED", "true")
+    with pytest.raises(ValidationError, match="AGENT_MAX_COST_USD"):
+        Settings(_env_file=None)

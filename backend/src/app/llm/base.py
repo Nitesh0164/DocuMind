@@ -1,10 +1,10 @@
 """What every model provider has in common. Nothing here knows about OpenAI."""
 
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from http import HTTPStatus
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from app.core.exceptions import AppError
 
@@ -21,10 +21,44 @@ class ImageInput:
 
 
 @dataclass(frozen=True)
+class ToolSpec:
+    """A function that the model may ask us to call. The model itself runs nothing.
+
+    The model reads all three fields. So they are a part of the prompt, and they are paid
+    as input tokens with every call.
+    """
+
+    name: str
+    description: str  # tells the model when to use it
+    parameters: Mapping[str, Any]  # a JSON Schema of the arguments
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """The model asks for one tool. Whoever runs it must check the name and the arguments."""
+
+    id: str  # chosen by the model. The message with the result names it
+    name: str
+    # JSON as the model wrote it. It can be invalid, and it can hold private text.
+    arguments: str = field(repr=False)
+
+
+@dataclass(frozen=True)
 class ChatMessage:
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     content: str = field(repr=False)  # private text must not reach a log by accident
     images: tuple[ImageInput, ...] = ()  # only for the role "user"
+    # Only for the role "assistant": the tools that the model asked for in this message.
+    tool_calls: tuple[ToolCall, ...] = ()
+    # Only for the role "tool", and required there: the call that `content` is the result of.
+    tool_call_id: str | None = None
+
+    def __post_init__(self) -> None:
+        """A wrong combination is a mistake in our code. OpenAI would refuse it later."""
+        if (self.role == "tool") != (self.tool_call_id is not None):
+            raise ValueError('Exactly the messages with the role "tool" have a tool_call_id')
+        if self.tool_calls and self.role != "assistant":
+            raise ValueError('Only a message with the role "assistant" can have tool_calls')
 
 
 @dataclass(frozen=True)
@@ -55,6 +89,9 @@ class LLMResult:
     # Earlier attempts of this call that failed, but may still be billed. `usage` is only
     # about the attempt that worked.
     uncertain_attempts: int = 0
+    # The tools that the model asks for instead of answering, or in addition to its text.
+    # Empty if no tools were offered.
+    tool_calls: tuple[ToolCall, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -124,9 +161,19 @@ class LLMProvider(PaidModel, Protocol):
         ...
 
     async def complete(
-        self, messages: Sequence[ChatMessage], *, max_output_tokens: int
+        self,
+        messages: Sequence[ChatMessage],
+        *,
+        max_output_tokens: int,
+        tools: Sequence[ToolSpec] = (),
+        max_attempts: int | None = None,
     ) -> LLMResult:
-        """Return the model's answer, or raise an LLMError."""
+        """Return the model's answer, or raise an LLMError.
+
+        With `tools`, the answer can be a request to call some of them: see
+        LLMResult.tool_calls. A provider that cannot do this raises an LLMError.
+        `max_attempts` can only lower the number of attempts of the provider, never raise it.
+        """
         ...
 
     def stream(

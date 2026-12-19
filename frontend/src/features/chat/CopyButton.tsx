@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { ChatSource } from '@/api/types'
+import type { AnySource } from '@/api/types'
 import { CheckIcon, CloseIcon, CopyIcon } from '@/components/icons'
 import { Button } from '@/components/ui/button'
 import { getCopyText } from './sources.ts'
@@ -10,7 +10,7 @@ const STATES = {
   failed: { label: 'The browser did not allow copying', Icon: CloseIcon },
 }
 
-export function CopyButton({ answer, sources }: { answer: string; sources: ChatSource[] }) {
+export function CopyButton({ answer, sources }: { answer: string; sources: AnySource[] }) {
   const [state, setState] = useState<keyof typeof STATES>('ready')
   const { label, Icon } = STATES[state]
 

@@ -8,13 +8,14 @@ nobody can spend more than their limit. The expected cost only answers the quest
 makes sense to start work that needs many calls.
 """
 
+import json
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from math import ceil
 
 from app.core.config import OpenAIEmbeddingModel, OpenAIModel, OpenAITranscriptionModel
-from app.llm.base import ChatMessage, ImageInput, Price, TokenUsage
+from app.llm.base import ChatMessage, ImageInput, Price, TokenUsage, ToolSpec
 
 _MILLION = 1_000_000
 # usage_logs.cost_usd stores 8 decimal places.
@@ -27,6 +28,9 @@ _LONG_OUTPUT_FACTOR = Decimal("1.5")
 
 # Generous room for what OpenAI adds around each message, such as its role.
 _EXTRA_TOKENS_PER_MESSAGE = 20
+# The same for each tool that is described to the model, and for each call that the model
+# has made. OpenAI does not publish how it writes them into the prompt.
+_EXTRA_TOKENS_PER_TOOL = 30
 
 
 PRICES: dict[OpenAIModel, Price] = {
@@ -168,20 +172,49 @@ def charge_for_audio(price_per_minute: Decimal, seconds: Decimal) -> Charge:
     return Charge(0, 0, cost, audio_seconds=seconds)
 
 
+def _bytes(text: str) -> int:
+    return len(text.encode("utf-8", "surrogatepass"))
+
+
+def _message_bytes(message: ChatMessage) -> int:
+    """All text of a message that the model reads, with the calls it has made itself."""
+    size = _bytes(message.content) + _bytes(message.tool_call_id or "")
+    for call in message.tool_calls:
+        size += _bytes(call.id) + _bytes(call.name) + _bytes(call.arguments)
+    return size
+
+
+def _tools_bytes(tools: Sequence[ToolSpec]) -> int:
+    """The descriptions of the tools as JSON. OpenAI writes them shorter than that."""
+    return sum(
+        _bytes(tool.name) + _bytes(tool.description) + len(json.dumps(tool.parameters))
+        for tool in tools
+    )
+
+
+def _extra_tokens(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec]) -> int:
+    calls = sum(len(message.tool_calls) for message in messages)
+    return len(messages) * _EXTRA_TOKENS_PER_MESSAGE + (len(tools) + calls) * _EXTRA_TOKENS_PER_TOOL
+
+
 def highest_usage(
     messages: Sequence[ChatMessage],
     max_output_tokens: int,
     count_image: Callable[[ImageInput], int] | None = None,
+    *,
+    tools: Sequence[ToolSpec] = (),
 ) -> TokenUsage:
     """Return token counts that one attempt with these messages cannot exceed.
 
     A token is at least one byte of text, so there are never more tokens than bytes. All
     input counts as written to the cache, which is the most expensive kind. `count_image`
-    is the highest_image_tokens() of the model, and needed if there are images.
+    is the highest_image_tokens() of the model, and needed if there are images. `tools`
+    are the ones that the call offers: the model reads them as a part of the prompt.
     """
-    input_tokens = sum(
-        len(message.content.encode("utf-8", "surrogatepass")) + _EXTRA_TOKENS_PER_MESSAGE
-        for message in messages
+    input_tokens = (
+        sum(_message_bytes(message) for message in messages)
+        + _tools_bytes(tools)
+        + _extra_tokens(messages, tools)
     )
     for image in [image for message in messages for image in message.images]:
         if count_image is None:
@@ -194,12 +227,14 @@ def expected_usage(
     messages: Sequence[ChatMessage],
     max_output_tokens: int,
     count_image: Callable[[ImageInput], int],
+    *,
+    tools: Sequence[ToolSpec] = (),
 ) -> TokenUsage:
     """Return about what one attempt with these messages will use, rather too much.
 
     Our prompts have more than 4 bytes per token, and answers rarely need half of the limit.
     """
-    text_bytes = sum(len(message.content.encode("utf-8", "surrogatepass")) for message in messages)
+    text_bytes = sum(_message_bytes(message) for message in messages) + _tools_bytes(tools)
     input_tokens = ceil(text_bytes / 3) + sum(
         count_image(image) for message in messages for image in message.images
     )

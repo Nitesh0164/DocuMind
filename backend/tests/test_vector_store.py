@@ -207,3 +207,47 @@ async def test_slow_answer_is_a_problem(
 
 def test_document_text_is_not_shown_when_a_chunk_is_printed() -> None:
     assert "Private" not in repr(CHUNKS)
+
+
+async def test_beginning_of_a_document_is_read_in_order_and_only_from_the_valid_index(
+    store: ChromaStore, collection: FakeCollection
+) -> None:
+    collection.answer = {
+        "ids": ["b", "a", "c"],
+        "documents": ["Second", "First", "Third"],
+        "metadatas": [
+            {"position": 1, "page": 2},
+            {"position": 0, "page": 1},
+            {"position": 2, "start_seconds": 4, "end_seconds": 9.5},  # a video has no page
+        ],
+    }
+
+    chunks, total = await store.load_texts(INDEX.owner_id, INDEX.document_id, INDEX.id, 40)
+
+    assert chunks == [
+        ChunkText(0, 1, "First"),
+        ChunkText(1, 2, "Second"),
+        ChunkText(2, None, "Third", 4.0, 9.5),
+    ]
+    assert total == 3
+    index = [OWNER, DOCUMENT, {"index_id": str(INDEX.id)}]
+    assert collection.requests == [
+        # First only the IDs, to count the chunks. Then the texts of the first ones.
+        ("get", {"where": {"$and": index}, "include": []}),
+        (
+            "get",
+            {
+                "where": {"$and": [*index, {"position": {"$lt": 40}}]},
+                "include": ["metadatas", "documents"],
+            },
+        ),
+    ]
+
+
+async def test_reading_a_document_fails_like_every_other_request(
+    store: ChromaStore, collection: FakeCollection
+) -> None:
+    collection.problem = httpx.ConnectError("private details")
+
+    with pytest.raises(VectorStoreError):
+        await store.load_texts(INDEX.owner_id, INDEX.document_id, INDEX.id, 40)

@@ -22,6 +22,9 @@ class CitationFilter:
         self._passages = passages
         self._held = ""
         self.cited: list[int] = []  # each number once, in the order of the answer
+        # True after finish() if text at the end was taken out of an answer that has cited
+        # text as well. The user is told, because the answer may be incomplete now.
+        self.dropped = False
 
     def feed(self, piece: str) -> str:
         """Add a piece of the answer. Returns the text that may be shown now."""
@@ -55,5 +58,16 @@ class CitationFilter:
             return ""
         if any(character.isalnum() for character in rest):
             logger.warning("uncited_text_dropped", characters=len(rest))
+            self.dropped = True
             return ""
         return rest
+
+
+def split_citations(text: str, sources: int) -> tuple[str, list[int]]:
+    """Take every citation out of a text. Return the rest, and the numbers that are valid.
+
+    Valid is a number from 1 to `sources`. Each is returned once, in the order of the text.
+    """
+    numbers = [int(number) for match in _CITATION.finditer(text) for number in match[1].split(",")]
+    valid = [number for number in dict.fromkeys(numbers) if 1 <= number <= sources]
+    return _CITATION.sub("", text), valid

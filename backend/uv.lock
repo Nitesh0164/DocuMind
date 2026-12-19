@@ -512,6 +512,7 @@ dependencies = [
     { name = "chromadb-client" },
     { name = "email-validator" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "langfuse" },
     { name = "llama-index-core" },
     { name = "openai" },
@@ -530,7 +531,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "httpx" },
     { name = "mypy" },
     { name = "pre-commit" },
     { name = "pytest" },
@@ -548,6 +548,7 @@ requires-dist = [
     { name = "chromadb-client", specifier = ">=1.5.9" },
     { name = "email-validator", specifier = ">=2.4.0" },
     { name = "fastapi", specifier = ">=0.168.0" },
+    { name = "httpx", specifier = ">=0.29.0" },
     { name = "langfuse", specifier = ">=5.3.0" },
     { name = "llama-index-core", specifier = ">=0.14.26" },
     { name = "openai", specifier = ">=3.70.0" },
@@ -566,7 +567,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "httpx", specifier = ">=0.29.0" },
     { name = "mypy", specifier = ">=2.4.1" },
     { name = "pre-commit", specifier = ">=4.7.0" },
     { name = "pytest", specifier = ">=9.2.0" },

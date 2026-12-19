@@ -1,4 +1,4 @@
-import type { ChatSource } from '@/api/types'
+import type { AnySource } from '@/api/types'
 import { cn } from '@/lib/utils'
 import { parseAnswer, type Inline } from './answer-format.ts'
 import { describeSource } from './sources.ts'
@@ -6,14 +6,16 @@ import { describeSource } from './sources.ts'
 interface AnswerTextProps {
   text: string
   /** Empty while the answer is written, because the server sends them at the end. */
-  sources: ChatSource[]
+  sources: AnySource[]
   onCite: (number: number) => void
+  /** The text is a report from the server: see answer-format.ts. */
+  isReport?: boolean
 }
 
 const CHIP = 'bg-secondary rounded-md px-[7px] py-px text-[13px] leading-4 font-semibold'
 
 /** React escapes every text. There is no HTML here, on purpose: see answer-format.ts. */
-export function AnswerText({ text, sources, onCite }: AnswerTextProps) {
+export function AnswerText({ text, sources, onCite, isReport = false }: AnswerTextProps) {
   function renderInline(content: Inline[]) {
     return content.map((part, index) => {
       if (part.kind === 'text') {
@@ -45,7 +47,7 @@ export function AnswerText({ text, sources, onCite }: AnswerTextProps) {
   return (
     // dir="auto": Arabic and Hebrew start at the right.
     <div dir="auto" className="flex flex-col gap-3 break-words">
-      {parseAnswer(text).map((block, index) => {
+      {parseAnswer(text, isReport).map((block, index) => {
         if (block.kind === 'list') {
           return (
             <ul key={index} className="flex flex-col gap-2.5">

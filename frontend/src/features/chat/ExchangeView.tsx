@@ -1,13 +1,15 @@
 import { memo } from 'react'
-import type { ChatSource } from '@/api/types'
+import type { AnySource } from '@/api/types'
 import { LayersIcon } from '@/components/icons'
 import { Alert } from '@/components/ui/alert'
 import { formatCost, formatMoment, formatSeconds } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { AgentSteps } from './AgentSteps.tsx'
 import { AnswerText } from './AnswerText.tsx'
 import type { Exchange } from './chat-context.ts'
 import { CopyButton } from './CopyButton.tsx'
-import { describeSource, formatTimeRange } from './sources.ts'
+import { DownloadReportButton } from './DownloadReportButton.tsx'
+import { describeSource, getShortPlace, getSourceName } from './sources.ts'
 
 const AVATAR =
   'bg-secondary flex size-10 shrink-0 items-center justify-center rounded-full font-bold max-sm:hidden'
@@ -65,12 +67,8 @@ function Metrics({ result }: { result: NonNullable<Exchange['result']> }) {
 }
 
 interface SourceChipsProps {
-  sources: ChatSource[]
+  sources: AnySource[]
   onCite: (number: number) => void
-}
-
-function getShortPlace(source: ChatSource): string | null {
-  return source.page === null ? formatTimeRange(source) : `p. ${source.page}`
 }
 
 function SourceChips({ sources, onCite }: SourceChipsProps) {
@@ -87,7 +85,7 @@ function SourceChips({ sources, onCite }: SourceChipsProps) {
             <span className="bg-secondary flex size-[26px] shrink-0 items-center justify-center rounded-full font-bold">
               {source.number}
             </span>
-            <span className="truncate">{source.filename}</span>
+            <span className="truncate">{getSourceName(source)}</span>
             {getShortPlace(source) && (
               <span className="bg-muted text-muted-foreground shrink-0 rounded-md px-2 py-0.5 text-[13px]">
                 {getShortPlace(source)}
@@ -98,6 +96,16 @@ function SourceChips({ sources, onCite }: SourceChipsProps) {
       ))}
     </ul>
   )
+}
+
+/** What a running answer is waiting for. */
+function getProgress({ answer, steps }: Exchange): string {
+  if (answer) return 'Writing…'
+  if (!steps) return 'Searching your documents…'
+  // The agent sends its answer in one piece at the end, so there is nothing to show yet.
+  return steps.length === 0
+    ? 'The agent is working. This can take up to a minute…'
+    : 'The agent is working on the next step…'
 }
 
 interface ExchangeViewProps {
@@ -112,8 +120,9 @@ export const ExchangeView = memo(function ExchangeView({
   initials,
   onCite,
 }: ExchangeViewProps) {
-  const { id, question, askedAt, answer, status, problem, result } = exchange
+  const { id, question, askedAt, answer, status, problem, steps, result } = exchange
   const sources = result?.sources ?? []
+  const isReport = result?.report ?? false
   const cite = (number: number) => onCite(id, number)
 
   return (
@@ -130,10 +139,13 @@ export const ExchangeView = memo(function ExchangeView({
           )}
         >
           <h2 className="sr-only">Answer</h2>
-          {answer && <AnswerText text={answer} sources={sources} onCite={cite} />}
+          {steps && <AgentSteps steps={steps} isRunning={status === 'running'} />}
+          {answer && (
+            <AnswerText text={answer} sources={sources} onCite={cite} isReport={isReport} />
+          )}
           {status === 'running' && (
             <p className="text-muted-foreground animate-pulse motion-reduce:animate-none">
-              {answer ? 'Writing…' : 'Searching your documents…'}
+              {getProgress(exchange)}
             </p>
           )}
           {status === 'stopped' && (
@@ -142,6 +154,12 @@ export const ExchangeView = memo(function ExchangeView({
             </p>
           )}
           {status === 'failed' && <Alert kind="error">{problem}</Alert>}
+          {result?.textRemoved && (
+            // The server shows only text that names a source. This says that it cut some.
+            <p className="text-muted-foreground border-l-2 pl-3 text-sm">
+              Part of this answer named no source and was removed. The answer may be incomplete.
+            </p>
+          )}
           {result?.refused && (
             <p className="text-muted-foreground text-sm">
               Try other words, or upload a document that covers it.
@@ -149,7 +167,9 @@ export const ExchangeView = memo(function ExchangeView({
           )}
           {result && (
             <div className="flex items-center gap-1.5">
-              {!result.refused && <CopyButton answer={answer} sources={sources} />}
+              {/* A report has its own list of sources, so nothing is added to the copy. */}
+              {!result.refused && <CopyButton answer={answer} sources={isReport ? [] : sources} />}
+              {isReport && <DownloadReportButton report={answer} writtenAt={result.answeredAt} />}
               <Metrics result={result} />
             </div>
           )}

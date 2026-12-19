@@ -1,6 +1,7 @@
 """Reads and writes usage rows. It never commits: that is the service's decision."""
 
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import delete, false, func, select, true, update
@@ -8,10 +9,39 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import UsageLog, User
 
+# Names the lock of count_since() in PostgreSQL. Any number works, if nobody else uses it.
+_COUNT_LOCK = 8_100_001
+
 
 class UsageRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def lock_counts(self) -> None:
+        """Let all other callers of this method wait until our transaction ends.
+
+        An advisory lock: it locks no row, only a number that the callers agree on. So it
+        also protects a limit for all users together, which no single row stands for.
+        """
+        await self._session.execute(select(func.pg_advisory_xact_lock(_COUNT_LOCK)))
+
+    async def count_since(
+        self, operation: str, start_of: Literal["day", "month"], user_id: UUID | None = None
+    ) -> int:
+        """How many rows this operation has since the day or month began, in UTC.
+
+        Without `user_id`: of everybody, also of users who were deleted since.
+        """
+        conditions = [
+            UsageLog.operation == operation,
+            UsageLog.created_at >= func.date_trunc(start_of, func.now(), "UTC"),
+        ]
+        if user_id is not None:
+            conditions.append(UsageLog.user_id == user_id)
+        count = await self._session.scalar(
+            select(func.count()).select_from(UsageLog).where(*conditions)
+        )
+        return count or 0
 
     async def lock_user(self, user_id: UUID) -> None:
         """Let other callers of this method wait until our transaction ends.

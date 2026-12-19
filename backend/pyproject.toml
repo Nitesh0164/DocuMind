@@ -12,6 +12,7 @@ dependencies = [
     "chromadb-client>=1.5.9",
     "email-validator>=2.4.0",
     "fastapi>=0.168.0",
+    "httpx>=0.29.0",
     "langfuse>=5.3.0",
     "llama-index-core>=0.14.26",
     "openai>=3.70.0",
@@ -99,7 +100,6 @@ skip_covered = true # list only files that still have gaps
 
 [dependency-groups]
 dev = [
-    "httpx>=0.29.0",
     "mypy>=2.4.1",
     "pre-commit>=4.7.0",
     "pytest>=9.2.0",
