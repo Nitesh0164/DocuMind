@@ -109,6 +109,8 @@ class AgentAnswer:
     model: str
     model_calls: int
     report: bool = False  # the answer is a report that the report tool has written
+    # Text without a source was taken out of the end of `text`. A report says that itself.
+    text_removed: bool = False
 
 
 def context_bytes(messages: Sequence[ChatMessage], tools: Sequence[ToolSpec] = ()) -> int:
@@ -303,12 +305,14 @@ class AgentService:
             elif result.tool_calls:
                 logger.warning("agent_last_call_asked_for_a_tool")
 
+        text_removed = False
         if final is not None:
             shown, numbers = final.text, list(final.cited)
         else:
             citations = CitationFilter(len(run.sources))
             shown = (citations.feed(text or "") + citations.finish()).strip()
             numbers = citations.cited
+            text_removed = citations.dropped
         cited = tuple(run.sources.all()[number - 1] for number in numbers)
         answer = AgentAnswer(
             text=shown if cited else "",
@@ -318,6 +322,7 @@ class AgentService:
             model=self._llm.model,
             model_calls=budget.model_calls,
             report=final is not None and bool(cited),
+            text_removed=text_removed and bool(cited),
         )
         # Never the question, the answer or a note: they can quote private documents.
         logger.info(

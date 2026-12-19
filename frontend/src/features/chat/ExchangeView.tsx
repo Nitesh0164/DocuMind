@@ -154,6 +154,12 @@ export const ExchangeView = memo(function ExchangeView({
             </p>
           )}
           {status === 'failed' && <Alert kind="error">{problem}</Alert>}
+          {result?.textRemoved && (
+            // The server shows only text that names a source. This says that it cut some.
+            <p className="text-muted-foreground border-l-2 pl-3 text-sm">
+              Part of this answer named no source and was removed. The answer may be incomplete.
+            </p>
+          )}
           {result?.refused && (
             <p className="text-muted-foreground text-sm">
               Try other words, or upload a document that covers it.

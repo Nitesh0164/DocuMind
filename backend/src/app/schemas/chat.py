@@ -137,6 +137,8 @@ class ChatDone(BaseModel):
     cost_is_estimate: bool = False  # true if OpenAI did not tell us every part of it
     # The model that wrote the answer. None if no model was asked: nothing was found.
     model: str | None = None
+    # true: the end of the answer named no source and was removed. It may be incomplete
+    text_removed: bool = False
 
 
 class AgentDone(BaseModel):
@@ -153,6 +155,8 @@ class AgentDone(BaseModel):
     model: str | None = None
     # true: the answer is a report in Markdown, written by the server from checked findings
     report: bool = False
+    # true: the end of the answer named no source and was removed. It may be incomplete
+    text_removed: bool = False
 
 
 class ChatModel(BaseModel):
@@ -203,6 +207,8 @@ class MessageResponse(BaseModel):
     # true: `content` is a report in Markdown. Its text holds no link, image or HTML that
     # the model wrote, so it can be shown as Markdown and saved as a .md file.
     report: bool = False
+    # true: text without a source was removed from the end of this answer when it was written
+    text_removed: bool = False
     created_at: datetime
 
 

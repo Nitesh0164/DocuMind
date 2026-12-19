@@ -122,8 +122,10 @@ async def test_conversations_and_messages(
         "model",
         "steps",
         "report",
+        "text_removed",
         "created_at",
     }
+    assert (question["text_removed"], answer["text_removed"]) == (False, False)
     assert (question["report"], answer["report"]) == (False, False)
     assert (question["steps"], answer["steps"]) == (None, None)  # written without the agent
     assert (question["model"], answer["model"]) == (None, "gpt-6-luna")  # who wrote the answer
@@ -403,3 +405,19 @@ async def test_message_is_a_report_only_if_its_report_step_worked(
 
     question, answer = page.json()["messages"]
     assert (question["report"], answer["report"]) == (False, report)
+
+
+async def test_message_keeps_the_note_that_text_was_removed(
+    client: AsyncClient, alice: Headers, chats: Chats
+) -> None:
+    chat = await chats.add(alice, "About cats")
+    async with chats.sessions() as session:
+        await session.execute(
+            update(Message).where(Message.role == "assistant").values(text_removed=True)
+        )
+        await session.commit()
+
+    page = await client.get(f"{URL}/{chat.id}", headers=alice)
+
+    question, answer = page.json()["messages"]
+    assert (question["text_removed"], answer["text_removed"]) == (False, True)

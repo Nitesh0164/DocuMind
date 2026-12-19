@@ -58,3 +58,6 @@ class Message(IdMixin, CreatedAtMixin, Base):
     # an answer of the agent that needed no tool.
     # none_as_null: Python's None is stored as NULL, not as the JSON value "null".
     steps: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB(none_as_null=True))
+    # True if the citation check took text without a source out of the end of this answer.
+    # The content is what stayed. The page says so, because the answer may be incomplete.
+    text_removed: Mapped[bool] = mapped_column(default=False, server_default=text("false"))

@@ -72,6 +72,7 @@ def to_response(message: Message) -> MessageResponse:
         model=message.model,
         steps=message.steps,
         report=is_report(message),
+        text_removed=message.text_removed,
         created_at=message.created_at,
     )
 

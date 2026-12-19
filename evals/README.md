@@ -149,3 +149,64 @@ Limits of this result:
   100 tokens per second to 12, and writing from 17 tokens per second to 1. Then the app gave up
   waiting (its limit is 120 seconds by default). Too little free memory would fit this pattern, but nobody
   measured the memory at that time.
+
+## The agent with the real model (Phase 8.1g)
+
+`run_evals.py` does not ask the agent. On 2026-12-19 the agent was asked five questions by hand, each
+exactly once, against the real gpt-6-luna and the real Tavily. All numbers below are from
+`results/2026-12-19-agent-manual.json`, which also holds each question, answer, step and usage row.
+
+Configuration of these runs (commit `33da978`):
+
+| Setting | Value |
+|---|---|
+| Model, prompt | gpt-6-luna, `agent@2` |
+| Embeddings | text-embedding-3-small |
+| Model calls in one run | at most 5, a summary counts as one |
+| Cost of one run | at most $0.01 (`AGENT_MAX_COST_USD`), reservations included |
+| Cost of one user in one day | at most $0.025 (`DAILY_COST_LIMIT_USD`) |
+| Time of one run | at most 60 seconds |
+| Web search | Tavily, depth `basic`, off unless the user allows it for this one question |
+| Documents | the three PDFs of `sample_data/`, 45 chunks, one new user |
+
+| Case | Question about | Tools the model chose | Model calls | Time | Cost | Result |
+|---|---|---|---|---|---|---|
+| T1 | Two deadlines after a stolen laptop | `search_documents` | 2 | 5.64 s | $0.00045674 | partial |
+| T2 | A price that no document has | `search_documents` | 2 | 5.27 s | $0.00044287 | pass with a note |
+| T3 | A report on annual leave, with one fact that is missing | `search_documents`, `generate_report` | 2 | 7.49 s | $0.00051819 | pass |
+| T4 | A summary of the security policy | `summarize_document` | 3 | 7.14 s | $0.00076133 | pass |
+| T5 | A public fact from the web | `web_search` | 2 | 5.47 s | $0.00025612 | pass |
+
+- **Cost:** $0.00243525 for the five runs and $0.00032616 for indexing the PDFs, $0.00276141 in all.
+  No usage row is an estimate. Tavily: 1 credit. Before the search, 0 of the 1,000 free credits of
+  the month were used.
+- **T1, partial:** the answer gives the deadline for the Service Desk, with the right page. The
+  deadline for the police is missing. The model wrote 74 more characters without a valid citation,
+  and the citation check removed them. In this run, the user was not told.
+- **T2, pass with a note:** no price was invented and the web was not used. The answer is not the
+  fixed refusal: it says, with a citation, that the manual names the part but no price. This is
+  accepted, because the cited page supports it.
+- **T3:** all three findings are on the pages they cite. The cost of the dental plan is listed under
+  "Not found in the sources". The downloaded file is byte-equal to the saved answer.
+- **T4:** the tool read 6 of the 12 parts of the document, and the step and the answer both say so.
+- **T5:** the answer (2018) cites three web pages. Two of them were read afterwards and state it.
+  The third answered HTTP 403 and is **not verified**.
+- **Every run:** the saved conversation equals the live answer, and the cost in the `done` event
+  equals the sum of the usage rows of the run.
+
+After these runs, one thing was changed: an answer that lost text to the citation check now says
+"Part of this answer named no source and was removed. The answer may be incomplete." The check
+itself is as strict as before. This was tested with a fake model only. T1 was not asked again, so
+no number above includes this change.
+
+Limits of this result:
+
+- **One run per case.** It shows that a case can work, not how often it does.
+- **No real run reached a limit.** The longest took 7.49 of 60 seconds, the most expensive
+  $0.00076133 of $0.01. Timeout, budget and the fifth model call are covered by tests with a fake
+  model only.
+- **T1:** nobody knows if the search found the passage with the police deadline.
+- **T5:** one cited web page is not verified.
+- **Recorded cost, not billed cost.** The costs are the usage rows of DocuMind: tokens that the
+  API reported, times the list prices. The bill of OpenAI was not read.
+- **Small documents,** written for this project.

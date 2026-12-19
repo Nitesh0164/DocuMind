@@ -167,6 +167,7 @@ async def test_events_arrive(client: AsyncClient, service: FakeService) -> None:
                 "cost_usd": "0.00000031",  # and not "3.1E-7"
                 "cost_is_estimate": True,
                 "model": "gpt-6-luna",
+                "text_removed": False,
             },
         ),
     ]
@@ -435,6 +436,7 @@ async def test_steps_of_the_agent_arrive_as_events(
     assert done[0] == "done"
     assert done[1]["cost_usd"] == "0.0021"
     assert done[1]["report"] is False
+    assert done[1]["text_removed"] is False
     assert done[1]["sources"] == [
         {
             "kind": "passage",
@@ -595,3 +597,17 @@ async def test_done_says_if_the_answer_is_a_report(
     assert text == ("text", {"text": report})  # as text in JSON, never as a page
     assert done[1]["report"] is True
     assert response.headers["content-type"] == "text/event-stream; charset=utf-8"
+
+
+async def test_done_says_if_text_without_a_source_was_removed(
+    client: AsyncClient, service: FakeService
+) -> None:
+    service.steps = [
+        ChatText(text="Cats sleep [1]."),
+        AGENT_DONE.model_copy(update={"text_removed": True}),
+    ]
+
+    response = await client.post(URL, json={"question": "Why?", "agent": True})
+
+    _, done = events(response)
+    assert done[1]["text_removed"] is True

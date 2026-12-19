@@ -365,6 +365,31 @@ describe('the steps of the agent', () => {
   })
 })
 
+describe('an answer of the agent that lost text', () => {
+  const REMOVED = /^Part of this answer named no source and was removed/
+
+  it('says so when it arrives', async () => {
+    backendWith(() => answerWith('Cats sleep [1]', { text_removed: true }, [SEARCHED]))
+    await askTheAgent()
+
+    await screen.findByText(COMPLETE)
+    expect(screen.getByText(REMOVED)).toBeVisible()
+    expect(steps().getByRole('listitem')).toHaveTextContent('Document search')
+  })
+
+  it.each([
+    [true, 1],
+    [false, 0],
+    [undefined, 0],
+  ])('says so again after a reload (%s)', async (text_removed, notes) => {
+    savedChat({ steps: [SEARCHED], sources: [PASSAGE], text_removed })
+    openApp('/chats/one')
+
+    await screen.findByText('They sleep', { exact: false })
+    expect(screen.queryAllByText(REMOVED)).toHaveLength(notes)
+  })
+})
+
 describe('the sources of the agent', () => {
   it('say if they are a passage, a summary or a web page', async () => {
     backendWith(() => answerWith('See [1], [2] and [3].', { sources: [PASSAGE, SUMMARY, WEB] }))

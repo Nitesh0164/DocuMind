@@ -338,6 +338,7 @@ class ChatService:
                 content=REFUSAL if refused else "".join(pieces).strip(),
                 sources=[source.model_dump(mode="json") for source in sources],
                 model=llm.model if passages else None,
+                text_removed=citations.dropped,
             ),
             sources,
         )
@@ -409,6 +410,7 @@ class ChatService:
             sources=[source.model_dump(mode="json") for source in sources],
             model=result.model,
             steps=[step.model_dump(mode="json") for step in steps],
+            text_removed=result.text_removed,
         )
         chat_id = await self._store(user_id, session_id, question, answer)
         # After saving: the user has paid for the answer, so nothing may stop it now.
@@ -435,6 +437,7 @@ class ChatService:
             cost_is_estimate=is_estimate,
             model=result.model,
             report=result.report,
+            text_removed=result.text_removed,
         )
 
     async def _read_cost(self, user_id: UUID, execution_id: str) -> tuple[Decimal | None, bool]:
@@ -461,6 +464,7 @@ class ChatService:
             refused=not sources,
             sources=sources,
             model=answer.model,
+            text_removed=answer.text_removed,
         )
 
     async def _store(

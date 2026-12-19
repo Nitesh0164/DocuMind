@@ -114,6 +114,7 @@ export function ChatProvider({ children }: { children: ReactNode }) {
         refused: done.refused,
         sources: done.sources,
         report: done.report ?? false,
+        textRemoved: done.text_removed ?? false,
         model: done.model,
         metrics: {
           latencyMs: performance.now() - startedAt,

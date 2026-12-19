@@ -24,6 +24,7 @@ export function toExchanges(pages: SavedChatPage[]): Exchange[] {
           refused: message.refused,
           sources: message.sources,
           report: message.report ?? false,
+          textRemoved: message.text_removed ?? false,
           model: message.model,
         },
       })

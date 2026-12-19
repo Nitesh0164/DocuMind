@@ -481,3 +481,30 @@ async def test_report_through_the_api_is_text_in_an_event_and_the_history_marks_
     assert "<script>" not in answer["content"]
     assert r"\<script\>" in answer["content"]
     assert theirs.status_code == 404
+
+
+async def test_agent_answer_that_lost_its_end_says_so_now_and_in_the_history(
+    setup: Setup, user: UUID
+) -> None:
+    openai = FakeOpenAI(searches(), says("Cats sleep 15 hours [1]. Dogs never sleep."))
+
+    _, text, done = await ask(setup.service(openai), user)
+
+    assert (text, done.text_removed, done.refused) == ("Cats sleep 15 hours [1]", True, False)
+    _, saved = await setup.messages()
+    assert (saved.content, saved.text_removed) == (text, True)
+    history = await ChatHistoryService(setup.sessions).get_session(user, done.session_id, 10, None)
+    assert [message.text_removed for message in history.messages] == [False, True]
+
+
+async def test_report_and_whole_answer_have_nothing_removed(setup: Setup, user: UUID) -> None:
+    # A report leaves statements without a source out as well. It says so in its own text.
+    report = FakeOpenAI(searches(), reports("Cats sleep 15 hours [1].", "Dogs never sleep."))
+    whole = FakeOpenAI(searches(), says("Cats sleep 15 hours [1]."))
+
+    _, text, first = await ask(setup.service(report, report=True), user)
+    _, _, second = await ask(setup.service(whole), user)
+
+    assert (first.report, first.text_removed) == (True, False)
+    assert "1 statements were left out" in text
+    assert second.text_removed is False

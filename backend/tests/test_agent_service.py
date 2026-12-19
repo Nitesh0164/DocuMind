@@ -787,3 +787,23 @@ async def test_no_call_is_above_the_limit_whatever_the_size_of_a_result(
     assert ("tools" in world.openai.requests[1]) is offered_again
     assert len(steps) == (2 if offered_again else 1)
     assert not result.refused
+
+
+@pytest.mark.parametrize(
+    ("text", "removed"),
+    [
+        ("Three months [1]. Tell the police within a day.", True),
+        ("Three months [1]. The rent is 900 euros [7].", True),
+        ("Three months [1].", False),
+        ("Everybody knows that.", False),  # a refusal: there is nothing left to warn about
+        ("NO_ANSWER", False),
+    ],
+)
+async def test_answer_says_if_text_without_a_source_was_taken_out(text: str, removed: bool) -> None:
+    world = World(searches(), says(text))
+
+    _, result = await world.run()
+
+    assert result.text_removed is removed
+    assert "police" not in result.text  # and the check itself is as strict as before
+    assert "900" not in result.text

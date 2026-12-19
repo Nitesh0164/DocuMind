@@ -4493,3 +4493,210 @@ or report of gpt-6-luna has been on this page yet. That is step 8.1g, and it nee
   `getReportFilename()` moved into `steps.ts` and `report.ts`.
 - **Behind an open dialog, the page is hidden from screen readers.** A test that looks for the
   conversation by its role must ask for hidden elements.
+
+## 2026-12-19 — Phase 8.1g: The agent with the real model
+
+**Built:** No code. Five real runs of the agent, one per approved case, against gpt-6-luna and Tavily.
+Each was checked by hand: tools, citations, facts, time, saved history and recorded cost. The
+measured values are in `evals/results/2026-12-19-agent-manual.json`.
+
+**Files:** `evals/results/2026-12-19-agent-manual.json` (new), this entry. Nothing else changed.
+
+**How it was done:**
+1. The containers `api`, `worker` and `frontend` were rebuilt one after the other. The old ones were
+   from before Phase 8.1 and had no agent in them.
+2. One `GET /usage` to Tavily, from inside the container: plan "Researcher", 0 of 1,000 credits used.
+3. A new user, `agent-eval-20261219@example.com`, got the three sample PDFs (45 chunks).
+4. T1, T2, T4 and T5 were asked through the API by a script that asks once and never again. T3 was
+   asked through the real page in Chrome, so the same run also tested the download.
+5. After the runs, everything else was read for free: usage rows, logs, the history, and the PDF
+   pages that the answers cite.
+
+**Results:**
+
+| Case | What | Tools | Calls | Time | Cost | Verdict |
+|---|---|---|---|---|---|---|
+| T1 | Document search | search_documents | 2 | 5.6 s | $0.00045674 | partial |
+| T2 | Not in the documents | search_documents | 2 | 5.3 s | $0.00044287 | pass with a note |
+| T3 | Report and download | search_documents, generate_report | 2 | 7.5 s | $0.00051819 | pass |
+| T4 | Summary | summarize_document | 3 | 7.1 s | $0.00076133 | pass |
+| T5 | Web search | web_search | 2 | 5.5 s | $0.00025612 | pass |
+
+The five runs cost $0.00243525, and indexing the PDFs $0.00032616: $0.00276141 in all. No row is an
+estimate. Tavily: 1 credit, as its own answer says (`credits: 1.0`).
+
+**What each run showed:**
+- **T1** answered "within one hour" for the Service Desk, with the right page. The police deadline
+  (24 hours, employee handbook, page 9) is missing. The log says `uncited_text_dropped`, 74
+  characters: the model wrote more, without a valid citation after it, and the citation check took
+  it out. The user sees a shorter answer and is not told. I do not know if the passage of page 9 was
+  among the five that the search found: that is not logged, and asking again would cost money.
+- **T2** invented no price and did not use the web. But it did not refuse either: it said, with a
+  citation, that the manual names the battery and no price. `refused` is false.
+- **T3** has three findings, all correct and all on the pages they cite. The dental cost is under
+  "Not found in the sources". The file from the download button is byte-equal to the saved message.
+  After a reload the page shows the same report, the same steps and the button again.
+- **T4** read 6 of 12 parts, and both the step and the answer say so. All statements are on pages 1
+  to 5, which are those parts. The summary was a model call of its own, so the run had three.
+- **T5** searched the web once and answered 2018, with three https sources. Each link has
+  `target="_blank"`, `rel="noopener noreferrer nofollow"` and no referrer.
+
+**For every run:** the history equals the live answer (text, sources, steps, report, refused). The
+`cost_usd` of `done` equals the sum of the usage rows of the run. The logs hold no word of a
+question. No run came near a limit: at most 3 of 5 calls, 7.5 of 60 seconds, $0.00076 of $0.01,
+12,689 of 16,384 bytes.
+
+**Key concepts:**
+- **Precision before recall:** the citation check shows only what has a source. T1 is what that
+  costs: a true sentence was removed, and the answer became incomplete.
+- **Abstention:** not answering is a correct result. T2 shows two forms of it: the fixed refusal, and
+  a cited "the document does not say". Only the first one sets `refused`.
+- **A manual evaluation is not a benchmark:** one run per case shows that something can work, not
+  how often it does. The same question can go differently tomorrow.
+- **Recorded cost and billed cost:** we multiply the tokens that the API reports by the list price.
+  The bill is a different system. They should agree, but only the dashboard of OpenAI can say so.
+
+**Decisions:**
+- **Five hand-picked cases, once each.** Rejected: an agent mode for `run_evals.py`. It would be new
+  code, and 20 questions at up to $0.01 each.
+- **Nothing was repeated,** also not T1. A second try after the result is known would only be done
+  to get a better number.
+- **One user for all runs.** Its daily limit of $0.025 was the hard limit of the whole evaluation.
+
+**Limits of this evaluation:**
+- One run per case. No run tested a limit: timeout, budget, the fifth call or a full context are
+  covered by unit and integration tests only.
+- The web pages of T5 were not opened. "2018" is right, but that the pages say so was not checked.
+- The traces in Langfuse and the bill of OpenAI were not read.
+- The sample documents are small and written for this project.
+
+**Open, for you to decide (nothing was changed):**
+1. T1: should the user be told when text without a source was removed? Today only the log says it.
+2. T2: is a cited "the documents do not say" good enough, or must it be the fixed refusal?
+3. T3 lists the sources [2] and [5] as the same file and page. They are two passages of one page.
+
+**Commands:**
+```
+docker compose up -d --build api      # then worker, then frontend, one at a time
+docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+# select request_id, operation, cost_usd from usage_logs order by created_at desc limit 20;
+```
+
+**Interview Q&A:**
+1. *How did you test an LLM agent with almost no money?* Mocks for everything that has a rule:
+   limits, budgets, isolation, citations. Then five real runs for what a mock cannot show: does the
+   model choose the right tool and follow the prompt. They cost a quarter of a cent.
+2. *What did the real runs find that the tests did not?* That the model sometimes writes a true
+   sentence without a citation, and the filter then removes it without a word to the user. The
+   tests check that such text is removed. Only a real run shows how often that hurts.
+3. *How do you know what a run really cost?* Every call writes a usage row before and after it,
+   with the ID of the run. The sum of these rows is the cost, and the API returns the same number
+   in `done`. Money that is only reserved shows as an estimate; here there was none.
+
+**Gotchas:**
+- **The running containers were 14 hours old and had no agent.** `docker compose ps` said
+  "healthy". Only a look inside (`ls` of the agent folder, `echo $AGENT_ENABLED`) showed it.
+- **`$$` in SQL inside `sh -c '...'` becomes the process ID.** The queries went into a file that
+  is piped into `psql`.
+- **A secret can be checked without being shown:** `[ -n "$TAVILY_API_KEY" ] && echo set`.
+- **The script for the paid run was tried dry first.** Login, checkbox and selectors were run
+  against the real page without a question, so the one paid question could not fail on a typo.
+
+## 2026-12-19 — Phase 8.1g: A warning for removed text, and the results in the README
+
+**Built:** The three open points of the real runs are decided. An answer that lost text to the
+citation check now says so, live and after a reload. The citation check itself did not change.
+The measured results of the agent are in `evals/README.md`. Two of the three web pages of T5 were
+read and state the year; the third could not be read.
+
+**Files:**
+- Backend: `services/citations.py` (`dropped`), `services/agent/service.py`, `services/chat.py`,
+  `services/chat_history.py`, `schemas/chat.py`, `models/chat.py`, new migration
+  `migrations/versions/20261219_0600_add_message_text_removed.py`.
+- Frontend: `api/types.ts`, `features/chat/chat-context.ts`, `ChatProvider.tsx`, `saved-chat.ts`,
+  `ExchangeView.tsx`.
+- Tests: `test_citations.py`, `test_agent_service.py`, `test_chat_routes.py`, and in
+  `tests/integration/`: `test_chat.py`, `test_chat_agent.py`, `test_chat_history.py`,
+  `test_migrations.py`. Frontend: `chat.test.tsx`, `agent.test.tsx`.
+- Docs: `evals/README.md`, `evals/results/2026-12-19-agent-manual.json`, this entry.
+
+**How it works:**
+1. `CitationFilter.finish()` already removed text at the end that no citation follows, and wrote
+   `uncited_text_dropped` to the log. Now it also sets `dropped = True`.
+2. The normal chat and the agent copy this into `text_removed` of the `done` event, and into the
+   new column `messages.text_removed`.
+3. The history returns `text_removed` with each message.
+4. The page shows one grey line under such an answer: "Part of this answer named no source and was
+   removed. The answer may be incomplete." The removed text itself is never sent or saved.
+
+No warning in three cases: nothing was cited at all (that is the refusal, which says more), text
+*before* a citation (it is shown, not removed), and a report (it lists what it left out itself).
+
+**The three decisions:**
+1. **T1:** warn the user, keep the check strict. Done as above.
+2. **T2:** a cited "the documents do not say this" is a correct answer, if the cited passage
+   supports it. No code change.
+3. **T3:** two passages of one page stay two sources. No code change.
+
+**The web pages of T5:** read with a plain fetch, which is free and is not a search.
+Source 1 says "The GDPR has been applicable from May 2018 onward", source 2 "has applied since
+25 May 2018". Source 3 answered HTTP 403. So 2 of 3 are verified, and one is not.
+
+**Key concepts:**
+- **Fail loud, not silent:** a safety filter that removes something should say that it did. The
+  user can then ask again, or open the source. Before, only the log knew.
+- **A flag, not the text:** the page learns *that* something was removed, never *what*. The removed
+  text is exactly the text that we do not trust.
+- **Additive migration:** a new column that is `NOT NULL` with a default in the database. Old rows
+  read as `false`, and old code that does not name the column can still insert. PostgreSQL keeps
+  such a default in its catalog, so no row is rewritten and the table is not locked for long.
+- **Old data stays honest:** the T1 answer in the database reads `false`. That means "not
+  recorded", because it was written before the column. I did not set it by hand.
+
+**Decisions:**
+- **A column, not a key inside `steps` or `sources`.** Rejected: `steps` is NULL for the normal
+  chat, which loses text in the same way, and `sources` is a list of citations. A flag about the
+  message belongs to the message.
+- **One fixed sentence in the page.** Rejected: to add the sentence to the answer text on the
+  server. It would be saved as if the model had written it, copied with the answer, and be
+  English for ever.
+- **The README of the evals, not a new one in the root.** There is no `README.md` in the root:
+  PLAN.md has it in Phase 11.1. `evals/README.md` is where the other measured results are.
+- **No rebuild of the containers.** Free memory was 0.9 GB. The running API is the old code, and
+  it works with the new column. The warning appears after the next build.
+
+**Commands:**
+```
+# backend/
+uv run alembic upgrade head          # adds messages.text_removed
+uv run pytest tests/test_citations.py tests/test_agent_service.py tests/test_chat_routes.py
+uv run pytest -m integration tests/integration/test_chat.py tests/integration/test_chat_agent.py \
+  tests/integration/test_chat_history.py tests/integration/test_migrations.py
+# frontend/
+npm run lint && npm test && npm run build
+# to see the warning in the real page (when memory allows), from the root, one at a time:
+docker compose up -d --build api
+docker compose up -d --build frontend
+```
+
+**Interview Q&A:**
+1. *Your citation filter removes text. How does the user know?* The `done` event and the saved
+   message carry `text_removed`. The page shows one line under the answer. The filter is as strict
+   as before: we tell the user about the gap, we do not fill it.
+2. *Why not show the removed text greyed out?* Because it has no source. Showing it "with a
+   warning" is how unsupported claims get read and believed. Also, the server never sends it, so
+   a changed client cannot show it either.
+3. *How do you add a `NOT NULL` column to a table that is in use?* With a default in the database.
+   Then old rows have a value, old code can insert without naming the column, and new code can
+   be deployed after the migration. A test migrates an old database with rows in it, and compares
+   every row before and after.
+
+**Gotchas:**
+- **A test that compares the whole `done` event** failed when the event got one more key. Fixed
+  by adding the key to the expected value, not by loosening the comparison.
+- **The older migration test went to "head"** and compared rows. With one more migration, "head"
+  has one more column. The test now leaves the newer column out of its comparison.
+- **`done.text` had no full stop:** the filter shows text up to the citation, so "Cats sleep [1]."
+  with a dropped end becomes "Cats sleep [1]". My first expected value was wrong, not the code.
+- **Backup before the migration:** `pg_dump -Fc`, restored into a scratch database and compared
+  by counts and a checksum of the messages, then the scratch database was dropped.

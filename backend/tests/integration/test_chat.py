@@ -546,3 +546,31 @@ async def test_equal_request_ids_at_the_same_moment_never_mix_costs(
     )
     assert shown == recorded
     assert [estimate for _, estimate in shown].count(True) == 1
+
+
+async def test_answer_that_lost_its_end_says_so_and_stays_cut(setup: Setup, user: UUID) -> None:
+    openai = FakeOpenAI(
+        StreamedAnswer("Cats sleep [1]. ", "Dogs never sleep.").response(),
+        StreamedAnswer("Cats sleep [1].").response(),
+        StreamedAnswer("Everybody knows that.").response(),
+    )
+    service = setup.service(openai)
+
+    cut_text, cut = await ask(service, user)
+    whole_text, whole = await ask(service, user)
+    _, refused = await ask(service, user)
+
+    # The sentence without a source is still not shown and not saved. Only the flag is new.
+    assert (cut_text, cut.text_removed, cut.refused) == ("Cats sleep [1]", True, False)
+    assert (whole_text, whole.text_removed) == ("Cats sleep [1].", False)
+    assert (refused.refused, refused.text_removed) == (True, False)
+    saved = await setup.messages()
+    assert [(m.role, m.text_removed) for m in saved] == [
+        (MessageRole.USER, False),
+        (MessageRole.ASSISTANT, True),
+        (MessageRole.USER, False),
+        (MessageRole.ASSISTANT, False),
+        (MessageRole.USER, False),
+        (MessageRole.ASSISTANT, False),
+    ]
+    assert "Dogs" not in saved[1].content

@@ -101,3 +101,27 @@ def test_citations_can_be_taken_out_of_a_text(
     text: str, sources: int, rest: str, valid: list[int]
 ) -> None:
     assert split_citations(text, sources) == (rest, valid)
+
+
+@pytest.mark.parametrize(
+    ("answer", "dropped"),
+    [
+        ("A [1]. B without a source.", True),
+        ("A [1]. B [7].", True),  # a number that no passage has is no source
+        ("A [1]. B [2].", False),
+        ("A [1].", False),  # a full stop is not text
+        ("Not all was read. A [1].", False),  # nothing was taken out: a source follows
+        # Without any source there is no answer at all, and the user gets the refusal.
+        ("Everybody knows that.", False),
+        ("NO_ANSWER", False),
+        ("", False),
+    ],
+)
+def test_filter_says_if_it_took_text_out_of_an_answer(answer: str, dropped: bool) -> None:
+    citations = CitationFilter(3)
+    citations.feed(answer)
+    assert citations.dropped is False  # only the end can tell
+
+    citations.finish()
+
+    assert citations.dropped is dropped

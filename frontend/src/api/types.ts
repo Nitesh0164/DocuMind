@@ -128,6 +128,8 @@ export interface ChatDone {
   model?: string | null
   /** True if the answer is a report in Markdown. Only the agent writes one. */
   report?: boolean
+  /** True if the end of the answer named no source and was removed by the server. */
+  text_removed?: boolean
 }
 
 /** A list that comes in pages. `next_cursor` leads to the next one. null on the last one. */
@@ -160,6 +162,8 @@ export interface SavedMessage {
   steps?: ChatStep[] | null
   /** True if `content` is a report in Markdown. */
   report?: boolean
+  /** True if text without a source was removed from the end of this answer. */
+  text_removed?: boolean
   created_at: string
 }
 

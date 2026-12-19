@@ -24,6 +24,8 @@ export interface Exchange {
     sources: AnySource[]
     /** True if the answer is a report in Markdown, which can be saved as a file. */
     report?: boolean
+    /** True if the server removed text without a source. The answer may be incomplete. */
+    textRemoved?: boolean
     /** The model that wrote it, if the server says so. */
     model?: string | null
     /** Missing for saved answers, because the server does not tell us. */

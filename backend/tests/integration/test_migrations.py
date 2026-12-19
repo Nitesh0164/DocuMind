@@ -176,7 +176,8 @@ async def add_conversation(connection: AsyncConnection) -> None:
 
 async def test_steps_are_added_without_touching_old_conversations(db_engine: AsyncEngine) -> None:
     """Starts with the database as it was before, and a conversation in it."""
-    rows = "SELECT to_jsonb(t) - 'steps' FROM {} t ORDER BY 1"
+    # "head" is later than this step now, so the column of the next one is left out too.
+    rows = "SELECT to_jsonb(t) - 'steps' - 'text_removed' FROM {} t ORDER BY 1"
     steps = "SELECT steps FROM messages ORDER BY sequence"
     async with db_engine.connect() as connection:
         transaction = await connection.begin()
@@ -229,3 +230,49 @@ async def test_database_refuses_steps_that_are_not_a_list(
         await connection.execute(insert, {"steps": None})
         with pytest.raises(IntegrityError, match="ck_messages_steps_is_list"):
             await connection.execute(insert, {"steps": steps})
+
+
+async def test_note_about_removed_text_is_added_without_touching_old_answers(
+    db_engine: AsyncEngine,
+) -> None:
+    """Starts with the database as it was before, and a conversation in it."""
+    rows = "SELECT to_jsonb(t) - 'text_removed' FROM {} t ORDER BY 1"
+    removed = "SELECT text_removed FROM messages ORDER BY sequence"
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        await connection.run_sync(migrate, "7c1e94a2b6d3")
+        await add_conversation(connection)
+        question = {"role": "user", "content": "How long?", "sources": "[]", "model": None}
+        source = '[{"number": 1, "filename": "old.pdf", "page": 4}]'
+        answer = {"role": "assistant", "content": "Long [1].", "sources": source, "model": "m"}
+        await connection.execute(text(OLD_MESSAGE), [question, answer])
+
+        async def read() -> list[Any]:
+            return [
+                (await connection.scalars(text(rows.format(table)))).all()
+                for table in ("users", "chat_sessions", "messages")
+            ]
+
+        before = await read()
+        assert [len(table) for table in before] == [1, 1, 2]
+
+        await connection.run_sync(migrate, "head")
+        assert await read() == before
+        # Nobody knows of removed text in an old answer, so it reads as "none".
+        assert (await connection.scalars(text(removed))).all() == [False, False]
+        # Code from before the migration does not name the column. It still works.
+        await connection.execute(text(OLD_MESSAGE), [question | {"content": "And now?"}])
+        assert (await connection.scalars(text(removed))).all() == [False, False, False]
+        with pytest.raises(IntegrityError, match="text_removed"):
+            async with connection.begin_nested():
+                await connection.execute(text("UPDATE messages SET text_removed = NULL"))
+        await connection.execute(
+            text("UPDATE messages SET text_removed = true WHERE role = 'assistant'")
+        )
+
+        await connection.run_sync(migrate, "7c1e94a2b6d3")
+        after = await read()
+        assert after[:2] == before[:2]
+        assert len(after[2]) == 3
+        assert all(row in after[2] for row in before[2])  # the answer lost only this note
+        await transaction.rollback()
