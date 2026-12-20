@@ -19,6 +19,8 @@
   --highlight: #fff1a8;
   /* The one colour of bars in a chart. The design has none: black bars would read as text. */
   --chart: #257de0;
+  /* The thumb of the slim scrollbars, while they are seen. A little darker than a border. */
+  --scrollbar: #c5c7cc;
 
   /* Two differences from the design. Its edge of form fields is hard to see (contrast 1.4:1,
      but 3:1 is needed), and it shows no errors. Red text needs a contrast of 4.5:1. */
@@ -45,6 +47,44 @@
   --color-chart: var(--chart);
   --color-input: var(--input);
   --color-destructive: var(--destructive);
+}
+
+/*
+ * A slim, quiet scrollbar for the sidebar and the lists inside it: only a rounded thumb, no
+ * arrows and no track. It is seen while the box scrolls (markScrolling() in lib/scrolling.ts
+ * sets data-scrolling) and while the pointer is on the thumb, so that it can be dragged.
+ */
+@utility scrollbar-slim {
+  /* Chrome, Edge and Safari. A scrollbar that is styled like this is drawn from these rules
+     alone, so it has no arrows. */
+  &::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  &::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  &::-webkit-scrollbar-thumb {
+    background-color: transparent;
+    border-radius: 3px;
+  }
+  &[data-scrolling]::-webkit-scrollbar-thumb,
+  &::-webkit-scrollbar-thumb:hover,
+  &::-webkit-scrollbar-thumb:active {
+    background-color: var(--scrollbar);
+  }
+
+  /* Firefox knows only the standard properties. Chrome must not get them: with them it
+     draws its own scrollbar again, with arrows, and ignores the rules above. */
+  @supports not selector(::-webkit-scrollbar) {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+
+    &[data-scrolling],
+    &:hover {
+      scrollbar-color: var(--scrollbar) transparent;
+    }
+  }
 }
 
 @layer base {

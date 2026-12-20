@@ -113,13 +113,16 @@ describe('the list of documents', () => {
     expect(await screen.findByText('You have no documents yet')).toBeVisible()
   })
 
-  it('shows only a few in the sidebar, with a way to the others', async () => {
+  it('shows them in the sidebar too, in a list that scrolls, with a way to this page', async () => {
     backendWith([1, 2, 3, 4, 5, 6].map((number) => aDocument({ filename: `${number}.pdf` })))
     openApp('/documents')
     await mainList()
 
     const sidebar = within(screen.getByRole('navigation', { name: 'Main' }))
-    expect(sidebar.getAllByRole('listitem')).toHaveLength(5)
+    // All six are there. Three are seen at a time: see src/layout/sidebar.test.tsx.
+    expect(
+      within(sidebar.getByRole('list', { name: 'My documents' })).getAllByRole('listitem'),
+    ).toHaveLength(6)
     expect(sidebar.getByRole('link', { name: /See all documents/ })).toBeVisible()
   })
 })
