@@ -3,9 +3,12 @@
 
 .DEFAULT_GOAL := help
 .PHONY: help install hooks dev dev-backend dev-frontend test test-integration test-all \
-	lint migrate migration infra up watch down
+	coverage-services lint migrate migration infra up watch down
 
 UV := uv --directory backend run
+# Every file in app/services must be tested at least this much, in percent. The total of
+# all files has its own limit: fail_under in backend/pyproject.toml.
+SERVICES_MIN_COVERAGE := 80
 NPM := npm --prefix frontend
 
 help:
@@ -15,6 +18,7 @@ help:
 	@echo make test     - run the tests that need no Docker, with coverage
 	@echo make test-integration - test the running Docker stack
 	@echo make test-all - run every test with coverage, needs make up first
+	@echo make coverage-services - check the coverage of each service file after make test-all
 	@echo make lint     - run linters, format check, type checks and frontend build
 	@echo make migrate  - apply database migrations
 	@echo make migration name=add_something - draft a migration from model changes
@@ -50,9 +54,16 @@ test-integration:
 	$(UV) pytest -m integration
 
 # Needs `make up` first. The -m replaces the "not integration" in pyproject.toml.
+# Then each service file is checked alone, so a good total cannot hide a badly tested one.
 test-all:
 	$(UV) pytest --cov -m "integration or not integration"
+	$(MAKE) coverage-services
 	$(NPM) test
+
+# Reads what the last `pytest --cov` measured. Only after test-all: many services work on
+# PostgreSQL and Redis, so the tests without Docker cannot reach them.
+coverage-services:
+	$(UV) python tools/service_coverage.py --min $(SERVICES_MIN_COVERAGE)
 
 lint:
 	$(UV) ruff check --config pyproject.toml . ../evals ../finetune ../sample_data

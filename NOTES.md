@@ -5540,3 +5540,155 @@ docker compose exec postgres psql -U documind -d documind -c "UPDATE users SET r
 **Not verified:** the page against the real running API. The containers still run Phase 8
 code and were not rebuilt. The browser check used the built frontend with invented numbers
 answered inside the test script.
+
+## 2026-12-19 — Phase 9.3: Test coverage of every backend service
+
+**Built:** Coverage is now measured for each file in `app/services` alone, and `make test-all`
+fails if one of them is below 80%. 104 new tests cover logic and error handling that no test
+reached before. No production code was changed. No new package, no migration.
+
+**Final coverage (one `make test-all`, 13.5 minutes):** 2,130 backend tests passed, 2 skipped,
+0 failed. Total 96.23%. Frontend: 211 passed. All 31 service files are at 96.1% or more:
+
+| Service file | Coverage |
+|---|---|
+| `ingestion.py` | 96.1% |
+| `agent/web_tool.py`, `agent/run.py` | 97.1% |
+| `agent/service.py` | 97.3% |
+| `agent/tools.py` | 98.2% |
+| `agent/document_tools.py`, `chat.py` | 98.9% |
+| `llm.py` | 99.2% |
+| the other 23 files | 100% |
+
+The percentage counts lines and both outcomes of every `if` (branch coverage).
+`make test` (no Docker): 1,726 passed, 2 skipped, total 82.21%.
+
+**Found on the way (reported separately, as asked):**
+- **The quality gate was already broken.** Before this step, `make test` ended with
+  "Required test coverage of 80.0% not reached. Total coverage: 79.91%". The code of Phase 9
+  (cursors, answer cache, admin) had only tests with real databases, so the tests without
+  Docker fell below the rule. Nobody saw it, because the phases ran targeted tests only. It is
+  fixed with real unit tests, not by lowering the rule.
+- **No bug in the product code.** Every new test of an error path passed against the code as
+  it is. The failures on the way were mistakes in my own tests.
+- **One thing to know, not a bug today:** if a chat is deleted while its answer is written, the
+  answer is paid and recorded, the user gets `ChatNotFoundError` at the end, and nothing is
+  saved. No route deletes chats today, so nobody can reach this. A future "delete chat" route
+  must think about it.
+
+**Files:**
+- New: `backend/tools/service_coverage.py` (the per-file check), `backend/tests/test_service_coverage.py`,
+  `tests/test_cursors.py`, `tests/test_answer_cache.py`, `tests/test_image_description.py`,
+  `tests/test_video_description.py`, `tests/media_fakes.py`.
+- Changed tests: `tests/test_agent_document_tools.py`, `tests/test_chat_agent.py`,
+  `tests/test_embeddings.py`, `tests/integration/test_answer_cache.py`, `test_agent_tools.py`,
+  `test_chat.py`, `test_documents.py`, `test_retrieval.py`.
+- Changed: `Makefile` (`SERVICES_MIN_COVERAGE := 80`, target `coverage-services`, called by
+  `test-all`), `backend/pyproject.toml` (mypy and pytest know the folder `tools`).
+
+**How it works:**
+1. `pytest --cov` writes what ran into the file `backend/.coverage`.
+2. `tools/service_coverage.py` loads that file with the coverage library, makes its JSON
+   report, and reads `percent_covered` for every file below `app/services`.
+3. A service file on disk that is missing in the report counts as 0%: no test loaded it.
+4. It prints all files, the worst first, and exits with 1 if one is below the limit, with 2 if
+   there is no coverage data (a missing measurement must not look like a pass).
+5. `make test-all` = all tests with coverage, then `make coverage-services`, then the frontend
+   tests. The total limit (`fail_under = 80` in `pyproject.toml`) stays as it was.
+6. The per-file check is not part of `make test`. Services like `documents.py` or
+   `cost_guard.py` are about transactions and locks in PostgreSQL. Tests without Docker
+   cannot reach them honestly, only with mocks that prove nothing.
+
+**What the new tests check (the meaningful part):**
+- **Cursors:** exact round trip with microseconds, other time zones become the same moment in
+  UTC, and 17 kinds of text that we did not make are refused with 422.
+- **Answer cache without Redis:** every change of what an answer depends on changes the key;
+  the key never holds the question; a strange value, a Redis error and a Redis that never
+  answers are all a miss; cancelling a request is not swallowed.
+- **Image description:** paid once and reused; a refusal of the model is never saved or cited;
+  a cut-off text says so; the budget is checked before OpenAI is asked.
+- **Video description:** all speech is bought before the pictures; each text is saved right
+  after it is paid; a second attempt buys only what is missing; the worker can stop before
+  each paid request; a video with nothing to hear and see is refused.
+- **Error handling with the real database:** a cache with a bug is skipped; a saved answer
+  that cannot be read is a miss; a cache hit is answered even if its usage row cannot be
+  written; web-search results are returned even if their row cannot be settled; a failed
+  search reports its own error; a ready video whose file is gone is a 404 with an error log.
+- **Concurrency:** a chat that disappears while its answer is written leaves no orphan messages.
+
+**Lines that are still not run, and why they are left:**
+- `ingestion.py` 218–220: the database fails at the very moment when a claim is ended.
+  269, 282: "there is no image/video describer", a wiring error that cannot happen in the app.
+  376: old vectors cannot be deleted after a re-index (only logged).
+- `agent/*`: single guards for "no room left" and "too many sources", and the timeout before
+  the first step. `chat.py` 448: a guard that its only caller already makes unreachable.
+- I did not write tests for these only to reach 100%. They would need heavy mocking of one
+  line each.
+
+**Key concepts:**
+- **Line and branch coverage:** line coverage asks "did this line run". Branch coverage also
+  asks "was this `if` both true and false". `branch = true` is stricter and finds an `if`
+  whose `else` side was never tested.
+- **Coverage is not correctness:** it shows which code never ran in a test. It says nothing
+  about whether the assertions are good. 100% with weak assertions is worth less than 90%
+  with strong ones.
+- **Per-file threshold:** a total is an average. One file at 30% can hide behind twenty files
+  at 100%. A limit per file closes that hole for the layer with the business logic.
+- **Test double (fake):** a small working replacement, like `FakeTexts` that keeps bought
+  texts in a dict. It is not a mock that only records calls: the code under test really uses it.
+- **Unit vs integration test:** a unit test runs one piece with fakes and needs no Docker. An
+  integration test uses the real PostgreSQL and Redis. Locks and transactions can only be
+  proven by the second kind.
+- **Fail-safe error handling:** "never raises" helpers (settle a usage row, record a cache
+  hit) must not break the main work. A test makes the helper fail on purpose and checks that
+  the user still gets the answer and that a log line is written.
+
+**Decisions:**
+- **Own small script for the per-file limit.** Rejected: only `coverage report
+  --include="*/services/*" --fail-under=80`. That is again a total, now of the folder, and a
+  bad file could still hide.
+- **The per-file limit runs with all tests, not in `make test`.** Rejected: forcing 80% per
+  service file without Docker. That would push me to mock the database, and such tests pass
+  even when the SQL is wrong.
+- **Unit tests for the describers with real services and a fake OpenAI server.** Rejected:
+  mocking `LLMService`. With the real one, the tests also see the reservation and the payment
+  in the right order.
+- **The script's own test measures in a separate process.** Rejected: starting a second
+  coverage measurement inside the test. Two measurements in one process can disturb each
+  other, and then the numbers of the whole test run would be wrong. (My reasoning; not tried.)
+- **No production change for coverage.** The few unreachable guards stay as they are.
+
+**Commands:**
+```
+make test                 # no Docker: unit tests, total must be >= 80%
+make up                   # or: make infra
+make test-all             # all tests, total >= 80%, then every service file >= 80%
+make coverage-services    # only the per-file check, on the data of the last run
+cd backend && uv run python tools/service_coverage.py --min 99   # try a stricter limit
+```
+
+**Interview Q&A:**
+1. *Your total coverage is 96%. Why add a limit per file?* A total is an average and hides bad
+   files. Our services hold the business rules: budgets, limits, who may see what. I want
+   each of them tested, so the build fails if any single service file drops below 80%.
+2. *How do you test code that "never raises"?* I make its dependency fail on purpose, for
+   example the repository method raises `OSError`. Then I check three things: the caller still
+   gets its result, the original error is the one reported, and a log line says what was lost.
+3. *What did the coverage work find?* That our own gate was failing: the tests without Docker
+   were at 79.91% against a rule of 80%, because new code was only tested with real databases.
+   We had run targeted tests for weeks and never the whole suite. Lesson: run the full gate
+   before each merge, or in CI (Phase 10.2).
+
+**Gotchas:**
+- **f-string with a backslash inside `{}`** is a syntax error on Python 3.11 (allowed from
+  3.12). ruff said so at once. Build the text before the f-string.
+- **A test that asserted `__suppress_context__`** failed for cursors that are refused by our
+  own check: there is no earlier error to suppress. I had tested an implementation detail.
+- **The sound that arrives at the fake OpenAI** is followed by the end mark of the upload
+  form. Compare with `startswith`, not with `==`.
+- **A tiny sample package named `app`** in a test clashed with the real `app` that was already
+  imported. The sample files are now run with `runpy` in their own process.
+- **Windows paths in the coverage report** use `\`. `Path("a\\b").as_posix()` only converts
+  them on Windows itself, so the script replaces `\` by hand. CI will run on Linux (Phase 10.2).
+- **`| tail` hides the exit code** of the command before it. I checked the exit codes of the
+  script again without a pipe: 0 at 80%, 1 at 99%.

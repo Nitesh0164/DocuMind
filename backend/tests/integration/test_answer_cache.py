@@ -5,7 +5,7 @@ itself uses database 0.
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -13,6 +13,7 @@ import httpx2
 import pytest
 from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.api.dependencies import get_chat_service
@@ -20,7 +21,8 @@ from app.llm.base import LLMError
 from app.llm.local_provider import LocalProvider
 from app.llm.tracing import LLMTracer
 from app.main import create_app
-from app.models import MessageRole
+from app.models import Message, MessageRole, UsageLog
+from app.repositories.usage import UsageRepository
 from app.schemas.chat import AgentDone, ChatText
 from app.services.agent.document_tools import SearchDocuments
 from app.services.agent.service import AgentService
@@ -703,3 +705,88 @@ async def test_done_event_says_that_the_answer_was_cached(
     assert (question["content"], answer["content"]) == (QUESTION, "Cats sleep 15 hours [1].")
     assert answer["sources"] == read_done(first)["sources"]
     assert len(openai.requests) == 1
+
+
+# --- Problems that are not Redis ---
+
+
+class NoKeys(AnswerCache):
+    """A cache with a bug: it cannot even say where an answer belongs."""
+
+    def key(
+        self,
+        user_id: UUID,
+        question: str,
+        *,
+        indexes: Sequence[UUID],
+        settings: Mapping[str, str | int],
+    ) -> str:
+        raise RuntimeError("a bug")
+
+
+async def test_cache_with_a_bug_is_skipped_and_the_model_answers(
+    world: World, user: UUID, read_logs: ReadLogs
+) -> None:
+    openai = FakeOpenAI(cats().response(), cats().response())
+    cache = NoKeys(world.redis, ttl_seconds=TTL, timeout=2, prefix=world.prefix)
+    chat = world.chat(openai, cache=cache)
+
+    text, one = await ask(chat, user, QUESTION)
+    _, two = await ask(chat, user, QUESTION)
+
+    assert text == "Cats sleep 15 hours [1]."
+    assert (one.cached, two.cached) == (False, False)
+    assert (one.cost_usd, two.cost_usd) == (REAL_COST, REAL_COST)
+    assert len(openai.requests) == 2
+    assert await world.keys() == []
+    skipped = [line for line in read_logs() if line["event"] == "answer_cache_skipped"]
+    assert [(line["step"], line["level"]) for line in skipped] == [("key", "error")] * 2
+
+
+async def test_saved_answer_that_cannot_be_read_any_more_is_a_miss(
+    world: World, user: UUID, read_logs: ReadLogs
+) -> None:
+    """For example an answer from before a change of how sources are saved."""
+    openai = FakeOpenAI(cats().response(), cats().response())
+    chat = world.chat(openai)
+    _, first = await ask(chat, user, QUESTION)
+    async with world.sessions() as session:
+        await session.execute(
+            update(Message)
+            .where(Message.id == first.message_id)
+            .values(sources=[{"number": "one"}])
+        )
+        await session.commit()
+
+    text, second = await ask(chat, user, QUESTION)
+
+    assert (text, second.cached, second.cost_usd) == ("Cats sleep 15 hours [1].", False, REAL_COST)
+    assert len(openai.requests) == 2
+    skipped = [line for line in read_logs() if line["event"] == "answer_cache_skipped"]
+    assert [line["step"] for line in skipped] == ["read"]
+    # The fresh answer has taken the place of the broken one. No third request is made:
+    # the fake OpenAI has no third reply.
+    _, third = await ask(chat, user, QUESTION)
+    assert (third.cached, third.sources) == (True, second.sources)
+
+
+async def test_cached_answer_is_given_even_if_its_usage_row_cannot_be_written(
+    world: World, user: UUID, monkeypatch: pytest.MonkeyPatch, read_logs: ReadLogs
+) -> None:
+    chat = world.chat(FakeOpenAI(cats().response()))
+    await ask(chat, user, QUESTION)
+    real_add = UsageRepository.add
+
+    async def add(self: UsageRepository, usage: UsageLog) -> None:
+        if usage.provider == "cache":
+            raise OSError("the database is busy")
+        await real_add(self, usage)
+
+    monkeypatch.setattr(UsageRepository, "add", add)
+
+    text, second = await ask(chat, user, QUESTION)
+
+    assert (text, second.cached, second.cost_usd) == ("Cats sleep 15 hours [1].", True, Decimal(0))
+    assert len(await world.messages()) == 4  # the answer itself is saved
+    assert [row.operation for row in await world.usage()] == ["chat"]  # only the row is missing
+    assert "cache_hit_not_recorded" in str(read_logs())

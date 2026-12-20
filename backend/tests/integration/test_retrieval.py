@@ -416,3 +416,23 @@ async def test_cached_answer_buys_no_embedding_and_a_new_document_ends_it(
         if keys:
             await redis.delete(*keys)
         await redis.aclose()
+
+
+async def test_highest_cost_of_a_search_covers_what_the_search_really_reserves(
+    world: World, owner: UUID
+) -> None:
+    await add_ready(world, owner, QUESTION)
+    retrieval = service(world)
+    highest = retrieval.highest_cost(QUESTION)
+
+    await retrieval.search(owner, QUESTION)
+
+    async with world.sessions() as session:
+        paid = await session.scalar(
+            select(UsageLog.cost_usd).where(UsageLog.operation == "question_embedding")
+        )
+    assert paid is not None
+    assert 0 < paid <= highest
+    # It counts bytes, and a text never has more tokens than bytes. "ä" is two bytes.
+    assert retrieval.highest_cost("ä" * 10) == retrieval.highest_cost("a" * 20)
+    assert retrieval.highest_cost("") == 0

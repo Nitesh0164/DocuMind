@@ -18,6 +18,7 @@ from structlog.contextvars import bound_contextvars
 from app.llm.base import ChatMessage
 from app.llm.tracing import LLMTracer
 from app.models import ContentType, Document, DocumentStatus, UsageLog, User, UserRole
+from app.repositories.usage import UsageRepository
 from app.services.agent.budget import RunBudget, RunLimitError, spent_by_execution
 from app.services.agent.service import AgentAnswer, AgentBudgetError, AgentService
 from app.services.agent.tools import Toolbox
@@ -26,6 +27,7 @@ from app.services.llm import LLMService
 from app.services.web_search import OPERATION, WebSearchLimitError, WebSearchService
 from app.vectorstore.chroma import ChromaStore, ChunkText, Index
 from app.websearch.base import WebResult, WebSearchError
+from tests.conftest import ReadLogs
 from tests.integration.conftest import Sessions
 from tests.llm_fakes import FakeOpenAI, answer
 
@@ -358,3 +360,41 @@ async def test_run_does_not_start_if_the_day_cannot_pay_for_a_whole_run(
 
     assert len(openai.requests) == 2
     assert len(await read_rows(sessions)) == 2
+
+
+# --- The web search when its own bookkeeping fails
+
+
+async def fail(*args: object, **kwargs: object) -> None:
+    raise OSError("the database is gone")
+
+
+async def test_results_are_worth_more_than_the_row_that_counts_them(
+    sessions: Sessions, user_id: UUID, monkeypatch: pytest.MonkeyPatch, read_logs: ReadLogs
+) -> None:
+    web = FakeWeb()
+    expected = await FakeWeb().search("query")
+    monkeypatch.setattr(UsageRepository, "settle", fail)
+
+    results = await make_service(sessions, web).search(user_id, "query")
+
+    assert results == expected  # the search is done and paid, so its results are used
+    [row] = await read_rows(sessions)
+    # The row was saved before the search. It stays, so the search still counts.
+    assert (row.operation, row.is_estimate) == (OPERATION, True)
+    assert "usage_not_settled" in str(read_logs())
+
+
+async def test_search_that_failed_reports_its_own_error_if_the_row_cannot_be_removed(
+    sessions: Sessions, user_id: UUID, monkeypatch: pytest.MonkeyPatch, read_logs: ReadLogs
+) -> None:
+    web = FakeWeb()
+    web.problem = WebSearchError(counted=False)
+    monkeypatch.setattr(UsageRepository, "delete", fail)
+
+    with pytest.raises(WebSearchError):  # and not the OSError of the database
+        await make_service(sessions, web).search(user_id, "query")
+
+    # We rather count too much than too little: the row is still there.
+    assert len(await read_rows(sessions)) == 1
+    assert "usage_not_released" in str(read_logs())

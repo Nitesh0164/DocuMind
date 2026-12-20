@@ -1040,3 +1040,19 @@ async def test_uploads_of_different_users_at_once_do_not_wait_for_each_other(
     assert sorted(response.status_code for response in responses) == [201, 201, 409, 409]
     owners = [row.owner_id for row in await read_rows(sessions)]
     assert len(owners) == len(set(owners)) == 2
+
+
+async def test_ready_video_whose_file_is_gone_is_not_found_and_not_a_server_error(
+    client: AsyncClient, alice: Headers, user_id: UUID, sessions: Sessions, read_logs: ReadLogs
+) -> None:
+    """For example after a disk was restored from an older backup than the database."""
+    [video] = await add_rows(sessions, user_id, 1)  # a row without a file
+    async with sessions() as session:
+        await session.execute(update(Document).values(type=ContentType.VIDEO))
+        await session.commit()
+
+    answer = await client.get(f"{URL}/{video}/video", headers=alice)
+
+    assert (answer.status_code, answer.json()["code"]) == (404, "video_not_found")
+    [line] = [line for line in read_logs() if line["event"] == "stored_file_missing"]
+    assert (line["level"], line["document_id"]) == ("error", str(video))  # somebody must look

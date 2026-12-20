@@ -167,3 +167,17 @@ async def test_trace_has_numbers_but_no_content(guard: FakeGuard) -> None:
     assert "text-embedding-3-small" in record
     assert "request-1" in record
     assert "777777" not in record
+
+
+async def test_highest_cost_is_what_a_call_for_that_many_tokens_reserves(
+    guard: FakeGuard,
+) -> None:
+    """The agent asks for it before a search, to know if its budget is enough."""
+    service = make_service(FakeEmbeddings(), guard)
+
+    await service.embed(TEXTS, user_id=USER_ID)  # 504 tokens
+
+    assert guard.reserved is not None
+    assert service.highest_cost(504) == guard.reserved.cost == ONE_ATTEMPT.times(3).cost
+    assert service.highest_cost(0) == 0
+    assert service.highest_cost(1008) == 2 * service.highest_cost(504)

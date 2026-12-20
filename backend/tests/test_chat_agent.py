@@ -35,11 +35,14 @@ class FakeAgent:
 
     def __init__(self) -> None:
         self.runs: list[tuple[UUID, str, bool]] = []
+        self.ends_without_answer = False  # a bug of the agent
 
     async def answer(
         self, user_id: UUID, question: str, *, web_search: bool, execution_id: str
     ) -> AsyncGenerator[AgentStep | AgentAnswer]:
         self.runs.append((user_id, question, web_search))
+        if self.ends_without_answer:
+            return
         raise RuntimeError("Started. These tests end before the database is needed.")
         yield  # makes this a generator
 
@@ -219,3 +222,14 @@ def test_source_that_lacks_something_is_an_error_and_not_a_guess(source: Source)
 def test_link_of_a_web_source_is_http_or_https_and_nothing_else(url: str) -> None:
     with pytest.raises(ValidationError):
         to_source(Source(1, "web", url=url, title="x"))
+
+
+async def test_agent_that_ends_without_an_answer_is_an_error_and_not_an_empty_answer() -> None:
+    """Nothing is saved then: the database of this test does not even exist."""
+    world = World()
+    world.agent.ends_without_answer = True
+
+    with pytest.raises(RuntimeError, match="The agent ended without an answer"):
+        await world.ask("default")
+
+    assert len(world.agent.runs) == 1
