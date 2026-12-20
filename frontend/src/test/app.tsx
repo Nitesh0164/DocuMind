@@ -1,5 +1,6 @@
 import { QueryClientProvider } from '@tanstack/react-query'
 import { render } from '@testing-library/react'
+import { StrictMode } from 'react'
 import userEvent, { type UserEvent } from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router'
 import type { AgentOffer, ChatModel } from '@/api/types'
@@ -48,16 +49,23 @@ export function workingBackend({ path, token, body }: FakeRequest): Response {
   return json(200, tokensFor(email.replace('@example.com', '')))
 }
 
-export function openApp(path = '/'): UserEvent {
-  render(
+interface OpenAppOptions {
+  /** Like the real app in development: React shows every component twice, to find code
+   * that cannot cope with being removed and shown again. */
+  strict?: boolean
+}
+
+export function openApp(path = '/', { strict = false }: OpenAppOptions = {}): UserEvent {
+  const app = (
     <QueryClientProvider client={createQueryClient()}>
       <AuthProvider>
         <MemoryRouter initialEntries={[path]}>
           <App />
         </MemoryRouter>
       </AuthProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   )
+  render(strict ? <StrictMode>{app}</StrictMode> : app)
   // The file picker of the app accepts only some types. Dropped files do not care, so test both.
   return userEvent.setup({ applyAccept: false })
 }

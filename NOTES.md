@@ -6335,3 +6335,151 @@ checked yet: that needs a client ID (G4). The `api` container was not rebuilt.
   `uq_users_google_sub` as "the same person was faster" would have answered 409.
 - **The nonce expires while a page stays open.** After ten minutes the page must ask for a
   new one before the click can work. That is a task for the frontend in G3.
+
+## 2026-12-20 — Before Phase 10: Google sign-in, step G3 (the button on the pages)
+
+**Built:** The login and the registration page now show the official "Continue with
+Google" button below their own button, with an "or" line between them. It appears only if
+the server says that Google sign-in is on. A click opens Google's window. The answer of
+Google goes to our server together with the secret, and the server gives the same access
+and refresh tokens as a password login. Password login and registration are unchanged.
+
+**Files:**
+- `frontend/src/features/auth/google/gis.ts` (new) — loads the script of Google once, and
+  the types of the two functions we use
+- `frontend/src/features/auth/google/sign-in.ts` (new) — the login itself: nonce, secret,
+  setup of Google, the answer of Google, errors, refresh
+- `frontend/src/features/auth/google/GoogleSignIn.tsx` (new) — the "or" line, the place of
+  the button, the messages
+- `frontend/src/features/auth/google/google.test.tsx` (new) — 45 tests
+- `frontend/src/api/auth.ts` — `getAuthProviders`, `startGoogleLogin`, `logInWithGoogle`
+- `frontend/src/features/auth/AuthForm.tsx` — a new optional place `alternative`
+- `frontend/src/features/auth/LoginPage.tsx`, `RegisterPage.tsx` — put `<GoogleSignIn />` there
+- `frontend/src/test/fakeApi.ts`, `app.tsx`, `setup.ts` — test helpers (see below)
+- No new npm package. `package.json` and `package-lock.json` are unchanged.
+
+**How it works:**
+1. The page asks `GET /auth/providers` once. `{"google": null}` or no answer: nothing of
+   Google is shown, no script is loaded, and no nonce is asked for.
+2. With a client ID, `sign-in.ts` adds `<script src="https://accounts.google.com/gsi/client">`
+   to the page and asks our server `POST /auth/google/nonce`. The script comes first: if a
+   blocker stops it, the server is not asked at all.
+3. It calls `google.accounts.id.initialize({client_id, nonce, callback, auto_select: false,
+   ux_mode: 'popup'})`, once for this nonce. Then the component asks Google to draw its
+   button with `renderButton`.
+4. The user clicks and chooses an account in Google's window. Google calls our callback
+   with an ID token. The nonce is inside that token, signed by Google.
+5. The callback reads the nonce from the token, finds the secret that belongs to it in
+   memory, removes it from memory, and sends `POST /auth/google {credential, secret}`.
+6. The answer is a token pair. `startSession(tokens)` stores it, exactly like a password
+   login. `GuestRoute` sees the session and opens the app, or the page that was asked for.
+7. After nine of the ten minutes of a nonce, a new one is fetched and Google is set up
+   again, but only while the tab is visible and a button is on the page.
+
+Why `sign-in.ts` lives outside of React: React StrictMode shows a component, removes it
+and shows it again. Moving from login to registration does the same. If the nonce were
+fetched in a component, each of these would fetch a new one and set Google up again.
+So the state is in plain variables of the module (one per tab), and a component only says
+"a button is on the page now" (`attachGoogleSignIn`) and reads the state with
+`useSyncExternalStore`, the same way `AuthProvider` reads the session.
+
+What the user sees when something goes wrong:
+- 409 `account_exists`: "An account with this email already exists. Log in with your email
+  and password." The form stays filled. A new nonce is fetched for the next try.
+- 401 `google_nonce_invalid` or `google_token_invalid`, 403 `google_email_not_verified`:
+  the message of the server, and a new nonce (the server has used the old one up or will
+  not take it).
+- 429 and 503 at the login: the message of the server ("Too many requests. Please try
+  again in N seconds."). The nonce is kept, because the server did not look at it.
+- 429 and 503 at the start, or the script of Google does not load: the message, no button
+  of Google, and a button "Try Google sign-in again". The page never repeats by itself.
+- 404: "Google sign-in is not available right now." (it was switched off meanwhile).
+
+**Key concepts:**
+- **Google Identity Services (GIS):** the script of Google for sign-in in a browser. It
+  draws the button inside its own frame, so our page cannot fake a click or read the
+  Google password. It hands our page only an ID token.
+- **Official button:** `renderButton` draws it. Google does not allow a self-made button
+  with its logo for this flow, and its own button keeps Google's rules for colours and text.
+- **One Tap and automatic sign-in:** One Tap is a small window of Google that appears
+  without a click. It only appears if code calls `google.accounts.id.prompt()`. We never
+  call it, and our type for the script does not even have it. `auto_select: false` means
+  that nobody is logged in without a click.
+- **Module state and `useSyncExternalStore`:** state that must live longer than a component
+  goes into a module. `useSyncExternalStore(subscribe, getSnapshot)` lets React read it and
+  draw again when it changes. The snapshot must be the same object until something changes.
+- **React StrictMode:** in development, React runs every effect, its cleanup, and the effect
+  again. This finds effects that are not safe to repeat. Production runs them once.
+- **In-flight promise:** `preparing` holds the promise of the request that is on its way.
+  A second caller sees it and does nothing. This is how two callers share one request.
+- **Epoch counter:** a number that grows when everything starts again (after a login). An
+  answer that arrives late compares its number with the current one and is dropped.
+- **Page Visibility API:** `document.visibilityState` and the `visibilitychange` event say
+  if the tab is in front. A tab in the background gets no new nonce.
+- **In-memory secret:** the secret is in a variable of `sign-in.ts` only. Not in
+  sessionStorage, localStorage, a cookie, the address, the page or React state. A reload
+  loses it, and the page asks for a new one. Script from another tab or site cannot read it.
+- **ResizeObserver:** tells us the width of the form. Google needs the width of its button
+  in pixels (at most 400), so a narrow phone gets a narrower button.
+
+**Decisions:**
+- State in a module, and not in a React hook or a context. Rejected: `useEffect` with
+  `useRef` guards in the component. A ref lives only as long as its component, so going
+  from login to registration would fetch a second nonce and call `initialize` again.
+- The secret is looked up by the nonce inside the token. Rejected: "always send the newest
+  secret". After a refresh, a window of Google that was opened before can still answer
+  with the old nonce. With the newest secret, the server would refuse that login.
+- A new nonce one minute before the old one ends, plus a fallback: if the server still says
+  401, show the message and fetch a new one. Rejected: fetch a nonce at the click. The
+  click happens inside Google's frame, so our page does not see it in time.
+- The question about providers is not retried and does not block the form. Rejected:
+  waiting for it before showing the page. Password login must work if this request fails.
+- The button is below the form's own button. Rejected: above the form. That would move
+  every existing field down and change the first look of both pages.
+- Tests: `fakeApi` answers `/auth/providers` with `{"google": null}` by itself unless a
+  test asks for it. Rejected: adding the request to the lists in 20 older tests. They are
+  not about Google, and a default server has it switched off.
+- `getAuthProviders` does not take the abort signal of the query. With the signal, StrictMode
+  cancels the first request and sends a second one.
+
+**Commands:**
+```bash
+cd frontend
+npm run lint
+npm test                                  # 270 tests
+npx vitest run src/features/auth/google   # only the 45 Google tests
+npm run build
+```
+
+**Interview Q&A:**
+1. *How do you stop React StrictMode from fetching two nonces?* The fetch is not in the
+   component. A module keeps the promise of the request that is on its way and the nonce it
+   got. The component only reports that it is on the page. A second report finds the
+   promise or a fresh nonce and does nothing.
+2. *Where is the browser secret, and why not in sessionStorage?* In a variable of one
+   module. Storage can be read by any script that runs on the page, and it stays after the
+   tab should have forgotten it. The secret is needed for one request, so memory is enough.
+   The price is small: a reload asks for a new nonce.
+3. *What happens if the user leaves the login page open for an hour?* A nonce lives ten
+   minutes. A timer fetches a new one after nine, but only in a visible tab. A tab that
+   was hidden gets its new nonce when the user comes back. If a click still arrives with an
+   old nonce, the server answers 401, the page says "expired, try again" and is ready.
+
+**Gotchas:**
+- **Two requests for providers in StrictMode.** TanStack Query cancels a request when its
+  component is removed, if the request uses the query's signal. StrictMode removes the
+  component at once, so the request was sent twice. Fix: no signal for this one request.
+- **A script that never answers.** A `<script>` tag has no timeout. Ours gives up after ten
+  seconds, removes the tag (a failed tag never loads again) and lets the user try again.
+- **Mutation check.** Ten deliberate mistakes in the code. The first run missed two: a
+  used secret that could be sent again, and a failed start that repeats when the tab is
+  shown again. Two tests were added. Now all ten are caught.
+- **Google's button is at most 400 px wide.** The registration form is 420 px wide, so the
+  button there is 10 px shorter on each side than "Create account". It is centred.
+- **The registration page is 88 px higher now.** In a window of 1536 x 730 it already
+  scrolled by 64 px. Now it scrolls by 152 px, and the Google button sits at the lower
+  edge of the window. The login page still fits without scrolling.
+- **Not checked yet:** the real script of Google and a real Google account. The tests and
+  the layout check use a stand-in with the size of the real button. That is step G4, with
+  a real client ID. Page headers (CSP, `Cross-Origin-Opener-Policy:
+  same-origin-allow-popups`) for Google are a task for Phase 10.

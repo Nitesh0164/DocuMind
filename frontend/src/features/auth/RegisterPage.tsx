@@ -5,6 +5,7 @@ import { AuthForm } from './AuthForm.tsx'
 import { AuthLayout } from './AuthLayout.tsx'
 import { RegisterPanel } from './AuthPanels.tsx'
 import { PasswordField, TextField } from './FormFields.tsx'
+import { GoogleSignIn } from './google/GoogleSignIn.tsx'
 import { getLoginState, type LoginPageState } from './login-state.ts'
 import { PasswordStrengthMeter } from './PasswordStrengthMeter.tsx'
 import { useAuthForm } from './useAuthForm.ts'
@@ -54,6 +55,7 @@ export function RegisterPage() {
         submitLabel="Create account"
         pendingLabel="Creating account…"
         className="max-w-[420px] gap-4"
+        alternative={<GoogleSignIn />}
         footer={
           <>
             Already have an account?{' '}

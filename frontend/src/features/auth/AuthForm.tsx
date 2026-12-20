@@ -13,6 +13,8 @@ interface AuthFormProps {
   submitLabel: string
   pendingLabel: string
   onSubmit: (event: FormEvent) => void
+  /** Another way to log in, below the button of the form. */
+  alternative?: ReactNode
   /** The link to the other page. */
   footer: ReactNode
   className: string
@@ -29,6 +31,7 @@ export function AuthForm({
   submitLabel,
   pendingLabel,
   onSubmit,
+  alternative,
   footer,
   className,
   children,
@@ -47,6 +50,7 @@ export function AuthForm({
       <Button type="submit" size="form" aria-disabled={isPending}>
         {isPending ? pendingLabel : submitLabel}
       </Button>
+      {alternative}
       <p className="text-muted-foreground mt-1 text-center text-[15px]">{footer}</p>
     </form>
   )
