@@ -92,9 +92,9 @@ jobs:
         id: unit
         run: uv run pytest --cov
       # The integration tests accept only this PostgreSQL: the one of docker-compose.yml,
-      # on 127.0.0.1:5433. Compose reads the whole file and wants these two values even
-      # though the API is not started. They are made up and open nothing.
-      # The next two steps also run after failed unit tests. One run then shows the
+      # on 127.0.0.1:5433. Compose reads the whole file and wants these two values for
+      # every command. They are made up and open nothing.
+      # The next four steps also run after failed unit tests. One run then shows the
       # failures of both kinds. The job stays failed.
       - name: Start PostgreSQL, Redis and ChromaDB
         if: ${{ success() || steps.unit.conclusion == 'failure' }}
@@ -103,6 +103,29 @@ jobs:
           JWT_SECRET: ci-only-not-a-secret-ci-only-not-a-secret
           OPENAI_API_KEY: sk-ci-not-real
         run: make infra
+      # The API and the worker of the next step use the database "documind". The tests
+      # make and remove their own, "documind_test". This step gives the first one its
+      # tables, as `make migrate` does on a developer's machine. The login is the one
+      # that docker-compose.yml uses when no other is set. It opens only this database,
+      # which is gone when the job ends.
+      - name: Create the tables for the API and the worker
+        if: ${{ success() || steps.unit.conclusion == 'failure' }}
+        env:
+          DATABASE_URL: postgresql+asyncpg://documind:documind@127.0.0.1:5433/documind
+          REDIS_URL: redis://127.0.0.1:6379/0
+          JWT_SECRET: ci-only-not-a-secret-ci-only-not-a-secret
+          OPENAI_API_KEY: sk-ci-not-real
+        run: uv run alembic upgrade head
+      # Two integration tests ask the running stack and not code inside the test: one
+      # asks the API on port 8000 for its health, one gives the worker a job through
+      # Redis. So both containers are built and started, without the frontend.
+      - name: Start the API and the worker
+        if: ${{ success() || steps.unit.conclusion == 'failure' }}
+        working-directory: .
+        env:
+          JWT_SECRET: ci-only-not-a-secret-ci-only-not-a-secret
+          OPENAI_API_KEY: sk-ci-not-real
+        run: make up-backend
       # -m integration replaces "not integration" in pyproject.toml. --cov-append adds to
       # the data of the unit tests, so the limit of 80% is checked for both together.
       - name: Integration tests
@@ -111,13 +134,13 @@ jobs:
       # The total can hide a badly tested file behind well tested ones.
       - name: Every service file is tested at least 80%
         run: uv run python tools/service_coverage.py --min 80
-      - name: Logs of the data services
+      - name: Logs of the development stack
         if: failure()
         working-directory: .
         env:
           JWT_SECRET: ci-only-not-a-secret-ci-only-not-a-secret
           OPENAI_API_KEY: sk-ci-not-real
-        run: docker compose logs --tail 100 postgres redis chroma
+        run: docker compose logs --tail 100 postgres redis chroma api worker
 
   frontend:
     name: Frontend lint, tests, build

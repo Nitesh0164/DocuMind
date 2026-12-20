@@ -3,7 +3,7 @@
 
 .DEFAULT_GOAL := help
 .PHONY: help install hooks dev dev-backend dev-frontend test test-integration test-all \
-	coverage-services lint migrate migration infra up watch down \
+	coverage-services lint migrate migration infra up up-backend watch down \
 	prod-secrets prod-build prod-up prod-down prod-ps prod-logs prod-backup prod-restore \
 	prod-proxy-check prod-smoke
 
@@ -33,6 +33,7 @@ help:
 	@echo make migration name=add_something - draft a migration from model changes
 	@echo make infra    - start only Postgres, Redis and ChromaDB, for use with make dev
 	@echo make up       - build and start the full Docker stack
+	@echo make up-backend - the same without the frontend, enough for make test-integration
 	@echo make watch    - start the full stack and copy code changes into it
 	@echo make down     - stop the Docker stack and keep its data
 	@echo make prod-secrets - production: create the secret files in ./secrets, once
@@ -104,6 +105,10 @@ infra:
 
 up:
 	docker compose up --build --detach --wait
+
+# Two integration tests ask the running API and the running worker. CI starts this.
+up-backend:
+	docker compose up --build --detach --wait postgres redis chroma api worker
 
 watch:
 	docker compose up --build --watch

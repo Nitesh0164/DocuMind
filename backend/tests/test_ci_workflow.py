@@ -143,6 +143,8 @@ def test_steps_are_skipped_for_known_reasons_only() -> None:
     }
     assert {(name, step) for name, step, condition in conditions if "unit" in condition} == {
         ("backend-tests", "Start PostgreSQL, Redis and ChromaDB"),
+        ("backend-tests", "Create the tables for the API and the worker"),
+        ("backend-tests", "Start the API and the worker"),
         ("backend-tests", "Integration tests"),
     }
     # Whatever checks something must not be one of them, except those two.
@@ -275,7 +277,10 @@ def test_backend_tests_ask_for_80_percent_of_both_kinds_of_tests_together() -> N
     integration = runs.index("uv run pytest --cov --cov-append -m integration")
     services = runs.index("uv run python tools/service_coverage.py --min 80")
 
-    assert unit < infra < integration < services
+    tables = runs.index("uv run alembic upgrade head")
+    stack = runs.index("make up-backend")
+
+    assert unit < infra < tables < stack < integration < services
     assert any("apt-get install" in run and "ffmpeg" in run for run in runs)
     # The limit for the total is the one of pyproject.toml. Nothing here lowers it for
     # the step that has the data of all tests.
@@ -302,6 +307,38 @@ def test_browser_tests_are_never_repeated_until_they_pass() -> None:
 
     assert "retries" not in config
     assert "--retries" not in commands_of("frontend-e2e")
+
+
+def test_integration_tests_get_the_running_api_and_worker_that_two_of_them_ask() -> None:
+    """tests/integration/test_health_endpoint.py asks the API on port 8000, and
+    test_worker_queue.py gives the worker a job. Without the two containers they fail."""
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    command = makefile.split("\nup-backend:\n")[1].splitlines()[0]
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+
+    assert command.split()[:6] == ["docker", "compose", "up", "--build", "--detach", "--wait"]
+    assert command.split()[6:] == ["postgres", "redis", "chroma", "api", "worker"]
+    assert compose["services"]["api"]["ports"] == ["127.0.0.1:8000:8000"]
+    assert "healthcheck" in compose["services"]["api"]
+    assert "healthcheck" in compose["services"]["worker"]  # --wait waits for these
+
+
+def test_tables_are_made_in_the_database_of_the_stack_and_not_in_the_one_of_the_tests() -> None:
+    step = next(
+        s for s in steps_of("backend-tests") if s.get("run") == "uv run alembic upgrade head"
+    )
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    conftest = (ROOT / "backend/tests/integration/conftest.py").read_text(encoding="utf-8")
+
+    url = step["env"]["DATABASE_URL"]
+    assert url == "postgresql+asyncpg://documind:documind@127.0.0.1:5433/documind"
+    # The same login and name that docker-compose.yml uses when nothing else is set.
+    for default in ("${POSTGRES_USER:-documind}", "${POSTGRES_PASSWORD:-documind}"):
+        assert default in compose
+    assert "${POSTGRES_DB:-documind}" in compose
+    assert "127.0.0.1:5433:5432" in compose
+    assert "documind_test" in conftest
+    assert step["env"]["REDIS_URL"] == "redis://127.0.0.1:6379/0"
 
 
 def test_frontend_jobs_run_lint_tests_build_and_the_browser_tests() -> None:

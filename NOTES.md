@@ -7693,3 +7693,97 @@ npx playwright test e2e/documents.spec.ts --repeat-each 20   # look for a flaky 
   network options behind `-i` or removing the limit of pixels. All eight were noticed.
 - **Not verified:** a green run on GitHub. The runner has Chrome 158, my container 159.
   The limit of 80% for unit and integration tests together was not measured here.
+
+## 2026-12-20 — Phase 10.2d: second run on GitHub, and a real race in the login with Google
+
+**Built:** Read the second run. Four of five jobs were green. In `backend-tests` the unit
+tests passed with their limit, and the integration tests ran on Linux for the first time:
+513 of 516 passed, with 97.99% coverage for both kinds together. Of the three failures,
+one was a real fault in the product, and two were tests that need the running API and
+worker, which the job did not start. Both causes are fixed.
+
+**Files:**
+- `backend/src/app/services/google_auth.py`: the fix, 10 lines
+- `backend/tests/google_fakes.py`, `backend/tests/test_google_auth_service.py`: 4 new unit tests
+- `.github/workflows/ci.yml`: two new steps, and logs of the API and the worker after a failure
+- `Makefile`: target `up-backend`
+- `backend/tests/test_ci_workflow.py` (now 57 tests)
+- `docs/deployment.md`: blocker 13
+
+**How it works:**
+- **The race.** A first login with Google asks the database two questions: "is there an
+  account for this Google account?" and then "is this email taken?". Eight logins of the
+  same Google account ran at the same moment. For one of them, another login saved the
+  account between the two questions. So the first answer was "no" and the second "yes",
+  and the code said 409, "an account with this email already exists", to the owner of
+  that very account.
+- **The fix.** If the email is taken, the code now looks at whose account it is. If it
+  carries the same number of Google (`google_sub`, from the token that Google signed),
+  it is the same person: log in. In every other case it is refused as before. The email
+  alone still never opens an account.
+- **Why the code had half of this already.** It handled a row that arrives after both
+  questions: the database refuses the INSERT, and the code logs in to the winner. The
+  window between the two questions was not handled.
+- **The two other tests** do not call code inside the test. `test_health_endpoint.py`
+  asks `http://127.0.0.1:8000`, and `test_worker_queue.py` puts a job into Redis that
+  only a running worker can answer. The job started only PostgreSQL, Redis and ChromaDB.
+  Now it creates the tables of the database `documind` with Alembic, then starts the API
+  and the worker with `make up-backend`.
+
+**Key concepts:**
+- **Check-then-act race (TOCTOU):** code looks at something and acts on what it saw, but
+  the world changed in between. A unique rule in the database stops the worst result
+  (two accounts). The code around it must still give the right answer to the one that
+  came second.
+- **READ COMMITTED:** the default of PostgreSQL. Each statement sees what was committed
+  before it began. Two statements of one transaction can so see two different worlds.
+- **A fake with a hook:** the fake database of the unit tests can let a row "arrive"
+  right after the first question. That makes a race of microseconds happen every time.
+- **In-process test and test of the running stack:** most integration tests run the app
+  inside pytest, with a real database. Two ask containers from outside. Both are called
+  integration tests, but they need different things to be running.
+
+**Decisions:**
+- Fix the service, not the test. Rejected: accepting 409 in the test, or fewer logins at
+  once. The test was right, and a user with two tabs would have seen the wrong message.
+- Decide by `google_sub`, in the place where the email was found. Rejected: asking the
+  first question again in a loop. One comparison is enough, and it cannot run for ever.
+- Start the real API and worker containers in CI. Rejected: leaving the two tests out of
+  CI, because that removes the only tests of the stack as it runs. Rejected: starting
+  uvicorn and arq as plain processes on the runner. It is faster, but it is not what
+  `make up` starts, and it would need its own settings.
+- A plain `docker compose up --build`, about 2 to 3 minutes per run. Rejected for now: a
+  layer cache for this image too. It ties the workflow to the names that Compose gives
+  its images, and it can only be tried on GitHub.
+
+**Commands:**
+```
+gh run view 50645282067 --job 156274374548 --log-failed
+make infra && make migrate && make up-backend && make test-integration
+uv --directory backend run pytest tests/test_google_auth_service.py --no-cov
+```
+
+**Interview Q&A:**
+1. *You have a unique constraint on the email. Why was there still a bug?* The constraint
+   protects the data: there was never a second account. The bug was in the answer. The
+   request that lost the race read "email taken" and did not check that the account was
+   its own. A constraint decides what may be saved, not what to tell the loser.
+2. *How do you test a race that happens once in many runs?* Not with luck. The unit test
+   uses a fake store that inserts the other request's row exactly between the two reads.
+   The old code fails it every time, the new code passes. The integration test with
+   eight real logins stays as the proof with a real database.
+3. *Why did this only show in CI?* Timing. On my Windows machine the eight requests
+   always passed both reads before any commit. On the Linux runner one commit landed in
+   between. Running tests on a second system is a cheap way to shake out timing.
+
+**Gotchas:**
+- **I had claimed that `make infra` is enough for the integration tests.** It was true
+  for 514 of 516. I had read the fixtures, not every test file. Two tests say in their
+  first line that they need `make up`.
+- **The failed step hid the next one again**: the check of each service file did not run.
+  The log shows the numbers anyway: the lowest service file is at 94%, so it will pass.
+- **The new unit tests were checked against the old code**: two of them fail there, with
+  the same 409 as on GitHub.
+- **Not verified:** the two new steps, and the tests with a running worker on the
+  runner. They can only run on GitHub. Locally the same three tests pass with the
+  development stack (13 passed), and the settings load with the four values of the step.
