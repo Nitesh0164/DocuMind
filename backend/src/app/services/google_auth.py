@@ -144,8 +144,15 @@ class GoogleAuthService:
     async def _register(
         self, identity: GoogleIdentity, before_new_account: Callable[[], Awaitable[None]]
     ) -> User:
-        if await self._users.get_by_email(identity.email) is not None:
-            raise _email_has_account()
+        taken = await self._users.get_by_email(identity.email)
+        if taken is not None:
+            if taken.google_sub != identity.subject:
+                raise _email_has_account()
+            # Saved between our two questions: the caller found no account for this
+            # Google account a moment ago. It is the same Google account, in another tab
+            # or on another device. That request has made the account, and this one logs
+            # in to it. Found by the email, but accepted only for the number of Google.
+            return taken
         await before_new_account()
         user = User(
             email=identity.email,
@@ -157,7 +164,7 @@ class GoogleAuthService:
         try:
             await self._users.add(user)
         except (DuplicateEmailError, DuplicateGoogleAccountError):
-            # Somebody saved a row after our two checks above. The database has refused
+            # Somebody saved a row after both of our checks. The database has refused
             # ours, so there is still one account and not two.
             await self._transaction.rollback()
             winner = await self._users.get_by_google_sub(identity.subject)

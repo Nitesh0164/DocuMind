@@ -1,0 +1,320 @@
+# Continuous integration: every pull request and every push to main runs the same checks
+# that `make lint`, `make test-all` and `make prod-proxy-check` run on a developer's machine.
+#
+# Rules of this file. backend/tests/test_ci_workflow.py fails if one is broken.
+# - No secret is used. The repository is public: anybody can open a pull request that
+#   runs this file. Every test mocks OpenAI, Tavily and Google, so no key is needed.
+# - The token of the run can only read the code.
+# - Every action is named by its full commit checksum. A tag can be moved to other code.
+# - Nothing is deployed and no image is pushed.
+name: CI
+
+on:
+  # Not pull_request_target: that one runs with a token that can write, on code of strangers.
+  pull_request:
+  push:
+    branches: [main]
+  # A button on GitHub, to run it by hand.
+  workflow_dispatch:
+
+# For every job. No job asks for more.
+permissions:
+  contents: read
+
+# A new push to a pull request stops the run of the old push. A run on main is never
+# stopped: each merge gets its own result.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  backend-quality:
+    name: Backend lint, format, types
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Do not leave the token of the run in .git/config for later steps.
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # The same version as in backend/Dockerfile.prod.
+          version: "0.13.14"
+          working-directory: backend
+          # Downloaded packages are kept between runs until uv.lock changes.
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      # --locked: fail if uv.lock does not fit pyproject.toml, instead of changing it.
+      - name: Install the packages
+        run: uv sync --locked
+      - name: ruff check
+        run: uv run ruff check --config pyproject.toml . ../evals ../finetune ../sample_data
+      - name: ruff format
+        run: uv run ruff format --check --config pyproject.toml . ../evals ../finetune ../sample_data
+      - name: mypy
+        run: uv run mypy
+
+  backend-tests:
+    name: Backend tests and coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.14"
+          working-directory: backend
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      # The tests of videos run the real ffmpeg and ffprobe.
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends ffmpeg
+      - name: Install the packages
+        run: uv sync --locked
+      # First the fast tests: a mistake shows after two minutes, before Docker starts.
+      # They also start the coverage data that the next step adds to. Alone they must
+      # reach the limit of 80% (fail_under in pyproject.toml), exactly as `make test`
+      # asks on a developer's machine.
+      - name: Unit tests
+        id: unit
+        run: uv run pytest --cov
+      # The integration tests accept only this PostgreSQL: the one of docker-compose.yml,
+      # on 127.0.0.1:5433. Compose reads the whole file and wants these two values for
+      # every command. They are made up and open nothing.
+      # The next four steps also run after failed unit tests. One run then shows the
+      # failures of both kinds. The job stays failed.
+      - name: Start PostgreSQL, Redis and ChromaDB
+        if: ${{ success() || steps.unit.conclusion == 'failure' }}
+        working-directory: .
+        env:
+          JWT_SECRET: ci-only-not-a-secret-ci-only-not-a-secret
+          OPENAI_API_KEY: sk-ci-not-real
+        run: make infra
+      # The API and the worker of the next step use the database "documind". The tests
+      # make and remove their own, "documind_test". This step gives the first one its
+      # tables, as `make migrate` does on a developer's machine. The login is the one
+      # that docker-compose.yml uses when no other is set. It opens only this database,
+      # which is gone when the job ends.
+      - name: Create the tables for the API and the worker
+        if: ${{ success() || steps.unit.conclusion == 'failure' }}
+        env:
+          DATABASE_URL: postgresql+asyncpg://documind:documind@127.0.0.1:5433/documind
+          REDIS_URL: redis://127.0.0.1:6379/0
+          JWT_SECRET: ci-only-not-a-secret-ci-only-not-a-secret
+          OPENAI_API_KEY: sk-ci-not-real
+        run: uv run alembic upgrade head
+      # Two integration tests ask the running stack and not code inside the test: one
+      # asks the API on port 8000 for its health, one gives the worker a job through
+      # Redis. So both containers are built and started, without the frontend.
+      - name: Start the API and the worker
+        if: ${{ success() || steps.unit.conclusion == 'failure' }}
+        working-directory: .
+        env:
+          JWT_SECRET: ci-only-not-a-secret-ci-only-not-a-secret
+          OPENAI_API_KEY: sk-ci-not-real
+        run: make up-backend
+      # -m integration replaces "not integration" in pyproject.toml. --cov-append adds to
+      # the data of the unit tests, so the limit of 80% is checked for both together.
+      - name: Integration tests
+        if: ${{ success() || steps.unit.conclusion == 'failure' }}
+        run: uv run pytest --cov --cov-append -m integration
+      # The total can hide a badly tested file behind well tested ones.
+      - name: Every service file is tested at least 80%
+        run: uv run python tools/service_coverage.py --min 80
+      - name: Logs of the development stack
+        if: failure()
+        working-directory: .
+        env:
+          JWT_SECRET: ci-only-not-a-secret-ci-only-not-a-secret
+          OPENAI_API_KEY: sk-ci-not-real
+        run: docker compose logs --tail 100 postgres redis chroma api worker
+
+  frontend:
+    name: Frontend lint, tests, build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          # Downloaded packages are kept between runs until package-lock.json changes.
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      # npm ci installs exactly what package-lock.json says, and fails if it does not fit.
+      - name: Install the packages
+        run: npm ci
+      - name: ESLint
+        run: npm run lint
+      - name: Vitest
+        run: npm test
+      - name: Type check and build
+        run: npm run build
+
+  frontend-e2e:
+    name: Frontend in a real browser
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install the packages
+        run: npm ci
+      # The tests use the Chrome that is installed (playwright.config.ts), and the runner
+      # has one. The answers of the backend are made up in the tests.
+      - name: Which Chrome
+        run: google-chrome --version
+      - name: Playwright
+        run: npm run test:e2e -- --reporter=list
+      # For a failed test, Playwright writes down what the page looked like. The log
+      # alone says only which line waited too long. Kept for 7 days. The backend in these
+      # tests is made up, so the report holds no real data.
+      - name: Test report of the failed browser tests
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-test-report
+          path: frontend/node_modules/.tmp/e2e
+          # The folder .tmp counts as hidden, and hidden files are left out by default.
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  production-images:
+    name: Production images, nginx, stack start
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A builder that can keep its layers in the cache of GitHub Actions. So the layer
+      # with ffmpeg (457 MB) is built once, not in every run.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # The three builds of docker-compose.prod.yml, with the same folders, files and
+      # names. load: the image goes to Docker on this runner. Nothing is pushed.
+      - name: Build the backend image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: backend
+          file: backend/Dockerfile.prod
+          tags: documind-backend:prod
+          load: true
+          push: false
+          provenance: false
+          cache-from: type=gha,scope=backend
+          # mode=max also keeps the layers of the first stage (the installed packages).
+          cache-to: type=gha,scope=backend,mode=max
+      - name: Build the frontend image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: frontend
+          file: frontend/Dockerfile.prod
+          tags: documind-frontend:prod
+          load: true
+          push: false
+          provenance: false
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,scope=frontend,mode=max
+      - name: Build the ChromaDB image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: deploy/chroma
+          file: deploy/chroma/Dockerfile
+          tags: documind-chroma:prod
+          load: true
+          push: false
+          provenance: false
+          cache-from: type=gha,scope=chroma
+          cache-to: type=gha,scope=chroma,mode=max
+      - name: Sizes of the images
+        run: docker images --format '{{.Repository}}:{{.Tag}}  {{.Size}}' | grep '^documind-'
+
+      # The steps of `make prod-proxy-check`. The check needs only Python's own library,
+      # so the Python of the runner is enough and the packages are not installed here.
+      - name: nginx with a stand-in API (headers, streaming, forged addresses, HSTS)
+        run: |
+          docker compose -f deploy/proxy-check/docker-compose.yml up --detach --wait
+          python3 backend/tools/proxy_check.py check
+      - name: Logs of the nginx check
+        if: failure()
+        run: docker compose -f deploy/proxy-check/docker-compose.yml logs --tail 100
+      - name: Remove the nginx check
+        if: always()
+        run: docker compose -f deploy/proxy-check/docker-compose.yml down
+
+      # The whole stack with secrets that are made here and thrown away with the runner.
+      # The OpenAI key is made up: the app starts with it, and no call can succeed.
+      - name: Settings and throwaway secrets
+        run: |
+          cp .env.prod.example .env.prod
+          sed -i 's/^HSTS_ENABLED=$/HSTS_ENABLED=false/' .env.prod
+          python3 backend/tools/make_secrets.py secrets
+          printf 'sk-ci-not-real\n' > secrets/openai_api_key
+      # Waits until every container is healthy. Fails if one is not, or if the
+      # migrations fail. --no-build: it must run the images that were built above.
+      - name: Start the production stack
+        run: make prod-up
+      - name: Smoke check through nginx
+        run: sh deploy/smoke.sh http://127.0.0.1:8080
+      - name: State and logs of the production stack
+        if: failure()
+        run: |
+          make prod-ps
+          docker compose --env-file .env.prod -f docker-compose.prod.yml logs --tail 100
+      - name: Stop the production stack
+        if: always()
+        run: make prod-down
+
+  # The one check to mark as "required" in the branch protection of main.
+  # GitHub counts a required check that was skipped as passed. So this job always runs
+  # (also after a failure or a cancel) and fails unless every job above has succeeded.
+  ci-ok:
+    name: CI passed
+    if: ${{ always() }}
+    needs:
+      - backend-quality
+      - backend-tests
+      - frontend
+      - frontend-e2e
+      - production-images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every job must have succeeded
+        env:
+          # The results of the jobs in "needs", as JSON. Passed as a variable, never
+          # written into the script itself.
+          NEEDS: ${{ toJSON(needs) }}
+          EXPECTED_JOBS: backend-quality backend-tests frontend frontend-e2e production-images
+        run: python3 backend/tools/ci_gate.py

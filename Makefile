@@ -3,9 +3,9 @@
 
 .DEFAULT_GOAL := help
 .PHONY: help install hooks dev dev-backend dev-frontend test test-integration test-all \
-	coverage-services lint migrate migration infra up watch down \
+	coverage-services lint migrate migration infra up up-backend watch down \
 	prod-secrets prod-build prod-up prod-down prod-ps prod-logs prod-backup prod-restore \
-	prod-proxy-check
+	prod-proxy-check prod-smoke
 
 UV := uv --directory backend run
 # Every file in app/services must be tested at least this much, in percent. The total of
@@ -33,6 +33,7 @@ help:
 	@echo make migration name=add_something - draft a migration from model changes
 	@echo make infra    - start only Postgres, Redis and ChromaDB, for use with make dev
 	@echo make up       - build and start the full Docker stack
+	@echo make up-backend - the same without the frontend, enough for make test-integration
 	@echo make watch    - start the full stack and copy code changes into it
 	@echo make down     - stop the Docker stack and keep its data
 	@echo make prod-secrets - production: create the secret files in ./secrets, once
@@ -44,6 +45,7 @@ help:
 	@echo make prod-backup  - production: save database, vectors and files together
 	@echo make prod-restore from=backups/NAME - production: replace all data by a backup
 	@echo make prod-proxy-check - check the production nginx with a stand-in API, no cost
+	@echo make prod-smoke   - production: ask the running stack if it works and is locked down
 
 install:
 	uv --directory backend sync
@@ -104,6 +106,10 @@ infra:
 up:
 	docker compose up --build --detach --wait
 
+# Two integration tests ask the running API and the running worker. CI starts this.
+up-backend:
+	docker compose up --build --detach --wait postgres redis chroma api worker
+
 watch:
 	docker compose up --build --watch
 
@@ -147,3 +153,7 @@ prod-proxy-check:
 	$(PROXY_CHECK) up --detach --wait
 	$(UV) python tools/proxy_check.py check
 	$(PROXY_CHECK) down
+
+# Needs prod-up first. With another port: make prod-smoke url=http://127.0.0.1:8088
+prod-smoke:
+	sh deploy/smoke.sh $(url)

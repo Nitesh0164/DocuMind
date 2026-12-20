@@ -1,4 +1,4 @@
-import { screen, within } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { startSession } from '@/api/session'
 import type {
@@ -194,7 +194,7 @@ describe('who sees the admin page', () => {
 
     expect(await screen.findByRole('heading', { name: 'Admin', level: 1 })).toBeVisible()
     expect(await section('Overview')).toBeVisible()
-    expect(document.title).toBe('Admin – DocuMind')
+    await waitFor(() => expect(document.title).toBe('Admin – DocuMind'))
   })
 
   it('shows what the server says, once, if the role was taken away since the login', async () => {

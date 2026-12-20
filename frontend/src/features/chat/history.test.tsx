@@ -93,7 +93,7 @@ describe('a saved chat', () => {
     const user = openApp('/chats/one')
 
     expect(await title('Title of one')).toBeVisible()
-    expect(document.title).toBe('Title of one – DocuMind')
+    await waitFor(() => expect(document.title).toBe('Title of one – DocuMind'))
     const [first] = screen.getAllByText(/^Answer [AB]/)
     expect(first).toHaveTextContent('Answer A [1].')
     expect(screen.getAllByText(/2026/)).not.toHaveLength(0)

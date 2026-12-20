@@ -7415,3 +7415,447 @@ make prod-backup
   with a public address, a real HTTPS proxy in front, a Linux server.
 - **Render is not this.** The API and the worker share a volume here. On Render they
   cannot share a disk, so Phase 10.3 needs a storage of the S3 kind first.
+
+## 2026-12-20 — Phase 10.2a: CI workflow for backend and frontend
+
+**Built:** A GitHub Actions workflow that runs on every pull request and every push to
+`main`: lint, format and types of the backend; unit and integration tests with both
+coverage limits; lint, tests and build of the frontend; the browser tests. A last job
+fails unless every other job has succeeded. A test file reads the workflow and guards its
+rules. **Not run on GitHub yet**: that needs a push (step 10.2c).
+
+**Files:**
+- `.github/workflows/ci.yml` (new)
+- `backend/tools/ci_gate.py` (new): decides for the last job
+- `backend/tests/test_ci_workflow.py` (new): 52 tests
+- `.github/dependabot.yml` (new)
+
+**How it works:**
+- Five jobs run side by side on `ubuntu-24.04`. None waits for another, so one failure
+  does not hide the rest.
+- `backend-tests` installs ffmpeg, runs the unit tests, starts PostgreSQL, Redis and
+  ChromaDB with `make infra`, then runs the integration tests with `--cov-append`. The
+  coverage data of both runs is one file. Then the two limits are asked: 80% in total
+  (`fail_under` in `pyproject.toml`) and 80% for each file in `app/services`.
+- `ci-ok` has `if: always()` and `needs:` all five jobs. GitHub gives it their results as
+  JSON. `ci_gate.py` fails for everything that is not `success`: `failure`, `cancelled`,
+  `skipped`, and a job that is missing from the results.
+- The workflow uses no secret. Compose wants `JWT_SECRET` and `OPENAI_API_KEY` to read
+  `docker-compose.yml`, so two made-up values are written in the file.
+
+**Key concepts:**
+- **Workflow, job, step:** a workflow is a YAML file. Its jobs run on separate fresh
+  machines. A job is a list of steps on one machine.
+- **`GITHUB_TOKEN` permissions:** every run gets a token for the repository. `permissions:
+  contents: read` makes it read-only, so a hijacked step cannot push or change settings.
+- **`pull_request` and `pull_request_target`:** the first runs the code of the pull
+  request with a read-only token and no secrets. The second runs with rights of the
+  repository. On a public repository only the first is safe for code of strangers.
+- **Pinning an action by SHA:** `uses: actions/checkout@<40 characters>`. A tag such as
+  `v7` can be moved to other code by whoever controls that repository.
+- **Required check and skipped jobs:** GitHub treats a required check that was skipped as
+  passed. One gate job that always runs closes that hole.
+- **Concurrency group:** runs with the same group name. `cancel-in-progress` stops the
+  older one. Used for pull requests, never for `main`.
+
+**Decisions:**
+- One workflow in which every job always runs. Rejected: several workflows with path
+  filters. A required check that a filter skips stays "waiting" for ever, and a change in
+  one folder can break a test in another.
+- Infrastructure from `docker-compose.yml`, not GitHub's `services:`. Rejected:
+  `services:`, because the tests demand `cluster_name=documind-docker`, and a service
+  container cannot be given a command.
+- The gate is a small Python file with tests. Rejected: a line of `jq` in the workflow.
+  It cannot be tested without GitHub, and this is the line that decides about a merge.
+- The unit step does not ask for 80%. Rejected: asking in both steps. The unit tests
+  alone are at 79.90% today, because many service files are tested with a real database.
+  The limit is asked once, where the data of all tests is.
+- Dependabot only for actions and Docker images. Rejected: also Python and npm packages.
+  Those change by hand with their lock files, and monthly pull requests for 200 packages
+  would be noise.
+
+**Commands:**
+```
+uv --directory backend run pytest tests/test_ci_workflow.py --no-cov
+NEEDS='{"frontend":{"result":"skipped"}}' EXPECTED_JOBS=frontend python backend/tools/ci_gate.py
+gh run list --workflow ci.yml        # after the first push
+```
+
+**Interview Q&A:**
+1. *Your repository is public. What stops a pull request from stealing something in CI?*
+   There is nothing to steal: the workflow uses no secret, runs on `pull_request` with a
+   read-only token, and never pushes or deploys. A test fails if a secret is added.
+2. *Why one "CI passed" job instead of marking five jobs as required?* A skipped required
+   check counts as passed, and every new job would have to be added in the settings by
+   hand. The gate always runs, reads all results, and passes only on five times `success`.
+3. *How do you get one coverage number from two test runs?* The second run uses
+   `--cov-append`, so both write to the same data file. The report and the limit then see
+   every line that either run has reached.
+
+**Gotchas:**
+- **`make test` misses its own limit today: 79.90% against 80%.** Found while preparing the
+  unit step. It is not caused by CI. Either a few unit tests are added, or `make test`
+  stops asking for the limit. Open, for you to decide.
+- **YAML reads the word `on` as `true`.** The rules test finds the triggers under the key
+  `True`. GitHub itself reads `on` as a name.
+- **My first rule "no `secrets.` in the file" hit the path `secrets/openai_api_key`.** The
+  rule now looks inside `${{ ... }}`, the only place where a workflow can read a secret.
+- **The tests have only ever run on Windows.** Two are skipped there and run for the first
+  time on Linux. The combined coverage was not measured locally (20 minutes). The first
+  run on GitHub will show both.
+- **Dependabot's docs do not say** which file names it reads or whether it updates
+  checksums. Its first run will show whether it finds `Dockerfile.prod`.
+
+## 2026-12-20 — Phase 10.2b: CI job for the production images
+
+**Built:** The fifth job builds the three production images with a layer cache, runs the
+33 checks of nginx with the stand-in API, then starts the whole production stack with
+throwaway secrets and asks it ten questions. A new script, `deploy/smoke.sh`, does the
+asking and also works on a developer's machine.
+
+**Files:**
+- `.github/workflows/ci.yml`: job `production-images`
+- `deploy/smoke.sh` (new), `Makefile`: target `prod-smoke`
+- `docs/deployment.md`: the new script, blockers 13 and 15
+
+**How it works:**
+- Three `docker/build-push-action` steps with `load: true` and `push: false`. The image
+  goes to Docker on the runner under the name that `docker-compose.prod.yml` uses, and
+  nowhere else. A test compares folders, files and names with the compose file.
+- `cache-from` and `cache-to` with `type=gha`: BuildKit keeps its layers in the cache of
+  GitHub Actions, one scope per image. `mode=max` also keeps the first stage.
+- The nginx check is the three commands of `make prod-proxy-check`. It needs only
+  Python's own library, so the Python of the runner is enough.
+- Then: `.env.prod` from the example with `HSTS_ENABLED=false`, secrets from
+  `make_secrets.py`, a made-up OpenAI key, `make prod-up`, `sh deploy/smoke.sh`.
+- `smoke.sh` checks from outside (health through nginx, the page, its headers, no HSTS on
+  HTTP, API docs off, a wrong login gets 401) and from inside (migrations ended with 0,
+  no container is root or can write to its image, only nginx has a port).
+
+**Key concepts:**
+- **Layer cache in CI:** every run starts on an empty machine. Without a cache outside
+  the machine, each build starts from nothing.
+- **Build is not start:** an image can build and still fail to start (a missing file, a
+  wrong user, a bad setting). Starting the stack once finds that.
+- **Smoke test:** a few fast questions to a running system. It proves the chain is
+  connected, not that every feature works.
+- **`if: failure()` and `if: always()` on steps:** the first prints logs only when
+  something broke. The second removes containers in any case.
+
+**Decisions:**
+- Three build steps, not `docker compose build`. Rejected: compose, because it has no
+  simple way to use the cache of GitHub Actions per image. The test keeps both in step.
+- A script for the smoke check, not lines in the workflow. Rejected: inline shell. A
+  script can be run and tested here before it ever runs on GitHub.
+- The smoke check makes no account and uploads nothing. Rejected: the full check of
+  10.1d. That one waits 61 seconds for a rate limit and belongs to a release, not to
+  every push.
+- Nothing is pushed to a registry. Rejected: pushing the images for the deploy. Phase
+  10.3 decides how Render gets its images, and a push needs a token that can write.
+
+**Commands:**
+```
+make prod-up && make prod-smoke
+make prod-smoke url=http://127.0.0.1:8088     # with another port
+```
+
+**Interview Q&A:**
+1. *Why build the Docker images in CI if you do not push them?* To know on every pull
+   request that they still build and start. Otherwise a broken Dockerfile is found on the
+   day of the deploy.
+2. *How do you keep Docker builds fast in CI?* Order the Dockerfile so that what changes
+   rarely comes first, and keep BuildKit's layers in a cache outside the runner. Then only
+   the layers after the first changed file are built.
+3. *What is in your smoke test, and what is not?* In: the path browser, nginx, API,
+   database, Redis, and the lock-down (no root, read-only, no extra port). Not in:
+   anything that needs OpenAI, and anything slow.
+
+**Gotchas:**
+- **The curl of Windows does not know `/dev/null`.** `-o /dev/null` ended with code 23
+  and, with `set -e`, stopped the script. The script now takes the status code from a
+  last line that curl prints, and reads headers from normal output.
+- **`| tail -1` hid an exit code again.** A failed smoke check looked like "exit 0". I
+  ran it once more without the pipe: 1.
+- **Checked locally:** the smoke script against a throwaway stack (10 of 10, and it
+  fails on a dead address), the gate script, the rules tests. **Not checked:** the
+  workflow itself, the layer cache, the browser tests on Linux. They need GitHub.
+
+## 2026-12-20 — Phase 10.2c: first run on GitHub, and what Linux found
+
+**Built:** Read the first run of the workflow with `gh run view`. One job passed (the
+production images), four failed, and the gate `ci-ok` was red as it must be. Each of the
+four had a different cause. All four are fixed in the tests, and none by making a check
+weaker. The unit tests alone now reach 81.50% (before: 79.90%), so the unit step asks for
+80% again.
+
+**Files:**
+- `backend/tests/files.py`: the check for Windows that mypy understands
+- `backend/tests/test_pdf.py`: the time limit is tested without a race
+- `backend/tests/test_convert_image.py` (new, 20 tests), `backend/tests/test_convert_video.py` (new, 17 tests)
+- `frontend/src/App.test.tsx`, `frontend/src/features/admin/admin.test.tsx`, `frontend/src/features/chat/history.test.tsx`: wait for the page title
+- `frontend/e2e/documents.spec.ts`: listen for the file picker before the first step
+- `.github/workflows/ci.yml`, `backend/tests/test_ci_workflow.py` (now 55 tests)
+- `docs/deployment.md`: blocker 13
+
+**How it works:** the four failures, each with its cause.
+- **mypy** (`backend-quality`): `tests/files.py` used `_winapi.CreateJunction` behind
+  `if os.name == "nt"`. mypy does not understand that check, so on Linux it looked into the
+  branch and did not find the function. With `sys.platform == "win32"` mypy skips the
+  branch on Linux and still checks it on Windows.
+- **A PDF test** (`backend-tests`): a page of 200 MB is stopped by two limits, 4 seconds
+  and 1 GB of memory. Windows has no memory limit, so the time always won. On Linux the
+  first one that is reached wins, and that depends on the speed of the machine. In my
+  Linux container the time won, on the faster runner the memory won, and the test wanted
+  the words "took too long". Now one test proves the time limit with a program that never
+  ends and needs no memory, and one proves that the real 200 MB page is stopped soon, by
+  either limit.
+- **A Vitest test** (`frontend`): the test read `document.title` right after the heading
+  appeared. The title is set in `useEffect`, and React may run an effect after the page is
+  on the screen. The three tests that read the title now wait for it.
+- **A Playwright test** (`frontend-e2e`): the test focused a button, started to listen for
+  the file picker and pressed Enter. Listening sends Chrome the message "report file
+  pickers to me", and nothing waits for Chrome to have heard it. A key press reaches the
+  page on another, faster way. On a busy machine it overtakes the message, the real picker
+  opens unseen, and the report never comes. Now the test listens first and focuses after.
+  `focus()` travels the same way as the message, so its answer means the message is there.
+- **Coverage:** `convert_image.py` was at 0% and `convert_video.py` at 54%. Both are well
+  tested, but as programs of their own, and coverage sees only the process of the tests.
+  The new tests call their functions directly. For the video program, ffmpeg and ffprobe
+  are played by a small class that answers what a test wants.
+
+**Key concepts:**
+- **Race condition in a test:** two things happen in an order that nobody fixed. On one
+  machine the order is always the same, so the test looks stable for months.
+- **Platform checks and mypy:** mypy checks for one platform, by default the one it runs
+  on. It skips a branch only behind checks that it knows, such as `sys.platform`.
+  `mypy --platform linux` checks for Linux on a Windows machine.
+- **`RLIMIT_AS` and a timeout:** the first is a limit of the kernel for memory, the second
+  a clock in the parent process. They are independent, so either can stop a program.
+- **Effect timing in React:** `useEffect` runs after the commit, often after the browser
+  has painted. A test must wait for its result, as for anything asynchronous.
+- **Coverage measures one process:** code that runs in a child process counts as not run,
+  unless the child is told to measure too.
+- **Reproduce before you fix:** a fix for a failure that was never seen again is a guess.
+
+**Decisions:**
+- Find each cause, and fix it. Rejected: `retries` in Playwright or a rerun of the job. A
+  test that fails one time in sixteen has a reason, and a retry hides it. A test now
+  fails if somebody adds retries.
+- Close the coverage gap with direct tests of the two programs. Rejected: keeping
+  `--cov-fail-under=0` on the unit step, which only moved the limit away. Rejected also:
+  measuring the child processes. The programs start with `-I` and an empty environment so
+  that nothing from outside reaches them, and coverage would need a way in.
+- The PDF time test uses a program that never ends. Rejected: more memory for the 200 MB
+  page, so that the time wins again. It would need gigabytes on the runner, and the CPU
+  limit of the kernel would still race with the clock.
+- The integration tests now also run after failed unit tests. Rejected: a job of their
+  own. It would install everything twice, and the two coverage files would have to be
+  carried from one job to the other.
+- A failed browser test uploads Playwright's report. Rejected: reading the log only. This
+  time the log said "waiting for the file chooser" and nothing about why.
+
+**Commands:**
+```
+gh run view 50634168417                              # the jobs and their steps
+gh run view 50634168417 --job <id> --log-failed      # the log of the failed steps
+uv --directory backend run mypy --platform linux     # check for Linux on Windows
+npx playwright test e2e/documents.spec.ts --repeat-each 20   # look for a flaky test
+```
+
+**Interview Q&A:**
+1. *A test passes on your machine and fails in CI. What do you do?* Read the log for the
+   exact assertion, then reproduce it in the same kind of system, here a Linux container.
+   Run it many times, because it may fail only sometimes. Fix it only when the failure
+   can be switched on and off.
+2. *How did you find a failure that happens one time in sixteen?* I ran the old and the
+   new order of the test side by side under load: 6 of 96 failures against 0 of 96. A
+   copy of the test with listeners on the page showed that the key, the click and the
+   click on the file input all happened. So the page was right and the report got lost.
+3. *Your coverage was below the limit. Why not lower the limit a little?* The limit is a
+   promise. The gap was real: two programs were tested only from outside. Direct tests
+   closed it, and they also check new things, such as that the options against network
+   access come before `-i` in every ffmpeg command.
+
+**Gotchas:**
+- **The failed unit step hid the integration tests.** They did not run on GitHub at all,
+  so the first green run will be their first run on Linux. That is why they now run after
+  failed unit tests too.
+- **The run was not all red.** The production job passed on a real Linux runner: three
+  builds, 33 nginx checks, stack start, 10 smoke checks. Sizes there: backend 1.15 GB,
+  ChromaDB 640 MB, frontend 19.5 MB.
+- **My own load made tests fail.** While a container installed Chrome, a normal PDF test
+  "took too long" (60 seconds) and Vitest could not start its workers. Both passed once
+  the machine was calm. A failure under load is not yet a finding.
+- **Two slips in the test container.** A cleanup command ended the main process of the
+  container, and `pkill -f vite` ended the shell that ran it, because its own command
+  line contained the word. Both cost one more start. Commands now come from a script file.
+- **The new tests were checked by breaking the code.** Eight changes, such as moving the
+  network options behind `-i` or removing the limit of pixels. All eight were noticed.
+- **Not verified:** a green run on GitHub. The runner has Chrome 158, my container 159.
+  The limit of 80% for unit and integration tests together was not measured here.
+
+## 2026-12-20 — Phase 10.2d: second run on GitHub, and a real race in the login with Google
+
+**Built:** Read the second run. Four of five jobs were green. In `backend-tests` the unit
+tests passed with their limit, and the integration tests ran on Linux for the first time:
+513 of 516 passed, with 97.99% coverage for both kinds together. Of the three failures,
+one was a real fault in the product, and two were tests that need the running API and
+worker, which the job did not start. Both causes are fixed.
+
+**Files:**
+- `backend/src/app/services/google_auth.py`: the fix, 10 lines
+- `backend/tests/google_fakes.py`, `backend/tests/test_google_auth_service.py`: 4 new unit tests
+- `.github/workflows/ci.yml`: two new steps, and logs of the API and the worker after a failure
+- `Makefile`: target `up-backend`
+- `backend/tests/test_ci_workflow.py` (now 57 tests)
+- `docs/deployment.md`: blocker 13
+
+**How it works:**
+- **The race.** A first login with Google asks the database two questions: "is there an
+  account for this Google account?" and then "is this email taken?". Eight logins of the
+  same Google account ran at the same moment. For one of them, another login saved the
+  account between the two questions. So the first answer was "no" and the second "yes",
+  and the code said 409, "an account with this email already exists", to the owner of
+  that very account.
+- **The fix.** If the email is taken, the code now looks at whose account it is. If it
+  carries the same number of Google (`google_sub`, from the token that Google signed),
+  it is the same person: log in. In every other case it is refused as before. The email
+  alone still never opens an account.
+- **Why the code had half of this already.** It handled a row that arrives after both
+  questions: the database refuses the INSERT, and the code logs in to the winner. The
+  window between the two questions was not handled.
+- **The two other tests** do not call code inside the test. `test_health_endpoint.py`
+  asks `http://127.0.0.1:8000`, and `test_worker_queue.py` puts a job into Redis that
+  only a running worker can answer. The job started only PostgreSQL, Redis and ChromaDB.
+  Now it creates the tables of the database `documind` with Alembic, then starts the API
+  and the worker with `make up-backend`.
+
+**Key concepts:**
+- **Check-then-act race (TOCTOU):** code looks at something and acts on what it saw, but
+  the world changed in between. A unique rule in the database stops the worst result
+  (two accounts). The code around it must still give the right answer to the one that
+  came second.
+- **READ COMMITTED:** the default of PostgreSQL. Each statement sees what was committed
+  before it began. Two statements of one transaction can so see two different worlds.
+- **A fake with a hook:** the fake database of the unit tests can let a row "arrive"
+  right after the first question. That makes a race of microseconds happen every time.
+- **In-process test and test of the running stack:** most integration tests run the app
+  inside pytest, with a real database. Two ask containers from outside. Both are called
+  integration tests, but they need different things to be running.
+
+**Decisions:**
+- Fix the service, not the test. Rejected: accepting 409 in the test, or fewer logins at
+  once. The test was right, and a user with two tabs would have seen the wrong message.
+- Decide by `google_sub`, in the place where the email was found. Rejected: asking the
+  first question again in a loop. One comparison is enough, and it cannot run for ever.
+- Start the real API and worker containers in CI. Rejected: leaving the two tests out of
+  CI, because that removes the only tests of the stack as it runs. Rejected: starting
+  uvicorn and arq as plain processes on the runner. It is faster, but it is not what
+  `make up` starts, and it would need its own settings.
+- A plain `docker compose up --build`, about 2 to 3 minutes per run. Rejected for now: a
+  layer cache for this image too. It ties the workflow to the names that Compose gives
+  its images, and it can only be tried on GitHub.
+
+**Commands:**
+```
+gh run view 50645282067 --job 156274374548 --log-failed
+make infra && make migrate && make up-backend && make test-integration
+uv --directory backend run pytest tests/test_google_auth_service.py --no-cov
+```
+
+**Interview Q&A:**
+1. *You have a unique constraint on the email. Why was there still a bug?* The constraint
+   protects the data: there was never a second account. The bug was in the answer. The
+   request that lost the race read "email taken" and did not check that the account was
+   its own. A constraint decides what may be saved, not what to tell the loser.
+2. *How do you test a race that happens once in many runs?* Not with luck. The unit test
+   uses a fake store that inserts the other request's row exactly between the two reads.
+   The old code fails it every time, the new code passes. The integration test with
+   eight real logins stays as the proof with a real database.
+3. *Why did this only show in CI?* Timing. On my Windows machine the eight requests
+   always passed both reads before any commit. On the Linux runner one commit landed in
+   between. Running tests on a second system is a cheap way to shake out timing.
+
+**Gotchas:**
+- **I had claimed that `make infra` is enough for the integration tests.** It was true
+  for 514 of 516. I had read the fixtures, not every test file. Two tests say in their
+  first line that they need `make up`.
+- **The failed step hid the next one again**: the check of each service file did not run.
+  The log shows the numbers anyway: the lowest service file is at 94%, so it will pass.
+- **The new unit tests were checked against the old code**: two of them fail there, with
+  the same 409 as on GitHub.
+- **Not verified:** the two new steps, and the tests with a running worker on the
+  runner. They can only run on GitHub. Locally the same three tests pass with the
+  development stack (13 passed), and the settings load with the four values of the step.
+
+## 2026-12-20 — Phase 10.2: CI is green, the phase is complete
+
+**Built:** The third run on GitHub passed all six checks in 5 minutes. With it, Phase 10.2
+is done: every pull request and every push to `main` is linted, typed, tested with a real
+database, built as production images and started once. Nothing is deployed. Two things
+remain for the owner of the repository: merge the pull request, and require the check.
+
+**Files:**
+- `docs/deployment.md`: new section "What CI checks on every change", blockers 13 and 15
+- `NOTES.md`: this entry
+- No code changed in this step.
+
+**How it works:** the numbers of run 50647528502, read from its logs.
+- Backend quality: `ruff` clean, 242 files formatted, `mypy` clean in 239 files.
+- Unit tests: 2173 passed, none skipped, 81.59% alone. On Windows it is 2171 and 2
+  skipped: the two tests for file links and the memory limit run only on Linux.
+- Integration tests: 516 passed. Unit and integration together: 97.99%.
+- Each of the 36 service files has 80% or more.
+- Frontend: 283 Vitest tests in 15 files, build fine. Browser: 42 tests, Chrome 158.
+- Production: three images built, 33 nginx checks, the stack started with throwaway
+  secrets, 10 smoke checks.
+- The log of the run shows the rights of its token: `Contents: read`, `Metadata: read`.
+
+**Key concepts:**
+- **Branch protection:** a rule of the repository for one branch. With a required status
+  check, GitHub refuses a merge until the check is green on the last commit.
+- **Required check by name:** GitHub knows the check by the `name:` of the job, here
+  "CI passed", not by its key `ci-ok` in the file.
+- **Draft pull request:** it runs CI like any other, but cannot be merged until it is
+  marked as ready.
+- **Three runs to green:** a workflow can only be proven on the platform. The first run
+  found four test faults, the second a real race in the product, the third was green.
+
+**Decisions:**
+- The summary of what CI does lives in `docs/deployment.md`, next to the blockers.
+  Rejected: a file of its own. Whoever deploys reads this file and must know what was
+  proven before.
+- Only "CI passed" is to be required. Rejected: requiring all six. A new job would have
+  to be added in the settings by hand, and the gate already demands all of them.
+- The branch rule is given as a command and not run by me. It changes how the repository
+  works for everybody, so it is the owner's step.
+
+**Commands:**
+```
+gh run view 50647528502
+gh pr checks 16
+gh api repos/Nitesh0164/DocuMind/branches/main/protection/required_status_checks
+```
+
+**Interview Q&A:**
+1. *What does your CI prove before a merge?* That the code is formatted and typed, that
+   2173 unit and 516 integration tests pass with real PostgreSQL, Redis and ChromaDB,
+   that coverage is 80% or more in total and per service file, that the frontend builds
+   and works in a browser, and that the production images build, start and answer.
+2. *What does it not prove?* No real model is asked, because CI has no key and tests
+   must cost nothing. Answer quality is measured by the evals of Phase 8, by hand. And
+   nothing is deployed, so the platform itself is not tested.
+3. *What did CI find that your machine did not?* Three kinds of things: a type error
+   that only shows on Linux, three tests that depended on timing, and a real race in the
+   login with Google that sent a 409 to one of eight logins at the same moment.
+
+**Gotchas:**
+- **The runs in short.** Run 1: one job green. Run 2: four green, 513 of 516 integration
+  tests. Run 3: all green. The entries 10.2c and 10.2d have each cause.
+- **`main` already has a protection rule**, with an empty list of required checks. So
+  the command adds one name to that list and replaces nothing.
+- **This step changes only two text files, and its push runs CI again.** That is right:
+  the required check must be green on the last commit of the pull request.
+- **Not verified:** Dependabot. It reads its file only from `main`, so its first run
+  comes after the merge. The layer cache was written by these runs, but how much time it
+  saves was not measured.

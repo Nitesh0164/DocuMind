@@ -40,6 +40,7 @@ browser ──> 127.0.0.1:8080 ──> frontend (nginx: the built page, security
 | `frontend/nginx/` | The nginx configuration: template, page headers, start-up check |
 | `deploy/chroma/Dockerfile` | ChromaDB with a data folder that a non-root user owns |
 | `deploy/backup.sh`, `deploy/restore.sh` | Save and bring back all three stores together |
+| `deploy/smoke.sh` | Asks the running stack whether it works and is locked down |
 | `deploy/proxy-check/` | nginx with a stand-in API, for `make prod-proxy-check` |
 | `backend/tools/make_secrets.py` | Creates the secret files |
 | `backend/tools/proxy_check.py` | The stand-in API and the checks against nginx |
@@ -57,7 +58,8 @@ make prod-up                       # starts everything, waits until it is health
 ```
 
 Then open `http://127.0.0.1:8080`. Other targets: `make prod-ps`, `make prod-logs`,
-`make prod-down` (keeps the data), `make prod-backup`, `make prod-restore from=...`.
+`make prod-smoke` (ten quick checks of the running stack), `make prod-down` (keeps the
+data), `make prod-backup`, `make prod-restore from=...`.
 
 **Always use the make targets.** They pass `--env-file .env.prod`. A bare
 `docker compose -f docker-compose.prod.yml up` would read the `.env` of development.
@@ -310,6 +312,49 @@ nothing else of size, because the development image never had a compiler in it. 
 build of ffmpeg would save about 350 MB, but then its security repairs would be our job.
 That was decided against in the plan.
 
+## What CI checks on every change (Phase 10.2)
+
+`.github/workflows/ci.yml` runs on every pull request, on every push to `main`, and by
+hand. It deploys nothing and pushes no image. Six jobs, five of them side by side:
+
+| Job (name on GitHub) | What it runs | Result of the first green run |
+|---|---|---|
+| Backend lint, format, types | `ruff check`, `ruff format --check`, `mypy` | clean, 239 files typed |
+| Backend tests and coverage | unit tests, then PostgreSQL, Redis, ChromaDB, API and worker in Docker, then integration tests, then both coverage limits | 2173 unit tests, 81.59% alone; 516 integration tests; 97.99% together; all 36 service files at 80% or more |
+| Frontend lint, tests, build | `npm ci`, ESLint, Vitest, `tsc` and `vite build` | 283 tests in 15 files |
+| Frontend in a real browser | Playwright with the Chrome of the runner, made-up backend | 42 tests, Chrome 158 |
+| Production images, nginx, stack start | the three production images, `make prod-proxy-check`, `make prod-up`, `make prod-smoke` | 33 nginx checks, 10 smoke checks; backend 1.15 GB, ChromaDB 640 MB, frontend 19.5 MB on Linux |
+| CI passed | fails unless the five jobs above all ended with `success` | passed |
+
+The numbers are from run 50647528502 of 2026-12-20, which took 5 minutes. The image
+sizes are what `docker images` printed on the runner. They are smaller than in the table
+above, which was measured with Docker Desktop on Windows. Why the two differ was not
+looked into.
+
+What keeps it safe on a public repository:
+
+- No secret is used. The two values that Compose demands are made up and written in the
+  file. No job can reach OpenAI.
+- The token of a run can only read the code (`permissions: contents: read`).
+- It runs on `pull_request`, never on `pull_request_target`.
+- Every action is named by the checksum of a commit, with the version beside it.
+- `backend/tests/test_ci_workflow.py` reads the workflow and fails if one of these rules
+  is broken, if a job can be skipped, or if a failure can be hidden.
+
+One name for the rule of the branch: **CI passed**. GitHub counts a required check that
+was skipped as passed, so the five jobs are not required one by one. The last job always
+runs and fails for a job that failed, was cancelled, was skipped or is missing.
+
+To require it for `main` (a setting of the repository, done once by the owner):
+
+```bash
+gh api --method POST repos/Nitesh0164/DocuMind/branches/main/protection/required_status_checks/contexts -f "contexts[]=CI passed"
+```
+
+`.github/dependabot.yml` asks once a month for newer actions and Docker base images, and
+each of its pull requests runs this workflow. It starts to work when the file is on
+`main`.
+
 ## Render: what does not carry over
 
 Phase 10.3 deploys on Render. This compose file cannot be used there as it is.
@@ -343,6 +388,6 @@ were open after Phase 10.0 are 1, 2, 3, 4, 5 and 7.
 | 10 | Nothing here speaks HTTPS | **Prepared**: HSTS switch, trusted proxies, the port on `127.0.0.1` | The proxy or platform in front |
 | 11 | Google sign-in needs the public address | **Prepared**: the page policy has Google's addresses | Add the address to "Authorized JavaScript origins" of the client |
 | 12 | ChromaDB has no login | **Held here**: no port, a network without a way out | A private service on Render |
-| 13 | No CI | **Open** (Phase 10.2) | Install ffmpeg; build the three images; run `make prod-proxy-check` |
+| 13 | No CI | **Done** (Phase 10.2): `.github/workflows/ci.yml` is green on GitHub, run 50647528502. See "What CI checks on every change" above | Mark the check "CI passed" as required for `main`. The command is in that section |
 | 14 | Nobody is told when a container is unhealthy or the disk is full | **Open** | Monitoring of the platform |
-| 15 | Base images are fixed by checksum and do not update themselves | **Open** | A regular rebuild, and a tool that proposes new checksums (10.2) |
+| 15 | Base images are fixed by checksum and do not update themselves | **Prepared** (Phase 10.2): `.github/dependabot.yml` asks monthly for actions and Docker images. It has not run yet, because it works only from `main` | After the merge, its first run must show that it finds `Dockerfile.prod` and the checksums. A regular rebuild is still by hand |

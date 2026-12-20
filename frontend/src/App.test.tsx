@@ -1,4 +1,4 @@
-import { screen } from '@testing-library/react'
+import { screen, waitFor } from '@testing-library/react'
 import type { UserEvent } from '@testing-library/user-event'
 import { describe, expect, it } from 'vitest'
 import { startSession } from '@/api/session'
@@ -30,7 +30,8 @@ describe('login', () => {
     await user.type(passwordField(), `${PASSWORD}{Enter}`)
 
     expect(await loggedIn()).toBeVisible()
-    expect(document.title).toBe('Chat – DocuMind')
+    // The title is set in an effect. React can run it after the page is on the screen.
+    await waitFor(() => expect(document.title).toBe('Chat – DocuMind'))
   })
 
   it('shows the answer of the server to a wrong password and keeps the input', async () => {

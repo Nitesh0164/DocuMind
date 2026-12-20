@@ -196,6 +196,9 @@ class FakeDatabase:
         # Another request that saves its row between our check and our INSERT: the row,
         # and the error with which the database then refuses ours.
         self.faster: tuple[User | None, Exception] | None = None
+        # Another request that saves its row between our two checks: after we looked for
+        # the Google account, and before we look for the email.
+        self.arrives_between_checks: User | None = None
 
     async def get_by_id(self, user_id: UUID) -> User | None:
         self.reads += 1
@@ -207,7 +210,11 @@ class FakeDatabase:
 
     async def get_by_google_sub(self, google_sub: str) -> User | None:
         self.reads += 1
-        return next((user for user in self.users if user.google_sub == google_sub), None)
+        found = next((user for user in self.users if user.google_sub == google_sub), None)
+        if self.arrives_between_checks is not None:
+            arrived, self.arrives_between_checks = self.arrives_between_checks, None
+            self.save(arrived)
+        return found
 
     def save(self, user: User) -> User:
         """What the real database layer fills in."""

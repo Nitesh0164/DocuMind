@@ -422,6 +422,50 @@ async def test_two_first_logins_at_the_same_moment_make_one_account(
     assert (world.database.rollbacks, world.database.commits) == (1, 0)
 
 
+async def test_first_login_in_another_tab_that_ends_between_our_two_checks(
+    world: World,
+) -> None:
+    """We look for the Google account: nothing. The other tab saves its account. We look
+    for the email: taken, and by exactly this Google account. That is no stranger. Found
+    by CI on Linux, where one of eight logins at the same moment was refused with 409."""
+    winner = User(email=EMAIL, google_sub=SUBJECT, role=UserRole.USER)
+    world.database.arrives_between_checks = winner
+
+    tokens = await world.log_in()
+
+    assert world.database.users == [winner]
+    assert await world.user_of(tokens) is winner
+    assert world.new_accounts == 0  # no account was made, so none is counted
+    assert (world.database.rollbacks, world.database.commits) == (0, 0)
+
+
+@pytest.mark.parametrize("google_sub", [None, "the-number-of-another-google-account"])
+async def test_other_account_that_arrives_between_our_two_checks_is_not_connected(
+    world: World, google_sub: str | None
+) -> None:
+    """The same email, but a password account or another Google account. The email alone
+    never opens an account."""
+    winner = User(email=EMAIL, google_sub=google_sub, role=UserRole.USER)
+    world.database.arrives_between_checks = winner
+
+    with pytest.raises(GoogleAccountExistsError):
+        await world.log_in()
+
+    assert world.database.users == [winner]
+    assert winner.google_sub == google_sub
+    assert world.new_accounts == 0
+
+
+async def test_closed_account_that_arrives_between_our_two_checks_stays_closed(
+    world: World,
+) -> None:
+    winner = User(email=EMAIL, google_sub=SUBJECT, role=UserRole.USER, is_active=False)
+    world.database.arrives_between_checks = winner
+
+    with pytest.raises(GoogleTokenError):
+        await world.log_in()
+
+
 async def test_registration_with_a_password_at_the_same_moment_is_not_connected(
     world: World,
 ) -> None:

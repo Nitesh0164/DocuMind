@@ -66,11 +66,24 @@ async def test_problem_is_explained_to_the_user(path: Path) -> None:
         await extract_chunks(path, LIMITS)
 
 
-async def test_time_is_limited(path: Path) -> None:
-    make_bomb(path)
+async def test_time_is_limited(path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A program that never ends and needs no memory, so only the time can stop it."""
+    replace_program(monkeypatch, tmp_path, "while True: pass")
     started_at = time.monotonic()
 
     with pytest.raises(UnreadablePdfError, match="took too long"):
+        await extract_chunks(path, PdfLimits(max_pages=20, seconds=2))
+
+    assert time.monotonic() - started_at < 10
+
+
+async def test_page_of_200_megabytes_is_stopped_soon(path: Path) -> None:
+    """The real program. Windows has only the limit of time. On Linux the limit of memory
+    can be reached first, on a fast machine. Which one wins does not matter: it ends."""
+    make_bomb(path)
+    started_at = time.monotonic()
+
+    with pytest.raises(UnreadablePdfError, match="took too long|could not be read|damaged"):
         await extract_chunks(path, PdfLimits(max_pages=20, seconds=4))
 
     assert time.monotonic() - started_at < 10

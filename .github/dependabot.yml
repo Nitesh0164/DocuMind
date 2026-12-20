@@ -1,0 +1,51 @@
+# Dependabot opens pull requests when a newer version exists. Once a month, and only for
+# the two things that are fixed by a checksum and so never update by themselves: the
+# actions of the CI workflow and the base images of Docker. Each pull request runs CI.
+#
+# Python and npm packages are not here on purpose: they change with uv.lock and
+# package-lock.json, by hand.
+version: 2
+updates:
+  # The actions in .github/workflows. One pull request for all of them.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The FROM lines of the Dockerfiles.
+  - package-ecosystem: docker
+    directories:
+      - /backend
+      - /frontend
+      - /deploy/chroma
+    schedule:
+      interval: monthly
+    ignore:
+      # The project is written for Python 3.11. Only new builds of 3.11 are wanted.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Node 24 is what package.json asks for.
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
+      # Must be the version of chromadb-client in backend/uv.lock. A test checks that.
+      - dependency-name: chromadb/chroma
+      # uv is named in three places that must agree (two Dockerfiles and ci.yml).
+      - dependency-name: astral-sh/uv
+
+  # The image lines of the compose files (PostgreSQL, Redis, the stand-in API).
+  - package-ecosystem: docker-compose
+    directories:
+      - /
+      - /deploy/proxy-check
+    schedule:
+      interval: monthly
+    ignore:
+      # A new major version of a database needs a planned move of its data.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: python
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: chromadb/chroma
