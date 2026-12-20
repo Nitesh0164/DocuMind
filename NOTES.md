@@ -7787,3 +7787,75 @@ uv --directory backend run pytest tests/test_google_auth_service.py --no-cov
 - **Not verified:** the two new steps, and the tests with a running worker on the
   runner. They can only run on GitHub. Locally the same three tests pass with the
   development stack (13 passed), and the settings load with the four values of the step.
+
+## 2026-12-20 — Phase 10.2: CI is green, the phase is complete
+
+**Built:** The third run on GitHub passed all six checks in 5 minutes. With it, Phase 10.2
+is done: every pull request and every push to `main` is linted, typed, tested with a real
+database, built as production images and started once. Nothing is deployed. Two things
+remain for the owner of the repository: merge the pull request, and require the check.
+
+**Files:**
+- `docs/deployment.md`: new section "What CI checks on every change", blockers 13 and 15
+- `NOTES.md`: this entry
+- No code changed in this step.
+
+**How it works:** the numbers of run 50647528502, read from its logs.
+- Backend quality: `ruff` clean, 242 files formatted, `mypy` clean in 239 files.
+- Unit tests: 2173 passed, none skipped, 81.59% alone. On Windows it is 2171 and 2
+  skipped: the two tests for file links and the memory limit run only on Linux.
+- Integration tests: 516 passed. Unit and integration together: 97.99%.
+- Each of the 36 service files has 80% or more.
+- Frontend: 283 Vitest tests in 15 files, build fine. Browser: 42 tests, Chrome 158.
+- Production: three images built, 33 nginx checks, the stack started with throwaway
+  secrets, 10 smoke checks.
+- The log of the run shows the rights of its token: `Contents: read`, `Metadata: read`.
+
+**Key concepts:**
+- **Branch protection:** a rule of the repository for one branch. With a required status
+  check, GitHub refuses a merge until the check is green on the last commit.
+- **Required check by name:** GitHub knows the check by the `name:` of the job, here
+  "CI passed", not by its key `ci-ok` in the file.
+- **Draft pull request:** it runs CI like any other, but cannot be merged until it is
+  marked as ready.
+- **Three runs to green:** a workflow can only be proven on the platform. The first run
+  found four test faults, the second a real race in the product, the third was green.
+
+**Decisions:**
+- The summary of what CI does lives in `docs/deployment.md`, next to the blockers.
+  Rejected: a file of its own. Whoever deploys reads this file and must know what was
+  proven before.
+- Only "CI passed" is to be required. Rejected: requiring all six. A new job would have
+  to be added in the settings by hand, and the gate already demands all of them.
+- The branch rule is given as a command and not run by me. It changes how the repository
+  works for everybody, so it is the owner's step.
+
+**Commands:**
+```
+gh run view 50647528502
+gh pr checks 16
+gh api repos/Nitesh0164/DocuMind/branches/main/protection/required_status_checks
+```
+
+**Interview Q&A:**
+1. *What does your CI prove before a merge?* That the code is formatted and typed, that
+   2173 unit and 516 integration tests pass with real PostgreSQL, Redis and ChromaDB,
+   that coverage is 80% or more in total and per service file, that the frontend builds
+   and works in a browser, and that the production images build, start and answer.
+2. *What does it not prove?* No real model is asked, because CI has no key and tests
+   must cost nothing. Answer quality is measured by the evals of Phase 8, by hand. And
+   nothing is deployed, so the platform itself is not tested.
+3. *What did CI find that your machine did not?* Three kinds of things: a type error
+   that only shows on Linux, three tests that depended on timing, and a real race in the
+   login with Google that sent a 409 to one of eight logins at the same moment.
+
+**Gotchas:**
+- **The runs in short.** Run 1: one job green. Run 2: four green, 513 of 516 integration
+  tests. Run 3: all green. The entries 10.2c and 10.2d have each cause.
+- **`main` already has a protection rule**, with an empty list of required checks. So
+  the command adds one name to that list and replaces nothing.
+- **This step changes only two text files, and its push runs CI again.** That is right:
+  the required check must be green on the last commit of the pull request.
+- **Not verified:** Dependabot. It reads its file only from `main`, so its first run
+  comes after the merge. The layer cache was written by these runs, but how much time it
+  saves was not measured.
