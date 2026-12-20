@@ -21,6 +21,7 @@ from app.api.dependencies import (
 from app.api.rate_limits import (
     CHAT,
     GENERAL,
+    GOOGLE_NONCE,
     LOGIN,
     LOGIN_ACCOUNT,
     REFRESH,
@@ -47,6 +48,7 @@ LIMITS = {
     LOGIN.name: Limit(2, 60),
     LOGIN_ACCOUNT: Limit(3, 900),
     REGISTER.name: Limit(2, 3600),
+    GOOGLE_NONCE.name: Limit(2, 60),
     CHAT.name: Limit(2, 60),
     UPLOAD.name: Limit(2, 3600),
     GENERAL.name: Limit(3, 60),
@@ -211,6 +213,11 @@ async def test_every_route_has_its_rule_and_the_rule_runs_before_everything_else
         ("post", "/api/v1/auth/register"): REGISTER,
         ("post", "/api/v1/auth/refresh"): REFRESH,
         ("get", "/api/v1/auth/me"): GENERAL,
+        # The login with Google. A login is a login, whichever way: one counter. Switched
+        # off, these answer 404, but only after the limit has been checked.
+        ("get", "/api/v1/auth/providers"): GENERAL,
+        ("post", "/api/v1/auth/google/nonce"): GOOGLE_NONCE,
+        ("post", "/api/v1/auth/google"): LOGIN,
         ("post", "/api/v1/documents"): UPLOAD,
         ("get", "/api/v1/documents"): GENERAL,
         ("get", "/api/v1/documents/{document_id}"): GENERAL,
@@ -258,10 +265,13 @@ async def test_every_route_has_its_rule_and_the_rule_runs_before_everything_else
 
 
 def test_strict_rules_refuse_without_redis_and_the_general_one_does_not() -> None:
-    assert [rule.must_work for rule in (LOGIN, REGISTER, REFRESH, CHAT, UPLOAD)] == [True] * 5
+    strict = (LOGIN, REGISTER, GOOGLE_NONCE, REFRESH, CHAT, UPLOAD)
+    assert [rule.must_work for rule in strict] == [True] * 6
     assert GENERAL.must_work is False
     # Nobody is logged in at a login, a registration or a refresh: only the address can count.
     assert (LOGIN.by, REGISTER.by, REFRESH.by) == ("address", "address", "address")
+    assert GOOGLE_NONCE.by == "address"
+    assert GOOGLE_NONCE.name not in (LOGIN.name, REGISTER.name)  # a counter of its own
     assert (CHAT.by, UPLOAD.by, GENERAL.by) == ("user", "user", "user")
     assert REFRESH.name == GENERAL.name  # one counter and one limit, two ways to fail
 
@@ -525,6 +535,7 @@ def test_limits_are_on_by_default_with_the_approved_numbers(
         "login": Limit(5, 60),
         "login_account": Limit(10, 900),
         "register": Limit(3, 3600),
+        "google_nonce": Limit(30, 60),
         "chat": Limit(20, 60),
         "upload": Limit(10, 3600),
         "general": Limit(120, 60),

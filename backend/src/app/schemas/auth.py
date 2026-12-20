@@ -69,6 +69,30 @@ class RefreshRequest(_StrictRequest):
     refresh_token: Annotated[SecretStr, Field(max_length=2048)]
 
 
+class GoogleLoginRequest(_StrictRequest):
+    # What Google gives to the page after the click: the ID token. A real one has about
+    # 1,200 characters.
+    credential: Annotated[SecretStr, Field(min_length=1, max_length=4096)]
+    # What our server gave to this page together with the nonce.
+    secret: Annotated[SecretStr, Field(min_length=1, max_length=128)]
+
+
+class GoogleNonceResponse(BaseModel):
+    nonce: str  # the page gives it to Google
+    secret: str  # the page keeps it in memory, and sends it back with the token
+    expires_in: int  # seconds until both stop working
+
+
+class GoogleProvider(BaseModel):
+    client_id: str  # public: Google shows it in the address of its own login window
+
+
+class AuthProvidersResponse(BaseModel):
+    """Which ways to log in exist besides email and password."""
+
+    google: GoogleProvider | None  # None: there is no login with Google
+
+
 class AccessTokenResponse(BaseModel):
     access_token: str
     token_type: Literal["bearer"] = "bearer"  # noqa: S105 - the kind of token, not a secret

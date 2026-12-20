@@ -3,20 +3,26 @@
 from http import HTTPStatus
 from typing import Any
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 
-from app.api.dependencies import AuthServiceDep, CurrentUser
+from app.api.dependencies import AuthServiceDep, CurrentUser, GoogleAuthServiceDep, GoogleClientId
 from app.api.rate_limits import (
     GENERAL,
+    GOOGLE_NONCE,
     LOGIN,
     REFRESH,
     REGISTER,
     RateLimiterDep,
     count_login_attempt,
+    count_new_account,
 )
 from app.models import User
 from app.schemas.auth import (
     AccessTokenResponse,
+    AuthProvidersResponse,
+    GoogleLoginRequest,
+    GoogleNonceResponse,
+    GoogleProvider,
     LoginRequest,
     RefreshRequest,
     RegisterRequest,
@@ -94,3 +100,62 @@ async def refresh(
 async def me(user: CurrentUser) -> User:
     """Return the account that the access token belongs to."""
     return user
+
+
+@router.get("/providers", dependencies=[Depends(GENERAL)])
+async def providers(google_client_id: GoogleClientId) -> AuthProvidersResponse:
+    """Which ways to log in exist besides email and password. The login and registration
+    pages ask this before they show the button of Google."""
+    google = GoogleProvider(client_id=google_client_id) if google_client_id else None
+    return AuthProvidersResponse(google=google)
+
+
+@router.post(
+    "/google/nonce",
+    dependencies=[Depends(GOOGLE_NONCE)],
+    responses=errors(HTTPStatus.NOT_FOUND, HTTPStatus.SERVICE_UNAVAILABLE),
+)
+async def google_nonce(response: Response, service: GoogleAuthServiceDep) -> GoogleNonceResponse:
+    """The first step of a login with Google. The page gives `nonce` to Google and keeps
+    `secret` in memory. Both work once, and for `expires_in` seconds."""
+    response.headers["Cache-Control"] = "no-store"  # nobody may keep a copy of the secret
+    issued = await service.start()
+    return GoogleNonceResponse(
+        nonce=issued.nonce, secret=issued.secret, expires_in=issued.expires_in
+    )
+
+
+@router.post(
+    "/google",
+    dependencies=[Depends(LOGIN)],
+    responses=errors(
+        HTTPStatus.UNAUTHORIZED,
+        HTTPStatus.FORBIDDEN,
+        HTTPStatus.NOT_FOUND,
+        HTTPStatus.CONFLICT,
+        HTTPStatus.UNPROCESSABLE_ENTITY,
+        HTTPStatus.SERVICE_UNAVAILABLE,
+    ),
+)
+async def google_login(
+    body: GoogleLoginRequest,
+    request: Request,
+    response: Response,
+    service: GoogleAuthServiceDep,
+    limiter: RateLimiterDep,
+) -> TokenPairResponse:
+    """Log in with the token that Google gave to the page, and the secret of that page.
+
+    Answers with the same tokens as a password login. A Google account that is new here
+    gets an account, which counts as a registration for the address. If its email already
+    has an account, the answer is 409 and nothing is connected."""
+
+    async def before_new_account() -> None:
+        await count_new_account(limiter, request)
+
+    response.headers["Cache-Control"] = "no-store"
+    return await service.login(
+        body.credential.get_secret_value(),
+        body.secret.get_secret_value(),
+        before_new_account=before_new_account,
+    )

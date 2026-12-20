@@ -39,6 +39,11 @@ _EXAMPLE_TAVILY_KEY = "tvly-..."
 _EXAMPLE_GOOGLE_CLIENT_ID = "your-client-id.apps.googleusercontent.com"
 # Every client ID of Google for a web page ends like this.
 _GOOGLE_CLIENT_ID_END = ".apps.googleusercontent.com"
+# The only addresses from which the keys of Google are ever read. Whoever can make the app
+# read keys from another place can sign a token for any account. So "any https address" is
+# not enough: a wrong value must stop the app at startup. This is the address that Google
+# names as "jwks_uri" in https://accounts.google.com/.well-known/openid-configuration.
+_GOOGLE_CERTS_URLS = frozenset({"https://www.googleapis.com/oauth2/v3/certs"})
 
 # The models we may use. Each one needs a price in app/llm/pricing.py, because the budget
 # is small and an unknown price would hide what we spend. Others are refused at startup.
@@ -172,6 +177,11 @@ class Settings(BaseSettings):
     google_certs_url: HttpUrl = HttpUrl("https://www.googleapis.com/oauth2/v3/certs")
     # How long we wait for these keys. They are fetched rarely and then remembered.
     google_timeout_seconds: Annotated[float, Field(gt=0, le=30)] = 5
+    # How long a login with Google may take from the open page to the click, in seconds.
+    # After that the nonce in Redis is gone, and the page must ask for a new one.
+    google_nonce_ttl_seconds: Annotated[int, Field(ge=60, le=900)] = 600
+    # How long a login with Google waits for Redis, in seconds. After that: 503.
+    google_nonce_timeout_seconds: Annotated[float, Field(gt=0, le=5)] = 0.5
 
     log_level: LogLevel = "INFO"
 
@@ -199,6 +209,7 @@ class Settings(BaseSettings):
     rate_limit_login_ip: RateLimit = Limit(5, 60)  # logins from one address
     rate_limit_login_account: RateLimit = Limit(10, 900)  # logins to one account
     rate_limit_register: RateLimit = Limit(3, 3600)  # new accounts from one address
+    rate_limit_google_nonce: RateLimit = Limit(30, 60)  # starts of a Google login, one address
     rate_limit_chat: RateLimit = Limit(20, 60)  # questions of one user
     rate_limit_upload: RateLimit = Limit(10, 3600)  # uploads of one user
     rate_limit_general: RateLimit = Limit(120, 60)  # everything else of one user
@@ -270,11 +281,12 @@ class Settings(BaseSettings):
 
     @field_validator("google_certs_url")
     @classmethod
-    def require_https_for_google_keys(cls, value: HttpUrl) -> HttpUrl:
-        # Over plain HTTP, anybody on the way could give us their own keys, and then sign
-        # a token for any account.
-        if value.scheme != "https":
-            raise ValueError("GOOGLE_CERTS_URL must start with https://")
+    def allow_only_google_for_its_keys(cls, value: HttpUrl) -> HttpUrl:
+        # Compared as a whole text. So another server, another path, a port, a name before
+        # an @ and plain HTTP are all refused, and not only the ones we thought of.
+        if str(value) not in _GOOGLE_CERTS_URLS:
+            allowed = " or ".join(sorted(_GOOGLE_CERTS_URLS))
+            raise ValueError(f"GOOGLE_CERTS_URL must be exactly {allowed}")
         return value
 
     @model_validator(mode="after")

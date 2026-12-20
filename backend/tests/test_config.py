@@ -310,6 +310,8 @@ def test_google_login_is_off_by_default_and_the_example_id_is_no_id(
         assert settings.google_client_id is None
         assert str(settings.google_certs_url) == "https://www.googleapis.com/oauth2/v3/certs"
         assert settings.google_timeout_seconds == 5
+        assert settings.google_nonce_ttl_seconds == 600  # ten minutes
+        assert settings.google_nonce_timeout_seconds == 0.5
 
 
 @pytest.mark.parametrize(
@@ -351,6 +353,11 @@ def test_client_id_alone_does_not_switch_google_login_on(monkeypatch: pytest.Mon
         ("GOOGLE_CLIENT_ID", "1234-abc.apps.googleusercontent.com.example.com"),
         ("GOOGLE_CERTS_URL", "http://www.googleapis.com/oauth2/v3/certs"),  # keys over HTTP
         ("GOOGLE_CERTS_URL", "www.googleapis.com"),
+        ("GOOGLE_NONCE_TTL_SECONDS", "59"),
+        ("GOOGLE_NONCE_TTL_SECONDS", "901"),  # a login that waits longer is too old
+        ("GOOGLE_NONCE_TIMEOUT_SECONDS", "0"),
+        ("GOOGLE_NONCE_TIMEOUT_SECONDS", "6"),
+        ("RATE_LIMIT_GOOGLE_NONCE", "many"),
         ("GOOGLE_TIMEOUT_SECONDS", "0"),
         ("GOOGLE_TIMEOUT_SECONDS", "31"),
         ("GOOGLE_AUTH_ENABLED", "maybe"),
@@ -370,3 +377,51 @@ def test_docker_passes_the_google_settings_on_and_keeps_them_off() -> None:
 
     assert "GOOGLE_AUTH_ENABLED: ${GOOGLE_AUTH_ENABLED:-false}" in compose
     assert "GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}" in compose
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://keys.example.com/oauth2/v3/certs",  # https, but not Google
+        "https://www.googleapis.com.example.com/oauth2/v3/certs",  # only starts like Google
+        "https://example.com/www.googleapis.com/oauth2/v3/certs",
+        "https://www.googleapis.com@example.com/oauth2/v3/certs",  # Google is the user name
+        "https://evil@www.googleapis.com/oauth2/v3/certs",
+        "https://www.googleapis.com:8443/oauth2/v3/certs",  # another program on that server
+        "https://www.googleapis.com/oauth2/v3/certs?alt=json",
+        "https://www.googleapis.com/oauth2/v3/certs/../../evil",
+        "https://www.googleapis.com/oauth2/v1/certs",  # keys in a form that we do not read
+        "https://www.googleapis.com/",
+        "https://accounts.google.com/o/oauth2/v2/auth",  # Google, but not its keys
+        "https://169.254.169.254/latest/meta-data",  # an address inside our own network
+        "https://localhost/oauth2/v3/certs",
+        "file:///etc/passwd",
+    ],
+)
+def test_keys_of_google_are_only_read_from_google(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    """Whoever chooses where the keys come from can sign a token for any account. So the
+    app does not start with another address, however much it looks like the right one."""
+    monkeypatch.setenv("GOOGLE_CERTS_URL", url)
+
+    with pytest.raises(ValidationError, match="google_certs_url"):
+        Settings(_env_file=None)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://www.googleapis.com/oauth2/v3/certs",
+        "https://www.googleapis.com:443/oauth2/v3/certs",  # the same address, written out
+        "HTTPS://WWW.GOOGLEAPIS.COM/oauth2/v3/certs",
+    ],
+)
+def test_address_that_google_publishes_is_accepted(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    monkeypatch.setenv("GOOGLE_CERTS_URL", url)
+
+    settings = Settings(_env_file=None)
+
+    assert str(settings.google_certs_url) == "https://www.googleapis.com/oauth2/v3/certs"

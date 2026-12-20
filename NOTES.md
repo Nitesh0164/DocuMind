@@ -6196,3 +6196,142 @@ The full suite (`make test-all`) was not run for this step.
   text: the login, and two tests. The login treats "no password" like "no such user".
 - **The `api` and `worker` containers were not rebuilt.** They run older code, which works
   with the new table: it never names `google_sub` and always saves a password.
+
+## 2026-12-20 — Before Phase 10: Google sign-in, step G2 (nonce, service, routes)
+
+**Built:** The backend of "Continue with Google" is complete. Three new routes: one says if
+Google sign-in exists, one starts a login (a nonce and a secret), one finishes it (a token
+of Google in, our normal access and refresh tokens out). A nonce lives ten minutes in Redis
+and works once. It is still switched off by default, and the pages have no button yet (G3).
+
+**Files:**
+- `backend/src/app/services/google_nonce.py` (new) — `GoogleNonceStore`, the Lua script
+- `backend/src/app/services/google_auth.py` (new) — `GoogleAuthService`, the account rules
+- `backend/src/app/services/auth.py` — `tokens_for()`, used by both ways to log in
+- `backend/src/app/services/google_identity.py` — `create_google_client()`, no redirects
+- `backend/src/app/repositories/user.py` — `get_by_google_sub`, `DuplicateGoogleAccountError`
+- `backend/src/app/api/v1/auth.py` — `GET /auth/providers`, `POST /auth/google/nonce`,
+  `POST /auth/google`
+- `backend/src/app/api/rate_limits.py` — rule `GOOGLE_NONCE`, `count_new_account()`
+- `backend/src/app/api/dependencies.py`, `backend/src/app/schemas/auth.py`, `backend/src/app/main.py`
+- `backend/src/app/core/config.py`, `.env.example` — only Google's own address for the keys,
+  `GOOGLE_NONCE_TTL_SECONDS`, `GOOGLE_NONCE_TIMEOUT_SECONDS`, `RATE_LIMIT_GOOGLE_NONCE`
+- Tests: `tests/test_google_nonce.py`, `tests/test_google_auth_service.py`,
+  `tests/test_google_auth_routes.py`, `tests/integration/test_google_nonce.py`,
+  `tests/integration/test_google_auth.py` (all new), `tests/google_fakes.py`,
+  `tests/test_config.py`, `tests/test_rate_limit_routes.py`
+
+**How it works:**
+1. *Start.* The page calls `POST /api/v1/auth/google/nonce`. The server makes two random
+   texts of 32 bytes each: a nonce and a secret. Redis gets one entry for ten minutes: the
+   SHA-256 of the nonce is the key, the SHA-256 of the secret is the value. The page gets
+   both texts. It gives the nonce to Google and keeps the secret in memory.
+2. *Click.* Google signs a token that contains the nonce and gives it to the page.
+3. *Finish.* The page calls `POST /api/v1/auth/google` with the token and the secret.
+   The server works in a fixed order:
+   - the token: signature, audience, issuer, dates, subject, verified email (G1). A token
+     that fails stops here, and the nonce is not touched.
+   - the nonce: one Lua script in Redis reads the entry, compares the hash of the secret,
+     and deletes the entry only if it fits. A wrong secret leaves the entry as it is.
+   - the account: looked up by `google_sub`. Found: log in. Not found and the email is
+     free: a new account with role `user` and no password. Not found and the email has an
+     account: 409 `account_exists`, and nothing is connected or changed.
+   - the tokens: `AuthService.tokens_for(user)`, the same call as after a password login.
+4. *Limits.* Starts have their own rule (30 a minute for one address). Finishing uses the
+   rule of the password login (5 a minute for one address, one counter for both). A new
+   account counts on the counter of the registration form (3 an hour for one address).
+5. *Switched off* (the default), both POST routes answer 404 and `GET /auth/providers`
+   answers `{"google": null}`.
+
+**Key concepts:**
+- **Nonce ("number used once"):** a random text that our server gives out and Google signs
+  into the token. A token whose nonce we do not know, or have already used, is refused. So
+  a token cannot be sent twice (replay), and only a login that we started counts.
+- **Binding to the browser:** the secret never goes to Google. Only the page that started
+  the login has it. So a copy of the token is not enough, and nobody can make the browser
+  of another person finish a login that it did not start (login CSRF). It is the idea of
+  PKCE: prove at the end that you are the one who began.
+- **Compare-and-delete:** "is it right?" and "use it up" must be one step. As two commands,
+  two requests with the same token could both read the entry before either deletes it.
+- **Lua script in Redis:** Redis runs a script from start to end before it does anything
+  else. That makes several commands atomic without a lock.
+- **Hash as the key:** Redis never holds the nonce or the secret, only their SHA-256.
+  Whoever can read Redis can finish no login. Plain SHA-256 is enough because 32 random
+  bytes cannot be guessed. A password needs Argon2 because people choose guessable ones.
+- **Allowlist:** a list of the values that are allowed, where everything else is refused.
+  The opposite (a list of forbidden values) always misses a case.
+- **Unique constraint as the last word:** two requests can both see "no such user" and both
+  insert. The check in the code cannot prevent that. The database refuses the second row.
+- **Rollback after a failed INSERT:** in PostgreSQL a transaction with an error accepts no
+  more commands. It must be rolled back before the session can read again.
+- **Fail closed:** if Redis does not answer, the answer is 503, never "let them in".
+
+**Decisions:**
+- *The server makes the secret* and returns it once. Rejected: the page makes it and sends
+  only its hash (exactly like PKCE). That is a little stronger, because the secret travels
+  once and not twice, but both go over HTTPS, and the page would need `crypto.subtle` and
+  more code that can go wrong.
+- *A wrong secret does not use the nonce up.* Rejected: delete on every attempt. Then
+  anybody who sees a nonce could spoil the login of the real user. A nonce is less
+  private than the secret: the page hands it to Google. Guessing a secret of 256 bits is not possible.
+- *Claims first, nonce second.* Rejected: the nonce first. Then a token that Google never
+  signed could use up the nonce of somebody else.
+- *The keys come only from `https://www.googleapis.com/oauth2/v3/certs`*, compared as a
+  whole text at startup. Rejected: "any https address" (G1). Whoever chooses where the
+  keys come from can sign a token for any account. The address is Google's `jwks_uri`.
+- *A rule of its own for starts.* Rejected: the counter of the login. A page starts a login
+  when it opens, so opening the login page five times would lock the password login.
+- *New accounts count as registrations.* Rejected: no count. Google sign-in would be a way
+  around the limit of 3 new accounts an hour.
+- *After a refused INSERT, look again for the Google account.* Rejected: answer 409. The
+  same person in two tabs would get an error although their account was just made. And
+  PostgreSQL may name the email rule or the Google rule first, so both errors are handled.
+- *The stored email is not updated* when the email at Google changes. It could belong to
+  another account here, and "nothing is changed" is the simpler promise.
+
+**Commands:**
+```bash
+cd backend
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+uv run pytest --cov                                   # 1,970 passed, 2 skipped, 83.39%
+uv run pytest tests/test_google_nonce.py tests/test_google_auth_service.py \
+  tests/test_google_auth_routes.py                    # 116 tests, no Docker
+uv run pytest -m integration tests/integration/test_google_auth.py \
+  tests/integration/test_google_nonce.py tests/integration/test_auth.py \
+  tests/integration/test_rate_limit.py tests/integration/test_migrations.py \
+  tests/integration/test_models.py tests/integration/test_admin.py   # 100 passed
+```
+The full suite (`make test-all`) was not run for this step. No real Google token has been
+checked yet: that needs a client ID (G4). The `api` container was not rebuilt.
+
+**Interview Q&A:**
+1. *How do you stop a stolen Google ID token from being replayed?* The token must contain a
+   nonce that my server gave out. The nonce is stored in Redis for ten minutes and deleted
+   when it is used. The request must also bring a secret that only the starting browser
+   has. Check and delete are one Lua script, so of many copies exactly one passes.
+2. *Two requests register the same Google account at the same moment. What happens?* Both
+   find no user and both insert. The unique constraint on `google_sub` (or on the email)
+   refuses the second. That request rolls back, reads the user that the first one saved,
+   and logs in. One row, and nobody sees an error.
+3. *A user has a password account. Somebody signs in with Google using the same email. Why
+   do you not connect them?* A matching email does not prove it is the same person. If I
+   connected them, the Google account would get all documents of the password account. I
+   answer 409 and change nothing. Connecting needs the user to prove both, which is a
+   separate feature.
+
+**Gotchas:**
+- **`int(1.5)` is 1.** The store turned the answer of Redis into a number, so a strange
+  answer could have meant "the nonce was right". It now accepts only the three exact
+  integers of the script. Found by a test with odd answers.
+- **The fake database refused every second password account.** It compared
+  `google_sub == google_sub`, and `None == None` is true in Python. In PostgreSQL two NULLs
+  are never equal. The fake now only compares real values.
+- **All new tests passed on the first run**, which proves little. So I broke the code on
+  purpose in five ways (nonce before the token, a wrong secret deletes, connect by email,
+  no registration count, no recovery after the race). Each was caught. The Lua script can
+  only be caught by the tests with the real Redis: the fake does not run Lua.
+- **A concurrent duplicate can be reported as an email error.** The same Google account
+  has the same email, and PostgreSQL names whichever rule it checks first. Treating only
+  `uq_users_google_sub` as "the same person was faster" would have answered 409.
+- **The nonce expires while a page stays open.** After ten minutes the page must ask for a
+  new one before the click can work. That is a task for the frontend in G3.

@@ -90,6 +90,11 @@ class AuthService:
             raise InvalidCredentialsError("Email or password is incorrect")
 
         logger.info("login_succeeded", user_id=str(user.id))
+        return self.tokens_for(user)
+
+    def tokens_for(self, user: User) -> TokenPairResponse:
+        """The two tokens of a user who has just proved who they are: with a password here,
+        or with Google in GoogleAuthService. Both logins end in exactly the same tokens."""
         refresh_token = create_token(
             user.id, TokenType.REFRESH, lifetime=self._refresh_lifetime, secret=self._secret
         )

@@ -4,18 +4,27 @@ No test talks to the real Google. The keys are made here, and so are the tokens 
 sign. To the code under test they look exactly like the real ones.
 """
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
 import time
-from typing import Any
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from typing import Any, cast
+from uuid import UUID, uuid4
 
 import httpx
 import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
+from redis.asyncio import Redis
+
+from app.models import User
+from app.repositories.user import DuplicateEmailError, DuplicateGoogleAccountError
+from app.services.google_nonce import GoogleNonceStore
 
 CLIENT_ID = "1234-tests.apps.googleusercontent.com"
 CERTS_URL = "https://keys.google.test/certs"
@@ -118,3 +127,114 @@ class FakeGoogle:
             return self.problem
         headers = {"Cache-Control": self.cache_control} if self.cache_control else {}
         return httpx.Response(200, json={"keys": self.keys}, headers=headers)
+
+
+class FakeNonceRedis:
+    """A Redis that keeps entries like the real one does for the nonce store: SET with an
+    end, and the script that compares and deletes in one step. A test moves its clock."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, tuple[str, float]] = {}  # key -> (value, end in seconds)
+        self.now = 0.0
+        self.calls = 0
+        self.problem: Exception | None = None  # raised in place of an answer
+        self.hangs = False  # never answers
+        self.reply: object = None  # sent in place of the real answer, if not None
+
+    async def _start(self) -> None:
+        self.calls += 1
+        if self.hangs:
+            await asyncio.Event().wait()
+        if self.problem is not None:
+            raise self.problem
+        # Redis has deleted what is over.
+        self.entries = {key: e for key, e in self.entries.items() if e[1] > self.now}
+
+    async def set(self, key: str, value: str, *, ex: int, nx: bool) -> object:
+        await self._start()
+        if self.reply is not None:
+            return self.reply
+        if nx and key in self.entries:
+            return None
+        self.entries[key] = (value, self.now + ex)
+        return True
+
+    def register_script(self, script: str) -> Callable[..., Awaitable[Any]]:
+        assert "DEL" in script
+        return self._consume
+
+    async def _consume(self, keys: list[str], args: list[str]) -> object:
+        await self._start()
+        if self.reply is not None:
+            return self.reply
+        [key], [secret_hash] = keys, args
+        if key not in self.entries:
+            return 0
+        if self.entries[key][0] != secret_hash:
+            return -1
+        del self.entries[key]
+        return 1
+
+    def later(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def nonce_store_with(
+    redis: FakeNonceRedis, *, ttl_seconds: int = 600, timeout: float = 0.5
+) -> GoogleNonceStore:
+    return GoogleNonceStore(cast(Redis, redis), ttl_seconds=ttl_seconds, timeout=timeout)
+
+
+class FakeDatabase:
+    """Plays the roles that both auth services need: the user store and the transaction."""
+
+    def __init__(self) -> None:
+        self.users: list[User] = []
+        self.commits = 0
+        self.rollbacks = 0
+        self.reads = 0
+        # Another request that saves its row between our check and our INSERT: the row,
+        # and the error with which the database then refuses ours.
+        self.faster: tuple[User | None, Exception] | None = None
+
+    async def get_by_id(self, user_id: UUID) -> User | None:
+        self.reads += 1
+        return next((user for user in self.users if user.id == user_id), None)
+
+    async def get_by_email(self, email: str) -> User | None:
+        self.reads += 1
+        return next((user for user in self.users if user.email == email), None)
+
+    async def get_by_google_sub(self, google_sub: str) -> User | None:
+        self.reads += 1
+        return next((user for user in self.users if user.google_sub == google_sub), None)
+
+    def save(self, user: User) -> User:
+        """What the real database layer fills in."""
+        user.id = uuid4()
+        user.created_at = datetime.now(UTC)
+        if user.is_active is None:
+            user.is_active = True
+        self.users.append(user)
+        return user
+
+    async def add(self, user: User) -> None:
+        if self.faster is not None:
+            (winner, error), self.faster = self.faster, None
+            if winner is not None:
+                self.save(winner)
+            raise error
+        if any(other.email == user.email for other in self.users):
+            raise DuplicateEmailError
+        # Like the database: many accounts may have no Google account at all.
+        if user.google_sub is not None and any(
+            other.google_sub == user.google_sub for other in self.users
+        ):
+            raise DuplicateGoogleAccountError
+        self.save(user)
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+    async def rollback(self) -> None:
+        self.rollbacks += 1

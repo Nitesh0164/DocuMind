@@ -108,6 +108,15 @@ class GoogleIdentity:
     nonce: str
 
 
+def create_google_client(timeout: float) -> httpx.AsyncClient:
+    """The caller must close it when the app stops.
+
+    A redirect is never followed: the keys come from the address in the settings, which
+    can only be one of Google, or not at all.
+    """
+    return httpx.AsyncClient(timeout=timeout, follow_redirects=False)
+
+
 class KeySource(Protocol):
     """Where the verifier gets a key. GoogleKeys fits, and so does a fake in tests."""
 
