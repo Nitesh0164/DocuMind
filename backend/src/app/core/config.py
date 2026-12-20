@@ -1,5 +1,6 @@
 """Application settings: the only place that reads environment variables."""
 
+import os
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
@@ -30,6 +31,11 @@ _REPO_ROOT = Path(__file__).resolve().parents[4]
 AsyncPostgresUrl = Annotated[
     AnyUrl, UrlConstraints(allowed_schemes=["postgresql+asyncpg"], host_required=True)
 ]
+
+# Names a folder with one file per secret. The name of a file is the name of the variable
+# in small letters, and its content is the value: <folder>/jwt_secret. Docker Compose puts
+# its secrets into /run/secrets like this. Not set: no file is read, as in development.
+_SECRETS_DIR_VARIABLE = "SECRETS_DIR"
 
 # The value in .env.example. Everyone can read it, so it must never sign real tokens.
 _EXAMPLE_JWT_SECRET = "change-me-to-a-long-random-string"  # noqa: S105
@@ -88,7 +94,8 @@ class Settings(BaseSettings):
     """Typed settings, checked once at startup.
 
     Values come from real environment variables first (how Docker passes them),
-    then from the .env file in the repository root (how `make dev` gets them).
+    then from the .env file in the repository root (how `make dev` gets them),
+    then from the files in SECRETS_DIR (how production gets its secrets).
     """
 
     model_config = SettingsConfigDict(
@@ -318,7 +325,23 @@ class Settings(BaseSettings):
         return self
 
 
+def secrets_dir() -> Path | None:
+    """The folder that SECRETS_DIR names, or None if it is not set.
+
+    A value in a file never shows up in `docker inspect` or in the environment of a
+    program that we start. A folder that is named but missing stops the app: starting
+    without the secrets that somebody meant to give would only fail later, and less clearly.
+    """
+    name = os.environ.get(_SECRETS_DIR_VARIABLE, "").strip()
+    if not name:
+        return None
+    folder = Path(name)
+    if not folder.is_dir():
+        raise ValueError(f"{_SECRETS_DIR_VARIABLE} is not a folder: {folder}")
+    return folder
+
+
 @lru_cache
 def get_settings() -> Settings:
     """Return the settings, reading the environment only on the first call."""
-    return Settings()
+    return Settings(_secrets_dir=secrets_dir())

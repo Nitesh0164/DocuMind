@@ -1,0 +1,119 @@
+# nginx in production: serves the built page, and passes /api on to the API.
+#
+# The official image fills in every ${NAME} when the container starts, from the
+# environment. The names are set by 18-documind-settings.envsh, which checks them first.
+# A $name without braces is a variable of nginx itself, and stays as it is.
+
+# 1 if the connection itself comes from a proxy that we were told to trust
+# (TRUSTED_PROXIES). $realip_remote_addr is always the real other end of the connection.
+geo $realip_remote_addr $from_trusted_proxy {
+    default 0;
+${TRUSTED_PROXY_GEO}
+}
+
+# How the visitor reached us. We listen on plain HTTP only. "https" counts only if a
+# trusted proxy in front of us says so: a visitor who writes that header himself is ignored.
+map "$from_trusted_proxy:$http_x_forwarded_proto" $client_scheme {
+    default $scheme;
+    "1:https" https;
+}
+
+# HSTS tells a browser to use only HTTPS for this host from now on. It is sent only to
+# visitors who came by HTTPS, and only if HSTS_ENABLED is true. An empty value sends nothing.
+map $client_scheme $hsts {
+    default "";
+    https "${HSTS_VALUE}";
+}
+
+server {
+    listen 8080;
+    server_name _;
+
+    # Do not tell which version of nginx this is.
+    server_tokens off;
+    # A redirect keeps the address that the browser used, not our inner port.
+    absolute_redirect off;
+
+    root /usr/share/nginx/html;
+
+    # With a trusted proxy in front (a load balancer, a hosting platform), the visitor's
+    # address is the last one in X-Forwarded-For that is not such a proxy. Without
+    # TRUSTED_PROXIES no line follows here, the header is never read, and the visitor is
+    # whoever opened the connection.
+${TRUSTED_PROXY_REAL_IP}
+    real_ip_header X-Forwarded-For;
+    real_ip_recursive on;
+
+    # Docker gives the address of the API by name. Asking again every 10 seconds finds a
+    # container that was replaced. With a fixed name in proxy_pass, nginx would ask once
+    # at its start and keep a dead address.
+    resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ipv6=off;
+    resolver_timeout 5s;
+
+    # For the health check of the container. It does not need the API.
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    # --- The API ---
+    location /api/ {
+        set $api "http://${API_UPSTREAM}";
+        proxy_pass $api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+
+        # Who the visitor is. Each header is written anew, never added to: whatever the
+        # visitor has sent under these names is thrown away. The API trusts them only
+        # from our address.
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $client_scheme;
+        proxy_set_header Forwarded "";
+
+        # An answer of the chat arrives piece by piece. Collecting it first would show
+        # nothing for seconds and then everything at once.
+        proxy_buffering off;
+        proxy_cache off;
+        # An upload goes straight on to the API, which counts its bytes itself. Collected
+        # first, it would fill /tmp, which is memory here.
+        proxy_request_buffering off;
+        # A little more than the API allows, so that the API can say no in its own words.
+        client_max_body_size ${CLIENT_MAX_BODY_MB}m;
+
+        # An upload may take 5 minutes, and the agent can be silent between two steps.
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 360s;
+        proxy_send_timeout 360s;
+
+        # The API sets its own security headers, and they pass through. Only HSTS is
+        # decided here, in one place: the API cannot know how the visitor reached nginx.
+        proxy_hide_header Strict-Transport-Security;
+        add_header Strict-Transport-Security $hsts always;
+    }
+
+    # --- The page ---
+
+    # Files with a checksum in their name (index-CFQAn6DV.css). A new build gives a new
+    # name, so a browser may keep them for a year. A missing one is a 404, never the page:
+    # otherwise a browser could keep HTML under the name of a script.
+    location /assets/ {
+        include /etc/nginx/snippets/page-headers.conf;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        gzip on;
+        gzip_types text/css application/javascript image/svg+xml;
+        gzip_min_length 1024;
+        try_files $uri =404;
+    }
+
+    # Everything else is the app. /documents and /chats/abc are no files: React decides
+    # what they show, so they all get index.html. That file is never kept without asking,
+    # because it names the current scripts.
+    location / {
+        include /etc/nginx/snippets/page-headers.conf;
+        add_header Cache-Control "no-cache" always;
+        try_files $uri /index.html;
+    }
+}

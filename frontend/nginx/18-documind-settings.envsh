@@ -1,0 +1,51 @@
+#!/bin/sh
+# Runs when the container starts, before the template is filled in (the entrypoint of the
+# nginx image reads every *.envsh in this folder, in the order of their names). It checks
+# the settings and turns them into the pieces of text that the template needs. A wrong
+# value stops the container with a clear message, instead of a server that half works.
+
+fail() {
+    echo "documind: $1" >&2
+    exit 1
+}
+
+# --- Where the API is, as host:port. ---
+case "${API_UPSTREAM:-}" in
+    "") fail "API_UPSTREAM is not set. Example: api:8000" ;;
+    *[!A-Za-z0-9.:_-]*) fail "API_UPSTREAM must be host:port" ;;
+esac
+export API_UPSTREAM
+
+# --- HSTS: no default on purpose. On plain HTTP it must be false. ---
+case "${HSTS_ENABLED:-}" in
+    true) export HSTS_VALUE="max-age=31536000; includeSubDomains" ;;
+    false) export HSTS_VALUE="" ;;
+    *) fail "HSTS_ENABLED must be true or false. true only if visitors use HTTPS" ;;
+esac
+
+# --- The largest upload, in MB. nginx allows a little more than the API. ---
+case "${MAX_UPLOAD_MB:-20}" in
+    "" | *[!0-9]*) fail "MAX_UPLOAD_MB must be a number" ;;
+esac
+export CLIENT_MAX_BODY_MB=$((${MAX_UPLOAD_MB:-20} + 5))
+
+# --- Proxies in front of nginx that may say who the visitor is. ---
+# Addresses or networks, separated by commas or spaces: "10.0.0.0/8, 192.0.2.7".
+# Empty: nobody. Then the visitor is whoever opened the connection.
+TRUSTED_PROXY_GEO=""
+TRUSTED_PROXY_REAL_IP=""
+for proxy in $(echo "${TRUSTED_PROXIES:-}" | tr ',' ' '); do
+    case "$proxy" in
+        *[!0-9A-Fa-f.:/]*) fail "TRUSTED_PROXIES: not an address or a network: $proxy" ;;
+        0.0.0.0/0 | ::/0) fail "TRUSTED_PROXIES must not be everybody" ;;
+    esac
+    TRUSTED_PROXY_GEO="${TRUSTED_PROXY_GEO}    ${proxy} 1;
+"
+    TRUSTED_PROXY_REAL_IP="${TRUSTED_PROXY_REAL_IP}    set_real_ip_from ${proxy};
+"
+done
+export TRUSTED_PROXY_GEO TRUSTED_PROXY_REAL_IP
+
+# The name servers of this container, set by the script before this one
+# (15-local-resolvers.envsh). The template needs them to find the API by its name.
+[ -n "${NGINX_LOCAL_RESOLVERS:-}" ] || fail "no name server found in /etc/resolv.conf"

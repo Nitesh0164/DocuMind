@@ -22,7 +22,8 @@ repos:
         language: fail
         entry: .env files hold secrets and must not be committed. Use .env.example instead.
         files: (^|/)\.env(\..+)?$
-        exclude: (^|/)\.env\.example$
+        # .env.prod.example: the settings of production that are not secret.
+        exclude: (^|/)\.env(\.prod)?\.example$
 
       - id: no-api-keys
         name: block API keys

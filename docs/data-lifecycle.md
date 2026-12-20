@@ -189,7 +189,9 @@ totals remain correct.
 ## Before the public deployment
 
 These are the cases that 10.0 does not solve. Each one must be decided, or accepted in
-writing, before the app has real users.
+writing, before the app has real users. What Phase 10.1 has changed for each case, and the
+blockers that were added since, are in the table at the end of
+[deployment.md](deployment.md).
 
 | # | Open case | Why it is open | What to do |
 |---|---|---|---|
