@@ -30,7 +30,7 @@ from app.services.media_texts import MediaTexts
 from app.services.transcription import TranscriptionService
 from app.services.video_description import VideoDescriber
 from app.storage.local import LocalStorage
-from app.vectorstore.chroma import ChromaStore, collection_name
+from app.vectorstore.chroma import COLLECTION_FAMILY, ChromaStore, collection_name
 
 configure_logging(get_settings().log_level)
 
@@ -101,7 +101,10 @@ async def start(ctx: Context) -> None:
     texts = MediaTexts(sessions)
     speech = TranscriptionService(OpenAITranscription(ctx["openai"]), ctx["tracer"], guard)
     storage = LocalStorage(settings.upload_dir)
-    vectors = ChromaStore(settings.chroma_url, collection_name(EMBEDDING_MODEL))
+    # The family: a clean-up also looks into the collections of earlier embedding models.
+    vectors = ChromaStore(
+        settings.chroma_url, collection_name(EMBEDDING_MODEL), family=COLLECTION_FAMILY
+    )
     # One for both: the clean-up must see the lock that the processing holds.
     locks = DocumentLocks(ctx["engine"])
     ctx["ingestion"] = IngestionService(

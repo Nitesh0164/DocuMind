@@ -4,11 +4,11 @@ Every method needs the owner's ID, so that nobody can see or change the document
 someone else. The only exception is list_waiting(), which is for the worker.
 """
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, and_, func, or_, select, text, tuple_, update
+from sqlalchemy import ColumnElement, and_, delete, func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -48,6 +48,15 @@ class DocumentRepository:
             select(Document.id).where(Document.owner_id == owner_id, Document.id == document_id)
         )
         return found is not None
+
+    async def list_existing(self, owner_id: UUID, document_ids: Collection[UUID]) -> set[UUID]:
+        """Which of these documents the user still has."""
+        if not document_ids:
+            return set()
+        found = await self._session.scalars(
+            select(Document.id).where(Document.owner_id == owner_id, Document.id.in_(document_ids))
+        )
+        return set(found)
 
     async def get_by_hash(self, owner_id: UUID, file_hash: str) -> Document | None:
         return await self._session.scalar(
@@ -113,6 +122,25 @@ class DocumentRepository:
             )
         )
         return [index_id for index_id in rows if index_id is not None]
+
+    async def delete(self, owner_id: UUID, document_id: UUID) -> None:
+        """Its chunks and saved texts go with it. Its file and its vectors do not: write a
+        row with DocumentDeletionRepository.add() in the same transaction."""
+        await self._session.execute(
+            delete(Document).where(Document.owner_id == owner_id, Document.id == document_id)
+        )
+
+    async def is_ready_index(self, owner_id: UUID, document_id: UUID, index_id: UUID) -> bool:
+        """Is this document of this owner ready, and is this its valid index in ChromaDB?"""
+        found = await self._session.scalar(
+            select(Document.id).where(
+                Document.owner_id == owner_id,
+                Document.id == document_id,
+                Document.status == DocumentStatus.READY,
+                Document.claim_id == index_id,
+            )
+        )
+        return found is not None
 
     async def add(self, document: Document) -> None:
         self._session.add(document)

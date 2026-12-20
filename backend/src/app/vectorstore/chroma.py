@@ -80,9 +80,12 @@ class FoundChunk:
     text: str = field(repr=False)
 
 
+COLLECTION_FAMILY = "chunks-"
+
+
 def collection_name(model: str) -> str:
     """One collection per model: vectors of different models cannot be compared."""
-    return f"chunks-{model}"
+    return f"{COLLECTION_FAMILY}{model}"
 
 
 def _metadata(index: Index, chunk: ChunkText) -> dict[str, str | int | float]:
@@ -123,9 +126,14 @@ def _seconds(value: object) -> float | None:
 
 
 class ChromaStore:
-    def __init__(self, url: HttpUrl, name: str) -> None:
+    def __init__(self, url: HttpUrl, name: str, *, family: str | None = None) -> None:
+        """`name`: the collection that is read and written. `family`: how the names of all
+        collections begin that can hold vectors of our documents, for example those of an
+        embedding model that was used before. Only the clean-up after a deleted document
+        looks into all of them. Without it, the family is the one collection."""
         self._url = url
         self._name = name
+        self._family = family
         self._client: AsyncClientAPI | None = None
         self._collection: AsyncCollection | None = None
         self._lock = asyncio.Lock()
@@ -158,6 +166,20 @@ class ChromaStore:
                     configuration={"hnsw": {"space": "cosine"}},
                 )
             return self._collection
+
+    @asynccontextmanager
+    async def _whole_family(self) -> AsyncIterator[list[AsyncCollection]]:
+        """Like _connected(), but with every collection of the family."""
+        async with self._connected() as collection:
+            if self._family is None or self._client is None:
+                yield [collection]
+                return
+            others = [
+                other
+                for other in await self._client.list_collections()
+                if other.name.startswith(self._family) and other.name != collection.name
+            ]
+            yield [collection, *others]
 
     async def find_existing(self, owner_id: UUID, document_id: UUID, model: str) -> ExistingVectors:
         async with self._connected() as collection:
@@ -287,21 +309,27 @@ class ChromaStore:
         return actual == expected
 
     async def count_document(self, owner_id: UUID, document_id: UUID) -> int:
-        """How many vectors a document has, of all its attempts."""
-        async with self._connected() as collection:
-            found = await collection.get(
-                where={"$and": _belongs_to(owner_id, document_id)}, include=[]
-            )
-        return len(found["ids"])
+        """How many vectors a document has, of all its attempts and in all collections of
+        the family."""
+        total = 0
+        async with self._whole_family() as collections:
+            for collection in collections:
+                found = await collection.get(
+                    where={"$and": _belongs_to(owner_id, document_id)}, include=[]
+                )
+                total += len(found["ids"])
+        return total
 
     async def delete_document(self, owner_id: UUID, document_id: UUID) -> None:
-        """Delete every vector of a document, of all its attempts.
+        """Delete every vector of a document, of all its attempts and in all collections
+        of the family.
 
         Only for a document that was deleted. It is fine if there are none. The filter is
         the ID of the document: the same file, uploaded again, is another document.
         """
-        async with self._connected() as collection:
-            await collection.delete(where={"$and": _belongs_to(owner_id, document_id)})
+        async with self._whole_family() as collections:
+            for collection in collections:
+                await collection.delete(where={"$and": _belongs_to(owner_id, document_id)})
 
     async def delete_indexes(
         self, owner_id: UUID, document_id: UUID, index_ids: Collection[UUID]

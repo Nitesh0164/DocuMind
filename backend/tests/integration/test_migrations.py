@@ -584,3 +584,46 @@ async def test_way_back_is_closed_while_cleanups_wait(db_engine: AsyncEngine) ->
         await connection.run_sync(migrate, "head")
         assert await connection.run_sync(table_names) == MODEL_TABLES
         await transaction.rollback()
+
+
+BEFORE_VERIFIED = "7c1f5a92e3b4"
+
+
+async def test_database_accepts_cleanups_that_are_looked_at_again(db_engine: AsyncEngine) -> None:
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        await connection.execute(text(CLEANUP), cleanup(status="verified"))
+        await connection.execute(
+            text("UPDATE document_deletions SET checks = 3 WHERE document_id = :id"),
+            {"id": DELETED},
+        )
+
+        with pytest.raises(IntegrityError, match="ck_document_deletions_checks_not_negative"):
+            await connection.execute(text("UPDATE document_deletions SET checks = -1"))
+        await transaction.rollback()
+
+
+async def test_way_back_keeps_the_cleanups_that_are_not_done(db_engine: AsyncEngine) -> None:
+    """The version before removed a row where it becomes "verified" now. So only those go."""
+    statuses = "SELECT status FROM document_deletions ORDER BY status"
+    columns = (
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'document_deletions'"
+    )
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        await connection.execute(text(CLEANUP), cleanup(status="verified"))
+        waiting = cleanup(document_id=ANOTHER, storage_key=f"{OWNER}/{ANOTHER}", attempts=2)
+        await connection.execute(text(CLEANUP), waiting)
+
+        await connection.run_sync(migrate, BEFORE_VERIFIED)
+
+        assert (await connection.scalars(text(statuses))).all() == ["pending"]
+        assert "checks" not in (await connection.scalars(text(columns))).all()
+        with pytest.raises(IntegrityError, match="ck_document_deletions_status"):
+            async with connection.begin_nested():
+                await connection.execute(text(CLEANUP), cleanup(status="verified"))
+
+        await connection.run_sync(migrate, "head")
+        assert await connection.run_sync(table_names) == MODEL_TABLES
+        assert "checks" in (await connection.scalars(text(columns))).all()
+        await transaction.rollback()

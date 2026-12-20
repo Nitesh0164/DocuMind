@@ -6,6 +6,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.repositories.document import DocumentRepository
 from app.repositories.media_text import MediaTextRepository
 
 
@@ -31,6 +32,15 @@ class MediaTexts:
                 model=key.model,
                 prompt=key.prompt,
             )
+
+    async def document_is_ready(self, owner_id: UUID, document_id: UUID, index_id: UUID) -> bool:
+        """Does this owner still have this document, ready and with this index in ChromaDB?
+
+        ChromaDB keeps the text of a deleted document for a while. So whoever reads a text
+        from there must ask this first, and again before the result is used.
+        """
+        async with self._session_factory() as session:
+            return await DocumentRepository(session).is_ready_index(owner_id, document_id, index_id)
 
     async def save(self, document_id: UUID, key: TextKey, content: str) -> None:
         """Call this right after buying a text, before anything else can go wrong."""

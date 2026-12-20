@@ -22,6 +22,8 @@ export interface Exchange {
     answeredAt: Date
     refused: boolean
     sources: AnySource[]
+    /** The IDs of cited documents that were deleted since. Only saved answers know this. */
+    deletedDocuments?: string[]
     /** True if the answer is a report in Markdown, which can be saved as a file. */
     report?: boolean
     /** True if the server removed text without a source. The answer may be incomplete. */

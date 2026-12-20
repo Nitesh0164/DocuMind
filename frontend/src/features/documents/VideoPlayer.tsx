@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { useEffect, useRef, useState, type SyntheticEvent } from 'react'
-import { loadVideo } from '@/api/documents'
+import { isDocumentGone, loadVideo } from '@/api/documents'
 import { Alert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { PlayIcon } from '@/components/icons'
@@ -53,6 +53,11 @@ export function VideoPlayer({ documentId, filename, start }: VideoPlayerProps) {
     player.current.currentTime = start
     // A browser may refuse to start a video. Then the user still has the controls.
     player.current.play().catch(() => undefined)
+  }
+
+  // Deleted in another tab, or before this chat was opened. There is nothing to try again.
+  if (isOpen && isDocumentGone(error)) {
+    return <p className="text-[13px] font-semibold">This document was deleted.</p>
   }
 
   return (

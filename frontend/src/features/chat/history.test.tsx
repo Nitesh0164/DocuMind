@@ -110,6 +110,54 @@ describe('a saved chat', () => {
     expect(panel).toHaveTextContent('handbook.pdfPage 3')
   })
 
+  it('says which sources belong to a deleted document, and loads nothing of them', async () => {
+    const image: ChatSource = { ...SOURCE, number: 2, document_id: 'gone', filename: 'sign.png' }
+    const sources = [SOURCE, { ...image, type: 'image' as const, page: null }]
+    const [question, answer] = messagesOf('A')
+    const requests = backendWith({
+      '/chat/sessions/one': () =>
+        json(200, {
+          ...aChat('one'),
+          messages: [question, { ...answer, sources, deleted_documents: ['gone'] }],
+          next_cursor: null,
+        }),
+    })
+    const user = openApp('/chats/one')
+
+    await user.click(await screen.findByRole('button', { name: /^Source 2/ }))
+
+    const panel = within(await screen.findByRole('dialog', { name: 'Sources & Citations' }))
+    const [kept, deleted] = panel.getAllByRole('listitem')
+    expect(kept).toHaveTextContent(/^1handbook\.pdfPage 3$/)
+    // The name stays: the answer is a record of what was used. The file is not asked for.
+    expect(deleted).toHaveTextContent(/^2sign\.pngThis document was deleted\.$/)
+    expect(pathsIn(requests, '/documents/')).toEqual([])
+  })
+
+  it('says that a document was deleted if the server no longer has its preview', async () => {
+    const image = { ...SOURCE, document_id: 'gone', filename: 'sign.png', type: 'image' as const }
+    const [question, answer] = messagesOf('A')
+    backendWith({
+      // As a server from before deletions existed, or a deletion in another tab a moment ago.
+      '/chat/sessions/one': () =>
+        json(200, {
+          ...aChat('one'),
+          messages: [question, { ...answer, sources: [{ ...image, page: null }] }],
+          next_cursor: null,
+        }),
+      '/documents/gone/thumbnail': () => apiError(404, 'document_not_found', 'Document not found'),
+    })
+    const user = openApp('/chats/one')
+
+    // The citation in the text and the chip below it both open the source.
+    await user.click(
+      (await screen.findAllByRole('button', { name: /^Source 1/ }))[0] as HTMLElement,
+    )
+
+    const panel = within(await screen.findByRole('dialog', { name: 'Sources & Citations' }))
+    expect(await panel.findByText('This document was deleted.')).toBeVisible()
+  })
+
   it('shows earlier questions on request, above the others', async () => {
     const requests = backendWith({
       '/chat/sessions/one': (sent) =>

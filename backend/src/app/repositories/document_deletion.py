@@ -1,4 +1,4 @@
-"""Reads and writes the list of deleted documents that are not cleaned up yet.
+"""Reads and writes the list of documents whose vectors and files have to be removed.
 
 It never commits: that is the service's decision.
 """
@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from datetime import timedelta
 from uuid import UUID
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import DeletionStatus, DocumentDeletion
@@ -26,6 +26,40 @@ class DocumentDeletionRepository:
             DocumentDeletion(owner_id=owner_id, document_id=document_id, storage_key=storage_key)
         )
         await self._session.flush()
+
+    async def announce(
+        self, owner_id: UUID, document_id: UUID, storage_key: str, grace: timedelta
+    ) -> None:
+        """For an upload, before it saves its file: if nobody takes this row back within
+        `grace`, a worker removes the file. Commit before the file is saved."""
+        await self._session.execute(
+            insert(DocumentDeletion).values(
+                owner_id=owner_id,
+                document_id=document_id,
+                storage_key=storage_key,
+                next_attempt_at=_NOW + grace,
+            )
+        )
+
+    async def take_back(self, document_id: UUID) -> bool:
+        """For an upload, in the transaction that saves its document. False: too late, a
+        worker may have removed the file already. Then the document must not be saved.
+
+        The worker starts on a row with one UPDATE that counts the attempt, and only when
+        the row is due. This DELETE wants the opposite, so of the two only one can win:
+        the second one waits for the first, and then finds that the row no longer fits.
+        """
+        taken = await self._session.scalar(
+            delete(DocumentDeletion)
+            .where(
+                DocumentDeletion.document_id == document_id,
+                DocumentDeletion.status == DeletionStatus.PENDING,
+                DocumentDeletion.attempts == 0,
+                DocumentDeletion.next_attempt_at > _NOW,
+            )
+            .returning(DocumentDeletion.id)
+        )
+        return taken is not None
 
     async def get(self, document_id: UUID) -> DocumentDeletion | None:
         return await self._session.scalar(
@@ -91,16 +125,40 @@ class DocumentDeletionRepository:
             .values(
                 status=DeletionStatus.CONFIRMING,
                 attempts=0,
+                checks=0,
+                last_error=None,
+                next_attempt_at=_NOW + delay,
+            )
+        )
+
+    async def found_empty(self, document_id: UUID, delay: timedelta) -> None:
+        """A later look has found nothing. Count it, and look again after `delay`."""
+        await self._session.execute(
+            update(DocumentDeletion)
+            .where(DocumentDeletion.document_id == document_id)
+            .values(
+                status=DeletionStatus.VERIFIED,
+                attempts=0,
+                checks=DocumentDeletion.checks + 1,
                 last_error=None,
                 next_attempt_at=_NOW + delay,
             )
         )
 
     async def postpone(
-        self, document_id: UUID, error: str, delay: timedelta, *, give_up: bool
+        self,
+        document_id: UUID,
+        error: str,
+        delay: timedelta,
+        *,
+        give_up: bool,
+        found_again: bool = False,
     ) -> None:
-        """The attempt did not finish. `give_up`: it was the last one."""
+        """The attempt did not finish. `give_up`: it was the last one. `found_again`:
+        something was there that had been removed before, so the looks start again."""
         values: dict[str, object] = {"last_error": error, "next_attempt_at": _NOW + delay}
+        if found_again:
+            values |= {"status": DeletionStatus.CONFIRMING, "checks": 0}
         if give_up:
             values["status"] = DeletionStatus.FAILED
         await self._session.execute(
@@ -115,10 +173,4 @@ class DocumentDeletionRepository:
             update(DocumentDeletion)
             .where(DocumentDeletion.document_id == document_id, DocumentDeletion.attempts > 0)
             .values(attempts=DocumentDeletion.attempts - 1, next_attempt_at=_NOW)
-        )
-
-    async def remove(self, document_id: UUID) -> None:
-        """Only after ChromaDB and the storage were found empty."""
-        await self._session.execute(
-            delete(DocumentDeletion).where(DocumentDeletion.document_id == document_id)
         )

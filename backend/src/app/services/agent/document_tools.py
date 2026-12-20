@@ -163,8 +163,13 @@ class SummarizeDocument(Tool[SummarizeArguments]):
                 "There is no room left for a summary. Answer with what you have.",
                 note="There was no room left for a summary.",
             )
+        # The list of documents is as old as the run. ChromaDB still has the text of a
+        # document that was deleted since, so PostgreSQL is asked: before the text is
+        # read, and again before the summary is shown.
+        await self._check_still_there(run, document)
         parts, total = await self._read(run, document)
         text = await self._summarize(run, document, parts, total)
+        await self._check_still_there(run, document)
 
         result: Entry = {"source": MAX_SOURCES, "document": document.alias, "summary": text}
         note = f"Summarized {document.filename}."
@@ -188,6 +193,12 @@ class SummarizeDocument(Tool[SummarizeArguments]):
         number = run.sources.add_summary(document)
         run.not_read += total - len(parts)
         return ToolOutcome(to_json(result | {"source": number}), True, note, (number,))
+
+    async def _check_still_there(self, run: AgentRun, document: DocumentRef) -> None:
+        if not await self._texts.document_is_ready(run.user_id, document.id, document.index_id):
+            logger.info("summary_refused", reason="document_changed")
+            problem = "This document was deleted or changed, and cannot be summarized."
+            raise ToolFailedError(problem, note=problem)
 
     async def _read(self, run: AgentRun, document: DocumentRef) -> tuple[list[ChunkText], int]:
         """The parts from the start of the document that fit, as wholes, and the number of

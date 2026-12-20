@@ -214,3 +214,47 @@ async def test_cancelled_save_leaves_no_partial_file(
 
     # Complete, because a thread cannot be stopped. DocumentService then deletes it.
     assert all_files(root) == [root / "owner" / "document"]
+
+
+async def test_delete_also_removes_what_an_interrupted_save_has_left(
+    storage: Storage, source: Path, root: Path
+) -> None:
+    """A program that dies during a copy leaves a part with a random name."""
+    await storage.save(KEY, source)
+    await storage.save("owner/document-thumbnail", source)
+    await storage.save("owner/document2", source)
+    folder = root / "owner"
+    parts = [folder / "document.0123abcd.part", folder / "document.ffff0000.part"]
+    others = [folder / "document-thumbnail.0123abcd.part", folder / "document2.0123abcd.part"]
+    for part in [*parts, *others]:
+        part.write_bytes(b"half")
+
+    assert await storage.anything_left(KEY)
+    await storage.delete(KEY)
+
+    assert not await storage.anything_left(KEY)
+    # Only the file under this key and its own parts. Not those of names that begin alike.
+    assert sorted(path.name for path in folder.iterdir()) == [
+        "document-thumbnail",
+        "document-thumbnail.0123abcd.part",
+        "document2",
+        "document2.0123abcd.part",
+    ]
+
+
+async def test_part_alone_counts_as_something_left(storage: Storage, root: Path) -> None:
+    assert not await storage.anything_left(KEY)  # not even the folder is there
+    make_folder(root / "owner")
+    assert not await storage.anything_left(KEY)
+
+    (root / "owner" / "document.0123abcd.part").write_bytes(b"half")
+
+    assert not await storage.exists(KEY)
+    assert await storage.anything_left(KEY)
+    await storage.delete(KEY)
+    assert not await storage.anything_left(KEY)
+
+
+async def test_key_that_is_not_ours_is_refused_when_looking_for_parts(storage: Storage) -> None:
+    with pytest.raises(ValueError, match="Invalid storage key"):
+        await storage.anything_left("../document")

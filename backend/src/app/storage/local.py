@@ -14,6 +14,7 @@ logger = get_logger(__name__)
 
 # Folder and file name. No dots, so "..", and no backslashes or drive letters either.
 _KEY = re.compile(r"[A-Za-z0-9_-]{1,64}/[A-Za-z0-9_-]{1,64}")
+_PART = ".part"
 
 
 class LocalStorage:
@@ -31,6 +32,9 @@ class LocalStorage:
 
     async def delete(self, key: str) -> None:
         await run_in_thread(self._delete, key)
+
+    async def anything_left(self, key: str) -> bool:
+        return await run_in_thread(self._anything_left, key)
 
     def _locate(self, key: str) -> Path:
         """Turn a key into a path, and make sure that it stays in our folder."""
@@ -59,8 +63,12 @@ class LocalStorage:
             raise StorageError from None
 
     def _copy(self, source: Path, target: Path) -> None:
-        """Write to a second name first. The final name appears only when all is written."""
-        partial = target.with_name(f"{target.name}.{uuid4().hex}.part")
+        """Write to a second name first. The final name appears only when all is written.
+
+        The second name starts with the final one. If the program dies during the copy,
+        the part stays, and _delete() finds it by that name.
+        """
+        partial = target.with_name(f"{target.name}.{uuid4().hex}{_PART}")
         # O_EXCL: the file must be new, so an existing link is never followed.
         descriptor = os.open(
             partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600
@@ -90,10 +98,37 @@ class LocalStorage:
 
     def _delete(self, key: str) -> None:
         try:
-            self._locate(key).unlink(missing_ok=True)  # removes a link, never its target
+            path = self._locate(key)
+            path.unlink(missing_ok=True)  # removes a link, never its target
+            # A copy that still runs loses its part here, and fails when it wants to give
+            # it the final name. That is right: the file is not wanted any more.
+            for part in _parts_of(path):
+                part.unlink(missing_ok=True)
         except OSError as error:
             logger.error("storage_failed", storage_key=key, error_type=type(error).__name__)
             raise StorageError from None
+
+    def _anything_left(self, key: str) -> bool:
+        try:
+            path = self._locate(key)
+            return os.path.lexists(path) or bool(_parts_of(path))
+        except OSError as error:
+            logger.error("storage_failed", storage_key=key, error_type=type(error).__name__)
+            raise StorageError from None
+
+
+def _parts_of(path: Path) -> list[Path]:
+    """What interrupted copies have left of this file. A key has no dot, so the name of
+    one file is never the beginning of the name of another: "a." does not begin
+    "a-thumbnail.x.part"."""
+    if not path.parent.is_dir():
+        return []
+    start = f"{path.name}."
+    return [
+        entry
+        for entry in path.parent.iterdir()
+        if entry.name.startswith(start) and entry.name.endswith(_PART)
+    ]
 
 
 def _sync_folder(folder: Path) -> None:

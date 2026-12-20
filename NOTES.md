@@ -6733,3 +6733,330 @@ Rows that have failed, and how to start them again: `docs/data-lifecycle.md`.
   ends the connection of the lock while OpenAI is answering: nothing may be written then.
 - **The test machine was slow** (about 1 GB of free memory): 4 to 8 seconds per
   integration test. A first run seemed to hang, but it was only slow.
+
+## 2026-12-20 — Phase 10.0b: Delete a document (route, safe clean-up, admin view)
+
+**Built:** A user can delete an own document with `DELETE /api/v1/documents/{id}`. The row
+goes in the request, and the worker from 10.0a removes the file and the vectors. The
+clean-up was made stricter: it never forgets a deleted document, it undoes late writes, it
+finds files of uploads that died, and it looks in the collections of all embedding models.
+Admins can see what is waiting and what has failed.
+
+**Files:**
+- `backend/migrations/versions/20261220_2100_keep_cleaned_document_deletions.py` (new):
+  status `verified` and the column `checks`.
+- `backend/src/app/models/document.py`: `DeletionStatus.VERIFIED`, `DocumentDeletion.checks`.
+- `backend/src/app/repositories/document_deletion.py`: `announce`, `take_back`,
+  `found_empty`. `remove` is gone.
+- `backend/src/app/repositories/document.py`: `delete`, `is_ready_index`, `list_existing`.
+- `backend/src/app/repositories/admin.py`, `schemas/admin.py`, `services/admin.py`,
+  `api/v1/admin.py`: `GET /admin/cleanups`.
+- `backend/src/app/services/documents.py`: `delete`, the upload announcement, a safer
+  repair upload.
+- `backend/src/app/services/document_cleanup.py`: looks that never end, the check that the
+  document has no row.
+- `backend/src/app/services/ingestion.py`: `_write` asks before and after each write.
+- `backend/src/app/services/media_texts.py`, `services/agent/document_tools.py`: a summary
+  is only written and shown for a document that is still there.
+- `backend/src/app/services/chat_history.py`, `schemas/chat.py`: `deleted_documents`.
+- `backend/src/app/storage/base.py`, `storage/local.py`: part files, `anything_left`.
+- `backend/src/app/vectorstore/chroma.py`, `worker.py`: the family of collections.
+- `backend/src/app/api/v1/documents.py`, `api/rate_limits.py`, `core/config.py`,
+  `.env.example`: the route and its limit `document_delete`.
+- Tests: `tests/integration/test_document_delete.py` (new), `test_document_cleanup.py`,
+  `test_migrations.py`, `test_admin.py`, `test_chat_history.py`, `test_documents.py`,
+  `tests/test_upload_routes.py`, `test_rate_limit_routes.py`, `test_admin_routes.py`,
+  `test_agent_document_tools.py`, `test_storage.py`, `agent_fakes.py`.
+- `docs/data-lifecycle.md`: rewritten for the finished design.
+
+**How it works:**
+1. The route checks the login, then the rate limit (30 per minute per user).
+2. `DocumentService.delete` opens one transaction. It locks the row of this owner and
+   this ID. No row: 404, the same for "not yours" and "does not exist". Then it writes
+   the `document_deletions` row and deletes the `documents` row. PostgreSQL deletes
+   `chunks` and `media_texts` with it.
+3. After the commit it tells the queue. If Redis is down then, nothing is lost: the worker
+   looks into the table every minute.
+4. The worker removes vectors, file and thumbnail, and checks. Later it looks again:
+   after 1 minute, 5 minutes, 1 hour, 1 day, then every week. The row stays for ever with
+   the status `verified`. If a look finds something, it removes it and starts again.
+5. A worker that is processing the document asks "does the row still exist?" before and
+   after every write. After a "no" it removes its own write and stops.
+6. An upload writes a `document_deletions` row before it saves the file, due in 15
+   minutes, and removes it in the transaction that saves the document. If the upload dies,
+   the worker removes the file.
+7. Old answers keep their text and sources. The history answer adds `deleted_documents`:
+   the cited IDs that the user no longer has. It is computed when the chat is read, with
+   one query per page. Nothing saved is changed.
+
+**Key concepts:**
+- **Transactional outbox:** the work for another system (delete vectors, delete a file)
+  is written into a table in the same transaction as the change itself. Either both are
+  saved or none. A worker reads the table later. A message in Redis alone could be lost.
+- **Tombstone:** a small row that says "this was deleted". We keep it for ever, so the
+  clean-up can come back and check. Without it, nobody would know what to look for.
+- **Reconciliation:** comparing what should be there with what is there, again and again,
+  and repairing the difference. It replaces "wait 60 seconds and hope".
+- **Check after write, with undo (compensation):** a check before a write can be out of
+  date when the write happens. So the writer also checks afterwards, and removes its own
+  write if the document is gone.
+- **Write-ahead intent:** say what you are going to create before you create it. If you
+  die in the middle, the note is still there, and somebody else can tidy up.
+- **Row lock (`SELECT ... FOR UPDATE`):** the second transaction that wants the same row
+  waits until the first is over. Ten deletions at once: one deletes, nine find no row.
+- **Fail closed:** if Redis cannot count the request, the route answers 503 and deletes
+  nothing. A change must never run uncounted.
+- **Same 404 for "not yours" and "not there":** otherwise the answer would tell an
+  attacker which document IDs exist.
+
+**Decisions:**
+- *Keep the row and look again for ever* instead of removing it after one more look a
+  minute later (10.0a). Rejected because no waiting time proves that nothing arrives late:
+  a request that ChromaDB has received can finish after its sender is gone.
+- *Look only for deleted IDs* instead of a job that removes every file and vector without
+  a row. Rejected because that job is destructive: one wrong setting (two databases on one
+  ChromaDB, as the tests and the dev stack share one server) and it deletes living data.
+- *Announce the file of an upload in the same table* instead of a separate sweep of the
+  upload folder. Rejected because a sweep needs "old enough" guesses and its own code for
+  each storage.
+- *`deleted_documents` computed at read time* instead of changing the saved sources.
+  Rejected because history must stay as it was written, and a write to every old message
+  inside the delete request would make that request slow.
+- *Check the document before and after a summary* instead of trusting the tool's first
+  look. Rejected because the model needs seconds, and the document can go in that time.
+
+**Commands:**
+```bash
+cd backend
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+uv run pytest                                   # 1987 passed, 2 skipped
+uv run pytest -m integration tests/integration/test_document_delete.py   # 23 passed
+uv run pytest -m integration tests/integration/test_document_cleanup.py tests/integration/test_migrations.py
+uv run alembic upgrade head                     # after a backup
+# With a token in $TOKEN and an ID in $ID:
+curl -i -X DELETE -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/v1/documents/$ID   # 204
+curl -i -X DELETE -H "Authorization: Bearer $TOKEN" http://localhost:8000/api/v1/documents/$ID   # 404
+```
+
+**Interview Q&A:**
+1. *The row is deleted, then the server crashes before the file is removed. What now?*
+   Nothing is lost. The `document_deletions` row was saved in the same transaction as the
+   deletion. A worker reads the table every minute and removes the file. The job in Redis
+   is only a faster way to start.
+2. *How do you know that no worker writes vectors after the clean-up?* I do not rely on
+   knowing it. The lock keeps a living worker and the clean-up apart. The worker asks
+   before and after each write and undoes a late one. And if all of that fails, the
+   clean-up comes back every week and removes what it finds. Only the last part is a
+   guarantee, and it is safe because it can only name deleted IDs.
+3. *Why can an old cached answer not be shown after a deletion?* The key of a cached
+   answer contains the IDs of the ready documents of the user. After a deletion that list
+   is different, so the old key is never asked for again. Nothing has to be removed from
+   Redis for this to be correct.
+
+**Gotchas:**
+- **`op.f()` in a migration.** The naming convention turned `ck_document_deletions_status`
+  into `ck_document_deletions_ck_document_deletions_status`. `op.f(name)` says "this name
+  is final".
+- **Taking the announcement back after a stopped clean-up.** `give_back` sets `attempts`
+  back to 0, so "attempts = 0" alone did not prove that no worker had started. The rule
+  now also needs `next_attempt_at` to be in the future.
+- **A cancelled upload must keep its announcement.** The thread that copies the file
+  cannot be stopped. If the announcement were removed, the file could arrive afterwards
+  and stay.
+- **Three old upload tests broke.** They break "the commit" to test failures. An upload
+  now has an earlier commit (the announcement), so the helper lets the first one pass.
+- **A test fixture must not reach the dev stack.** My first history test uploaded through
+  the real service, which would have written into the real upload folder and queue. It
+  now inserts rows.
+- **mypy cannot type a lambda with default arguments** (`lambda batch=batch: ...`). A
+  small named function has a clear type.
+
+## 2026-12-20 — Phase 10.0c: Delete button, confirmation, deleted sources (frontend)
+
+**Built:** Every row on the Documents page has a delete button. It opens a dialog that
+names the file and asks. After a yes the row disappears, the sidebar counts one less, and
+old answers show "This document was deleted." on that source. The admin page has a new
+part about the clean-up.
+
+**Files:**
+- `frontend/src/api/client.ts`: the method `DELETE`.
+- `frontend/src/api/documents.ts`: `deleteDocument`, `isDocumentGone`.
+- `frontend/src/api/admin.ts`, `api/types.ts`: `getAdminCleanups`, `AdminCleanups`,
+  `SavedMessage.deleted_documents`.
+- `frontend/src/lib/queryClient.ts`: `DELETED_DOCUMENTS_KEY`.
+- `frontend/src/features/documents/DeleteDocumentDialog.tsx` (new).
+- `frontend/src/features/documents/DocumentList.tsx`, `DocumentsPage.tsx`: the button, the
+  announcement, the empty state.
+- `frontend/src/features/documents/useDocuments.ts`: `useDeleteDocument`,
+  `withoutDocument`, `useDeletedDocuments`.
+- `frontend/src/features/documents/Thumbnail.tsx`, `VideoPlayer.tsx`: the note after a 404.
+- `frontend/src/features/chat/SourcesPanel.tsx`, `Conversation.tsx`, `saved-chat.ts`,
+  `chat-context.ts`: deleted sources.
+- `frontend/src/features/admin/AdminPage.tsx`, `useAdmin.ts`: the clean-up part.
+- `frontend/src/components/icons.tsx`: `TrashIcon`.
+- Tests: `documents.test.tsx`, `history.test.tsx`, `admin.test.tsx`.
+
+**How it works:**
+1. A click on the bin sets `asked` to that document. The dialog is shown for it.
+2. The dialog is a Radix `AlertDialog`. The focus starts on "Cancel". Escape and "Cancel"
+   close it. A click next to it does nothing.
+3. "Delete" starts a TanStack Query mutation. While it runs, the button says "Deleting…"
+   and further clicks and Escape do nothing.
+4. The server says 204 (or 404, which also means "gone"). Only then the cache changes:
+   the document leaves the loaded pages, `total` goes down by one, its thumbnail and video
+   leave the memory, its ID is written into the list of deleted documents of this tab, and
+   the list is asked for again.
+5. The server says no (429, 503, no network): the dialog stays, shows the message, and
+   the button becomes "Try again". The document stays in the list.
+6. The Sources panel gets a set of deleted IDs: those that the server named in the
+   history, plus those that were deleted in this tab. A deleted source shows the note and
+   asks for no thumbnail and no video.
+
+**Key concepts:**
+- **Alert dialog:** a dialog that needs an answer (`role="alertdialog"`). Unlike a normal
+  dialog, a click outside does not close it. Used for things that cannot be undone.
+- **Mutation (TanStack Query):** a request that changes something. It is never repeated by
+  itself, unlike a query. It has `isPending`, `error` and callbacks.
+- **Pessimistic update:** change the screen only after the server has agreed. The opposite
+  (optimistic) shows the result at once and takes it back on an error. For a deletion a
+  short wait is better than a document that comes back.
+- **Cache as shared state:** the page and the sidebar read the same cache entry, so one
+  `setQueryData` changes both. No prop or context is needed.
+- **Focus management:** a dialog gives the focus back to what opened it. Here that button
+  is gone with its row, so the list takes the focus, and a hidden `role="status"` text
+  tells screen readers what happened.
+- **Idempotent request:** `DELETE` twice has the same result as once. So a 404 on a
+  second try can be treated as success.
+
+**Decisions:**
+- *Wait for the server, then remove the row* instead of removing it at once. Rejected
+  because a failed deletion would make the document jump back, and the user would not
+  know if it is deleted.
+- *A plain button for "Delete"* instead of `AlertDialog.Action`. Rejected because Action
+  closes the dialog on the click, before the server has answered, so an error would have
+  no place.
+- *Keep the IDs of this tab's deletions in the query cache* instead of loading every open
+  chat again. Rejected because an answer of this visit lives only in the page, not on the
+  server's history answer, and a logout empties the cache anyway.
+- *Button on the Documents page only* (approved in the plan). The sidebar is for moving
+  around. A bin there is easy to hit by mistake.
+
+**Commands:**
+```bash
+cd frontend
+npm run lint
+npm test          # 283 passed
+npm run build
+```
+
+**Interview Q&A:**
+1. *Why does a 404 count as success here?* The user wanted the document gone, and it is.
+   It happens when another tab deleted it, or when the first answer got lost and the user
+   tries again. Only the code `document_not_found` counts, not any 404.
+2. *How does the sidebar know that a document was deleted on the page?* Both use the same
+   query key. The mutation writes the new list into the cache, and every component that
+   watches this key renders again.
+3. *How do you stop a double click from deleting twice?* The handler returns while the
+   mutation is pending, and the button is marked `aria-disabled`. And if two requests were
+   sent, the second gets 404, which is handled.
+
+**Gotchas:**
+- **The page behind an open dialog is hidden from the accessibility tree.** Radix sets
+  `aria-hidden` on it. Tests that look for the list by role need `{ hidden: true }` there.
+- **`focus()` inside the close handler was lost.** The dialog was still open and holds
+  the focus. The right place is `onCloseAutoFocus`, which runs after it has closed.
+- **The list unmounted with its last row,** and took the dialog and the announcement with
+  it. The empty state is now inside `DocumentList`, which stays mounted.
+- **Data set with `setQueryData` is thrown away after 5 minutes without a watcher.** The
+  list of deleted IDs gets `gcTime: Infinity` through `setQueryDefaults`.
+- **Vitest could not start its workers** while the backend tests were running: too little
+  free memory. Run them one after the other.
+
+## 2026-12-20 — Phase 10.0d: Deletion in the running stack (migration, rebuild, live check)
+
+**Built:** Nothing new in the code. The second migration was applied to the development
+database after a backup. The `api`, `worker` and `frontend` containers were rebuilt one
+after the other. One disposable document was uploaded and deleted in the running stack,
+and its clean-up was followed to the end. `docs/data-lifecycle.md` was rewritten.
+
+**Files:**
+- `docs/data-lifecycle.md`: the two moments, the four layers against late writes, upload
+  announcements, the admin view, and the open cases before a public deployment.
+- `NOTES.md`: the entries for 10.0b, 10.0c and 10.0d.
+- Outside the repository: `D:\AI Project\documind-backups\db-before-keep-cleaned-deletions-20261220.dump`.
+
+**How it works:**
+1. Backup: `pg_dump -Fc` inside the postgres container, written to a folder outside the
+   repository. `pg_restore -l` listed all 9 tables, so the file can be read.
+2. Before and after the migration, one query per table gave the number of rows and a
+   checksum of all rows. Only the line with the migration version changed.
+3. The live check used a PDF with one empty page. Processing stops with "no text" before
+   an embedding is bought, so it cost nothing.
+4. The worker was still reading the PDF when the document was deleted. So the first
+   clean-up attempt could not get the lock and stepped back (`document_busy`). A minute
+   later it removed the file. A minute after that it looked again and found nothing.
+5. After the check, the same queries gave the same checksums for all seven tables with
+   user data. The only new row is the tombstone in `document_deletions`.
+
+**Key concepts:**
+- **Backup before a migration:** a migration changes the structure of real data. The dump
+  is the way back if it goes wrong. A backup that was never opened is not a backup, so it
+  is at least listed.
+- **Checksum of a table:** `md5` over all rows in a fixed order. Two equal checksums mean
+  that no row was added, removed or changed. It is faster to compare than the rows.
+- **Disposable test data:** data that exists only for the check and is removed by it.
+  The check never touches a document that was there before.
+- **Rolling rebuild, one service at a time:** each container is built and started, and
+  the next one only follows when it is healthy. A broken image stops the line early, and
+  the machine never builds two images at once.
+- **Eventual consistency:** the app says "deleted" at once, and the disk follows a little
+  later. The states `pending`, `confirming` and `verified` make that gap visible.
+
+**Decisions:**
+- *Apply the migration before the rebuild.* The new column has a default and the new
+  status is only an extra allowed value, so the old code keeps working with the new
+  table. The other order would start new code on an old table.
+- *A blank PDF for the live check* instead of a real document. Rejected because a real
+  one buys embeddings, and the rule for this step was "no paid calls". Vectors are
+  covered by the integration tests with the real ChromaDB.
+- *No automatic sweep for unknown files and vectors.* It is written down as a deployment
+  blocker instead (case 3 in the document), because a wrong sweep deletes living data.
+
+**Commands:**
+```bash
+docker compose exec -T postgres sh -c 'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > ../documind-backups/NAME.dump
+cd backend && uv run alembic upgrade head && cd ..
+docker compose up -d --build --wait api
+docker compose up -d --build --wait worker
+docker compose up -d --build --wait frontend
+docker compose ps
+# Follow a clean-up (IDs only):
+docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "select document_id, status, attempts, checks, last_error, next_attempt_at from document_deletions order by created_at desc limit 5"'
+docker compose logs worker --since 10m | grep document_cleanup
+```
+Full regression at the end: `uv run pytest` 1987 passed, 2 skipped. `uv run pytest -m
+integration` 516 passed in 19 min 53 s. `npm test` 283 passed.
+
+**Interview Q&A:**
+1. *How did you check that the migration did not hurt existing data?* A backup first.
+   Then a row count and a checksum for every table before and after. Only the version of
+   the migration was different.
+2. *The user sees "deleted". Is the file gone at that moment?* Not yet. The row is gone,
+   so nothing in the app can reach the file. A worker removes it, normally within seconds.
+   In my live check it took a minute longer, because another worker was still reading the
+   file and the clean-up waited for it. The documentation says this openly.
+3. *What would you still do before real users?* Build account deletion, make sure one
+   ChromaDB and one storage belong to exactly one database, back up the three places
+   together, and add an alarm for clean-ups that have failed. They are listed as open
+   cases in `docs/data-lifecycle.md`.
+
+**Gotchas:**
+- **The blank PDF needed 38 seconds** to be refused, on a machine with under 1 GB of
+  free memory. My script waited 30 seconds and saw "processing". That turned the check
+  into a test of "delete while processing", which worked as designed.
+- **The first clean-up attempt is not a failure.** `document_busy` with attempt 1 looks
+  like a problem on the admin page for a minute. It is the lock doing its work.
+- **Vitest and the backend tests cannot run together here.** Too little memory: the test
+  workers do not start. Everything ran one after the other.
+- **A phone has no sidebar on the screen.** My browser script waited for "My Documents
+  (3)" and timed out at 390 px. It now waits for the row to leave the list.

@@ -14,10 +14,16 @@ from httpx import ASGITransport, AsyncClient
 from starlette.requests import Request
 from starlette.types import Message
 
-from app.api.dependencies import get_document_service, get_session, get_uploading_user
+from app.api.dependencies import (
+    get_current_user,
+    get_document_service,
+    get_session,
+    get_uploading_user,
+)
 from app.api.uploads import UploadInterruptedError, UploadTimeoutError, receive_file
 from app.main import create_app
 from app.models import ContentType, Document, DocumentStatus, User
+from app.services.documents import DocumentNotFoundError
 from tests.files import PDF
 
 URL = "/api/v1/documents"
@@ -28,6 +34,13 @@ class FakeService:
     def __init__(self) -> None:
         self.uploads: list[tuple[UUID, str, bytes]] = []
         self.is_new = True
+        self.deleted: list[tuple[UUID, UUID]] = []
+        self.known: set[UUID] = set()
+
+    async def delete(self, owner_id: UUID, document_id: UUID) -> None:
+        if document_id not in self.known:
+            raise DocumentNotFoundError("Document not found")
+        self.deleted.append((owner_id, document_id))
 
     async def upload(
         self, owner_id: UUID, raw_filename: str, source: BinaryIO
@@ -230,3 +243,65 @@ async def test_docs_show_the_file_field(client: AsyncClient) -> None:
 
     body = schema["paths"][URL]["post"]["requestBody"]["content"]["multipart/form-data"]
     assert body["schema"]["properties"]["file"]["format"] == "binary"
+
+
+# --- DELETE /documents/{id}. The service behind the route is a fake here as well. ---
+
+
+async def test_delete_passes_the_user_of_the_login_and_answers_without_a_body(
+    app: FastAPI, client: AsyncClient, service: FakeService
+) -> None:
+    app.dependency_overrides[get_current_user] = lambda: User(id=USER_ID)
+    document_id = uuid4()
+    service.known.add(document_id)
+
+    response = await client.delete(f"{URL}/{document_id}")
+
+    assert (response.status_code, response.content) == (204, b"")
+    # The owner comes from the login, and from nowhere else.
+    assert service.deleted == [(USER_ID, document_id)]
+
+
+async def test_delete_of_an_unknown_document_is_a_404_in_the_usual_form(
+    app: FastAPI, client: AsyncClient, service: FakeService
+) -> None:
+    app.dependency_overrides[get_current_user] = lambda: User(id=USER_ID)
+
+    response = await client.delete(f"{URL}/{uuid4()}")
+
+    assert response.status_code == 404
+    assert response.json() == {
+        "code": "document_not_found",
+        "message": "Document not found",
+        "request_id": response.headers["X-Request-ID"],
+    }
+    assert service.deleted == []
+
+
+async def test_delete_needs_a_login_and_a_real_id(
+    app: FastAPI, client: AsyncClient, service: FakeService
+) -> None:
+    document_id = uuid4()
+    service.known.add(document_id)
+    app.dependency_overrides[get_session] = lambda: None
+
+    without_login = await client.delete(f"{URL}/{document_id}")
+    with_bad_token = await client.delete(
+        f"{URL}/{document_id}", headers={"Authorization": "Bearer nonsense"}
+    )
+    app.dependency_overrides[get_current_user] = lambda: User(id=USER_ID)
+    bad_id = await client.delete(f"{URL}/not-an-id")
+    whole_list = await client.delete(URL)
+
+    assert (without_login.status_code, with_bad_token.status_code) == (401, 401)
+    assert (bad_id.status_code, bad_id.json()["code"]) == (422, "validation_error")
+    assert whole_list.status_code == 405  # there is no "delete everything"
+    assert service.deleted == []
+
+
+async def test_docs_say_what_deleting_means(client: AsyncClient) -> None:
+    schema = (await client.get("/api/v1/openapi.json")).json()
+    operation = schema["paths"][f"{URL}/{{document_id}}"]
+
+    assert set(operation["delete"]["responses"]) == {"204", "401", "404", "422", "429", "503"}
+    assert "cannot be undone" in operation["delete"]["description"]

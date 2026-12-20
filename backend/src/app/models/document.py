@@ -1,7 +1,8 @@
 """Uploaded files and the pieces (chunks) they are split into.
 
 Deleting a `documents` row does not delete its file or its ChromaDB vectors. Whoever
-deletes one must write a `document_deletions` row in the same transaction. Read
+deletes one must write a `document_deletions` row in the same transaction. Whoever saves
+a file for a document that has no row yet must write one before. Read
 docs/data-lifecycle.md before writing any code that deletes users or documents.
 """
 
@@ -40,6 +41,7 @@ class DocumentStatus(StrEnum):
 class DeletionStatus(StrEnum):
     PENDING = "pending"  # the vectors and the files must still be removed
     CONFIRMING = "confirming"  # removed once: a later look must still find nothing
+    VERIFIED = "verified"  # found empty at a later look. It is looked at again, more rarely
     FAILED = "failed"  # given up after too many attempts: a person must look at it
 
 
@@ -141,14 +143,19 @@ class MediaText(IdMixin, CreatedAtMixin, Base):
 
 
 class DocumentDeletion(IdMixin, TimestampMixin, Base):
-    """What is left of a deleted document outside PostgreSQL: its vectors and its files.
+    """What a document can have outside PostgreSQL after it is gone: vectors and files.
 
-    The row is written in the transaction that deletes the document, and it is removed only
-    after ChromaDB and the storage were found empty. In between, a worker cleans up, as
-    often as it takes. See app/services/document_cleanup.py.
+    The row is written in the transaction that deletes the document. A worker cleans up, as
+    often as it takes, and the row stays afterwards: something that was on its way to
+    ChromaDB or to the storage can arrive late, so the worker keeps looking from time to
+    time. See app/services/document_cleanup.py.
+
+    An upload writes such a row too, before it saves its file, and takes it back in the
+    transaction that saves the document. If the upload dies in between, the worker removes
+    the file. So there is never a file without one of the two rows.
 
     There are no foreign keys on purpose: this row must outlive its document, and later
-    its owner.
+    its owner. It holds IDs only, and nothing that a user wrote.
     """
 
     __tablename__ = "document_deletions"
@@ -162,6 +169,7 @@ class DocumentDeletion(IdMixin, TimestampMixin, Base):
             name="storage_key_of_document",
         ),
         CheckConstraint("attempts >= 0", name="attempts_not_negative"),
+        CheckConstraint("checks >= 0", name="checks_not_negative"),
         # Serves "what is due now".
         Index(None, "next_attempt_at"),
     )
@@ -178,6 +186,8 @@ class DocumentDeletion(IdMixin, TimestampMixin, Base):
     attempts: Mapped[int] = mapped_column(default=0, server_default="0")
     # Why the last attempt did not finish: a short code, never a text of a document.
     last_error: Mapped[str | None] = mapped_column(String(50))
+    # How often in a row a look has found ChromaDB and the storage empty.
+    checks: Mapped[int] = mapped_column(default=0, server_default="0")
     # No worker starts before this moment. A worker that starts moves it into the future,
     # so that no second one starts at the same time.
     next_attempt_at: Mapped[datetime] = mapped_column(server_default=func.now())

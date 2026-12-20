@@ -83,6 +83,7 @@ class FakeVectors(ChromaStore):
     def __init__(self) -> None:
         self.chunks: dict[tuple[UUID, UUID, UUID], list[ChunkText]] = {}
         self.broken = False
+        self.reads = 0
 
     def add(self, owner_id: UUID, document: DocumentRef, *texts: str) -> None:
         self.chunks[owner_id, document.id, document.index_id] = [
@@ -92,6 +93,7 @@ class FakeVectors(ChromaStore):
     async def load_texts(
         self, owner_id: UUID, document_id: UUID, index_id: UUID, limit: int
     ) -> tuple[list[ChunkText], int]:
+        self.reads += 1
         if self.broken:
             raise VectorStoreError
         chunks = self.chunks.get((owner_id, document_id, index_id), [])
@@ -105,6 +107,14 @@ class FakeTexts(MediaTexts):
         self.owners: dict[UUID, UUID] = {}  # by document
         self.saved: dict[tuple[UUID, TextKey], str] = {}
         self.broken = False
+        self.gone_after: int | None = (
+            None  # the document is deleted after this many questions about it
+        )
+        self.asked: list[tuple[UUID, UUID, UUID]] = []
+
+    async def document_is_ready(self, owner_id: UUID, document_id: UUID, index_id: UUID) -> bool:
+        self.asked.append((owner_id, document_id, index_id))
+        return self.gone_after is None or len(self.asked) <= self.gone_after
 
     async def find(self, owner_id: UUID, document_id: UUID, key: TextKey) -> str | None:
         if self.owners.get(document_id) != owner_id:

@@ -212,6 +212,7 @@ class Settings(BaseSettings):
     rate_limit_google_nonce: RateLimit = Limit(30, 60)  # starts of a Google login, one address
     rate_limit_chat: RateLimit = Limit(20, 60)  # questions of one user
     rate_limit_upload: RateLimit = Limit(10, 3600)  # uploads of one user
+    rate_limit_document_delete: RateLimit = Limit(30, 60)  # deleted documents of one user
     rate_limit_general: RateLimit = Limit(120, 60)  # everything else of one user
     # How long a request waits for the counter in Redis, in seconds.
     rate_limit_timeout_seconds: Annotated[float, Field(gt=0, le=5)] = 0.5

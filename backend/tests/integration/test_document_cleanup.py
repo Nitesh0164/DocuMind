@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+import chromadb
 import pytest
 from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import IntegrityError
@@ -26,6 +27,7 @@ from app.services.document_cleanup import (
     LEASE,
     MAX_ATTEMPTS,
     DocumentCleanupService,
+    recheck_delay,
     retry_delay,
 )
 from app.services.document_lock import lock_key
@@ -164,6 +166,7 @@ async def lock_is_free(world: World, document: Document) -> bool:
 
 EVERYTHING = {"vectors": 5, "file": True, "thumbnail": True}
 NOTHING = {"vectors": 0, "file": False, "thumbnail": False}
+VERIFIED = ("verified", 0, None)
 
 
 class FailingStore(ChromaStore):
@@ -211,13 +214,14 @@ async def test_first_visit_removes_everything_and_the_second_one_confirms_it(
     await make_due(world, document)
     await cleaner(world).clean(document.id)
 
-    assert await record_of(world, document) is None
+    # The row stays, to be looked at again from time to time.
+    assert await state_of(world, document) == VERIFIED
     assert await lock_is_free(world, document)
     events = [line["event"] for line in read_logs() if line["event"].startswith("document_")]
     assert events == [
         "document_cleanup_removed",
         "document_cleanup_skipped",
-        "document_cleanup_finished",
+        "document_cleanup_verified",
     ]
 
 
@@ -231,7 +235,7 @@ async def test_document_that_was_never_processed_is_cleaned_up(world: World, own
     await cleaner(world).clean(document.id)
 
     assert await what_is_left(world, document) == NOTHING
-    assert await record_of(world, document) is None
+    assert await state_of(world, document) == VERIFIED
 
 
 async def test_cleaning_what_is_already_gone_changes_nothing(
@@ -267,7 +271,7 @@ async def test_something_that_arrives_late_is_removed_at_the_second_look(
     await cleaner(world).clean(document.id)
 
     assert await what_is_left(world, document) == NOTHING
-    # Not finished: it has to see "nothing" once more, at a later look.
+    # It has to see "nothing" again, at a later look.
     assert await state_of(world, document) == ("confirming", 1, "found_again")
     [warning] = [line for line in read_logs() if line["event"] == "document_cleanup_found_again"]
     assert warning["found"] == ["vectors", "thumbnail"]
@@ -275,7 +279,147 @@ async def test_something_that_arrives_late_is_removed_at_the_second_look(
     await make_due(world, document)
     await cleaner(world).clean(document.id)
 
-    assert await record_of(world, document) is None
+    assert await state_of(world, document) == VERIFIED
+
+
+async def test_cleaned_document_is_looked_at_again_and_again(
+    world: World, document: Document
+) -> None:
+    """No waiting time proves that nothing arrives any more. So the looks never end: they
+    only get rarer."""
+    await delete_row(world, document)
+    await cleaner(world).clean(document.id)
+    waits = []
+
+    for look in range(1, 7):
+        await make_due(world, document)
+        await cleaner(world).clean(document.id)
+        record = await record_of(world, document)
+        assert record is not None
+        assert (record.status, record.checks) == (DeletionStatus.VERIFIED, look)
+        waits.append(round(await seconds_until_due(world, document) / 60))
+
+    assert waits == [5, 60, 24 * 60, 7 * 24 * 60, 7 * 24 * 60, 7 * 24 * 60]
+    assert [recheck_delay(look).total_seconds() / 60 for look in range(1, 7)] == waits
+
+
+async def test_something_that_arrives_after_a_good_look_is_still_found(
+    world: World, document: Document, read_logs: ReadLogs
+) -> None:
+    """Like a request that ChromaDB had received before its sender died, and that it only
+    worked on much later."""
+    late = await world.vectors(document)
+    await delete_row(world, document)
+    for _ in range(3):  # removed, and two looks that found nothing
+        await cleaner(world).clean(document.id)
+        await make_due(world, document)
+    assert (await record_of(world, document)).checks == 2  # type: ignore[union-attr]
+
+    ids = list(late)
+    await world.collection.add(
+        ids=ids,
+        documents=[late[key][0] for key in ids],
+        metadatas=[late[key][1] for key in ids],
+        embeddings=[late[key][2] for key in ids],
+    )
+    await cleaner(world).clean(document.id)
+
+    assert await what_is_left(world, document) == NOTHING
+    record = await record_of(world, document)
+    assert record is not None
+    # The looks start again from the beginning.
+    assert (record.status, record.checks, record.last_error) == (
+        DeletionStatus.CONFIRMING,
+        0,
+        "found_again",
+    )
+    assert "document_cleanup_found_again" in [line["event"] for line in read_logs()]
+
+    await make_due(world, document)
+    await cleaner(world).clean(document.id)
+    assert await state_of(world, document) == VERIFIED
+
+
+async def test_parts_of_an_interrupted_copy_are_removed_too(
+    world: World, document: Document, tmp_path: Path
+) -> None:
+    """A worker that dies while it copies a file leaves a part with a random name."""
+    folder = tmp_path / "uploads" / str(document.owner_id)
+    parts = [
+        folder / f"{document.id}.{uuid4().hex}.part",
+        folder / f"{document.id}-thumbnail.{uuid4().hex}.part",
+    ]
+    stranger = folder / f"{uuid4()}.{uuid4().hex}.part"  # of another document of this user
+    for part in [*parts, stranger]:
+        part.write_bytes(b"half a file")
+    await delete_row(world, document)
+
+    await cleaner(world).clean(document.id)
+
+    assert not any(part.exists() for part in parts)
+    assert stranger.exists()
+    assert await state_of(world, document) == ("confirming", 0, None)
+
+    # A part that appears later counts as "something is there", like the file itself.
+    parts[0].write_bytes(b"half a file")
+    await make_due(world, document)
+    await cleaner(world).clean(document.id)
+
+    assert not parts[0].exists()
+    assert await state_of(world, document) == ("confirming", 1, "found_again")
+
+
+async def test_vectors_of_an_earlier_embedding_model_are_removed_too(
+    world: World, document: Document
+) -> None:
+    """Each embedding model has a collection of its own. The clean-up looks into all whose
+    name begins like ours, and into no other."""
+    client = await chromadb.AsyncHttpClient(host="127.0.0.1", port=8001)
+    vectors = await world.vectors(document)
+    names = [f"{world.collection.name}-old-model", f"other-{uuid4()}"]
+    try:
+        for name in names:
+            other = await client.get_or_create_collection(name, embedding_function=None)
+            await other.add(
+                ids=list(vectors),
+                documents=[passage for passage, _, _ in vectors.values()],
+                metadatas=[metadata for _, metadata, _ in vectors.values()],
+                embeddings=[embedding for _, _, embedding in vectors.values()],
+            )
+        await delete_row(world, document)
+        family = ChromaStore(world.chroma_url, world.collection.name, family=world.collection.name)
+
+        assert await family.count_document(document.owner_id, document.id) == 10
+        await cleaner(world, family).clean(document.id)
+
+        assert await state_of(world, document) == ("confirming", 0, None)
+        in_family, outside = [await client.get_collection(name) for name in names]
+        assert await world.vectors(document) == {}
+        assert (await in_family.get(include=[]))["ids"] == []
+        assert len((await outside.get(include=[]))["ids"]) == 5
+    finally:
+        for name in names:
+            await client.delete_collection(name)
+
+
+async def test_cleanup_never_touches_a_document_that_has_a_row(
+    world: World, document: Document, read_logs: ReadLogs
+) -> None:
+    """The two rows are written and removed together, so this cannot happen. If it does
+    all the same, for example by a mistake in a later change, the document wins."""
+    async with world.sessions() as session:
+        await DocumentDeletionRepository(session).add(
+            document.owner_id, document.id, document.storage_key
+        )
+        await session.commit()
+
+    await cleaner(world).clean(document.id)
+
+    assert await what_is_left(world, document) == EVERYTHING
+    await world.assert_ready(document, numbered(5))
+    assert await state_of(world, document) == ("pending", 1, "document_exists")
+    [line] = [line for line in read_logs() if line["event"] == "document_cleanup_refused"]
+    assert line["level"] == "error"
 
 
 # --- The same file again, and other users ---
@@ -300,7 +444,7 @@ async def test_old_cleanup_cannot_touch_the_same_file_that_was_uploaded_again(
     await cleaner(world).clean(document.id)
 
     assert await what_is_left(world, document) == NOTHING
-    assert await record_of(world, document) is None
+    assert await state_of(world, document) == VERIFIED
     assert await what_is_left(world, again) == EVERYTHING
     await world.assert_ready(again, numbered(5))
 
@@ -400,7 +544,7 @@ async def test_cleanup_waits_until_the_processing_has_ended(
     assert await what_is_left(world, document) == NOTHING
     await make_due(world, document)
     await cleaner(world).clean(document.id)
-    assert await record_of(world, document) is None
+    assert await state_of(world, document) == VERIFIED
     assert await what_is_left(world, document) == NOTHING
     assert "claim_lost" in [line["event"] for line in read_logs()]
 
@@ -508,6 +652,65 @@ async def test_worker_that_loses_its_lock_while_it_buys_does_not_write(
 
     assert await world.vectors(document) == {}
     assert len(world.openai.requests) == 1
+
+
+class SlowStore(ChromaStore):
+    """Its writes arrive, but the answer comes late, or as an error."""
+
+    def __init__(self, world: World, when_saved: Any, problem: BaseException | None) -> None:  # noqa: ANN401
+        super().__init__(world.chroma_url, world.collection.name)
+        self._when_saved = when_saved
+        self._problem = problem
+
+    async def save(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+        await super().save(*args, **kwargs)
+        await self._when_saved()
+        if self._problem is not None:
+            raise self._problem
+
+
+@pytest.mark.parametrize("problem", [None, VectorStoreError(), KilledError()])
+async def test_vectors_that_arrive_after_the_deletion_are_removed_by_their_writer(
+    world: World, owner: UUID, read_logs: ReadLogs, problem: BaseException | None
+) -> None:
+    """The worker has lost its lock (this world has none), and the document is deleted
+    while a write is on its way. Its clean-up can be over before the write arrives, so
+    the worker asks again after every write, also after one that seemed to fail."""
+    world.with_locks = False
+    document = await world.add_document(owner)
+
+    async def delete_meanwhile() -> None:
+        if (await record_of(world, document)) is None:
+            await delete_row(world, document)
+
+    store = SlowStore(world, delete_meanwhile, problem)
+    if isinstance(problem, KilledError):
+        with pytest.raises(KilledError):
+            await world.run(document, store)
+    else:
+        await world.run(document, store)
+
+    assert await world.vectors(document) == {}
+    assert len(world.openai.requests) == 1  # it stopped after the first batch
+    assert "ingestion_write_undone" in [line["event"] for line in read_logs()]
+
+
+async def test_thumbnail_that_arrives_after_the_deletion_is_removed_by_its_writer(
+    world: World, owner: UUID, tmp_path: Path
+) -> None:
+    world.with_locks = False
+    document = await world.add_document(owner, make_image(), ContentType.IMAGE)
+
+    class SlowStorage(LocalStorage):
+        async def save(self, key: str, source: Path) -> None:
+            await super().save(key, source)
+            await delete_row(world, document)
+
+    world.storage = SlowStorage(tmp_path / "uploads")
+    await world.run(document)
+
+    assert not await world.storage.anything_left(thumbnail_key(document.storage_key))
+    assert world.vision.requests == []
 
 
 # --- Problems, and trying again ---

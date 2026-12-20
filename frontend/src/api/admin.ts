@@ -1,5 +1,11 @@
 import { pageQuery, request } from './client.ts'
-import type { AdminDailyCosts, AdminDocumentPage, AdminSummary, AdminUserPage } from './types.ts'
+import type {
+  AdminCleanups,
+  AdminDailyCosts,
+  AdminDocumentPage,
+  AdminSummary,
+  AdminUserPage,
+} from './types.ts'
 
 // Only an admin gets an answer from these. The server decides that, at every request.
 
@@ -26,4 +32,9 @@ export function listAdminDocuments(
   signal: AbortSignal,
 ): Promise<AdminDocumentPage> {
   return request(`/admin/documents?${pageQuery(ADMIN_ROWS_PER_PAGE, cursor)}`, { signal })
+}
+
+/** The files and vectors of deleted documents that are not removed, or not checked, yet. */
+export function getAdminCleanups(signal: AbortSignal): Promise<AdminCleanups> {
+  return request('/admin/cleanups', { signal })
 }

@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { useEffect, useRef } from 'react'
-import { loadThumbnail } from '@/api/documents'
+import { isDocumentGone, loadThumbnail } from '@/api/documents'
 
 interface ThumbnailProps {
   documentId: string
@@ -9,7 +9,11 @@ interface ThumbnailProps {
 
 /** The preview of an uploaded image. Without one, nothing is shown: the file name is enough. */
 export function Thumbnail({ documentId, filename }: ThumbnailProps) {
-  const { data: file, isPending } = useQuery({
+  const {
+    data: file,
+    error,
+    isPending,
+  } = useQuery({
     queryKey: ['thumbnail', documentId],
     queryFn: ({ signal }) => loadThumbnail(documentId, signal),
     staleTime: Infinity, // a document never changes
@@ -26,6 +30,10 @@ export function Thumbnail({ documentId, filename }: ThumbnailProps) {
   }, [file])
 
   if (isPending) return <div aria-hidden="true" className="bg-secondary h-40 rounded-xl" />
+  // Deleted in another tab, or before this chat was opened. Say so, as the sources do.
+  if (isDocumentGone(error)) {
+    return <p className="text-[13px] font-semibold">This document was deleted.</p>
+  }
   if (!file) return null
   return (
     <img

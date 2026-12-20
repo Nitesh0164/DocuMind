@@ -15,8 +15,11 @@ from httpx import ASGITransport, AsyncClient
 
 from app.api.dependencies import get_admin_service, get_current_user, get_session
 from app.main import create_app
-from app.models import ContentType, DocumentStatus, User, UserRole
+from app.models import ContentType, DeletionStatus, DocumentStatus, User, UserRole
 from app.schemas.admin import (
+    AdminCleanupCounts,
+    AdminCleanupListResponse,
+    AdminCleanupResponse,
     AdminCosts,
     AdminDailyCosts,
     AdminDailyCostsResponse,
@@ -94,6 +97,21 @@ class FakeAdmin:
         )
         return AdminUserListResponse(items=[user], next_cursor="next", total=2)
 
+    async def list_cleanups(self, limit: int) -> AdminCleanupListResponse:
+        self.calls.append(("cleanups", limit))
+        cleanup = AdminCleanupResponse(
+            document_id=uuid4(),
+            owner_id=uuid4(),
+            status=DeletionStatus.FAILED,
+            attempts=10,
+            last_error="vectors_unavailable",
+            created_at=NOW,
+            updated_at=NOW,
+            next_attempt_at=NOW,
+        )
+        counts = AdminCleanupCounts(pending=1, confirming=0, verified=7, failed=1)
+        return AdminCleanupListResponse(counts=counts, items=[cleanup])
+
     async def list_documents(self, limit: int, cursor: str | None) -> AdminDocumentListResponse:
         self.calls.append(("documents", limit, cursor))
         document = AdminDocumentResponse(
@@ -145,6 +163,7 @@ def test_there_are_admin_routes_and_all_of_them_only_read(app: FastAPI) -> None:
     routes = admin_routes(app)
 
     assert sorted(path for _, path in routes) == [
+        f"{PREFIX}/cleanups",
         f"{PREFIX}/costs/daily",
         f"{PREFIX}/documents",
         f"{PREFIX}/summary",
@@ -200,7 +219,8 @@ async def test_nothing_can_be_changed_through_the_admin_routes(
 ) -> None:
     log_in(app, UserRole.ADMIN)
 
-    for path in ("/users", "/documents", "/summary", "/costs/daily", f"/users/{uuid4()}"):
+    paths = ("/users", "/documents", "/summary", "/costs/daily", "/cleanups")
+    for path in (*paths, f"/users/{uuid4()}", f"/cleanups/{uuid4()}"):
         response = await client.request(method, PREFIX + path, json={"role": "admin"})
 
         assert response.status_code in (404, 405), path
@@ -217,6 +237,8 @@ async def test_lists_come_in_pages_and_bad_questions_are_refused(
     await client.get(f"{PREFIX}/documents", params={"limit": 1})
     await client.get(f"{PREFIX}/costs/daily")
     await client.get(f"{PREFIX}/costs/daily", params={"days": 90})
+    await client.get(f"{PREFIX}/cleanups")
+    await client.get(f"{PREFIX}/cleanups", params={"limit": 100})
 
     assert service.calls == [
         ("users", 20, None),
@@ -224,6 +246,8 @@ async def test_lists_come_in_pages_and_bad_questions_are_refused(
         ("documents", 1, None),
         ("daily_costs", 30),  # thirty days unless asked
         ("daily_costs", 90),
+        ("cleanups", 50),
+        ("cleanups", 100),
     ]
     bad: list[tuple[str, dict[str, str | int]]] = [
         ("/users", {"limit": 0}),
@@ -232,11 +256,39 @@ async def test_lists_come_in_pages_and_bad_questions_are_refused(
         ("/documents", {"cursor": "a" * 201}),
         ("/costs/daily", {"days": 0}),
         ("/costs/daily", {"days": 91}),
+        ("/cleanups", {"limit": 0}),
+        ("/cleanups", {"limit": 101}),
     ]
     for path, query in bad:
         response = await client.get(PREFIX + path, params=query)
         assert (response.status_code, response.json()["code"]) == (422, "validation_error"), query
-    assert len(service.calls) == 5
+    assert len(service.calls) == 7
+
+
+async def test_cleanups_are_shown_with_ids_and_reasons_only(
+    app: FastAPI, client: AsyncClient
+) -> None:
+    log_in(app, UserRole.ADMIN)
+
+    body = (await client.get(f"{PREFIX}/cleanups")).json()
+
+    assert body["counts"] == {"pending": 1, "confirming": 0, "verified": 7, "failed": 1}
+    [item] = body["items"]
+    assert set(item) == {
+        "document_id",
+        "owner_id",
+        "status",
+        "attempts",
+        "last_error",
+        "created_at",
+        "updated_at",
+        "next_attempt_at",
+    }
+    assert (item["status"], item["attempts"], item["last_error"]) == (
+        "failed",
+        10,
+        "vectors_unavailable",
+    )
 
 
 async def test_money_is_sent_as_exact_text(app: FastAPI, client: AsyncClient) -> None:
@@ -283,5 +335,6 @@ def test_no_answer_of_an_admin_route_has_a_field_for_something_private(app: Fast
         fields |= fields_of(answer["content"]["application/json"]["schema"], schemas, set())
 
     assert {"email", "recorded_usd", "estimated_usd", "cache_hits", "size_bytes"} <= fields
+    assert {"last_error", "attempts", "verified", "next_attempt_at"} <= fields
     for field in sorted(fields):
         assert not any(word in field.lower() for word in PRIVATE_WORDS), field

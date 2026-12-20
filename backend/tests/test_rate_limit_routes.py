@@ -20,6 +20,7 @@ from app.api.dependencies import (
 )
 from app.api.rate_limits import (
     CHAT,
+    DOCUMENT_DELETE,
     GENERAL,
     GOOGLE_NONCE,
     LOGIN,
@@ -51,6 +52,7 @@ LIMITS = {
     GOOGLE_NONCE.name: Limit(2, 60),
     CHAT.name: Limit(2, 60),
     UPLOAD.name: Limit(2, 3600),
+    DOCUMENT_DELETE.name: Limit(2, 60),
     GENERAL.name: Limit(3, 60),
 }
 ANNA, BEN = uuid4(), uuid4()
@@ -106,6 +108,10 @@ class FakeDocuments:
     def __init__(self) -> None:
         self.uploads = 0
         self.lists = 0
+        self.deleted: list[UUID] = []
+
+    async def delete(self, owner_id: UUID, document_id: UUID) -> None:
+        self.deleted.append(document_id)
 
     async def upload(
         self, owner_id: UUID, raw_filename: str, source: BinaryIO
@@ -221,6 +227,7 @@ async def test_every_route_has_its_rule_and_the_rule_runs_before_everything_else
         ("post", "/api/v1/documents"): UPLOAD,
         ("get", "/api/v1/documents"): GENERAL,
         ("get", "/api/v1/documents/{document_id}"): GENERAL,
+        ("delete", "/api/v1/documents/{document_id}"): DOCUMENT_DELETE,
         ("get", "/api/v1/documents/{document_id}/thumbnail"): GENERAL,
         ("get", "/api/v1/documents/{document_id}/video"): GENERAL,
         ("post", "/api/v1/chat"): CHAT,
@@ -232,6 +239,7 @@ async def test_every_route_has_its_rule_and_the_rule_runs_before_everything_else
         ("get", "/api/v1/admin/costs/daily"): GENERAL,
         ("get", "/api/v1/admin/users"): GENERAL,
         ("get", "/api/v1/admin/documents"): GENERAL,
+        ("get", "/api/v1/admin/cleanups"): GENERAL,
         ("get", "/api/v1/health"): None,  # must answer whatever happens
     }
     world = World()
@@ -265,14 +273,17 @@ async def test_every_route_has_its_rule_and_the_rule_runs_before_everything_else
 
 
 def test_strict_rules_refuse_without_redis_and_the_general_one_does_not() -> None:
-    strict = (LOGIN, REGISTER, GOOGLE_NONCE, REFRESH, CHAT, UPLOAD)
-    assert [rule.must_work for rule in strict] == [True] * 6
+    strict = (LOGIN, REGISTER, GOOGLE_NONCE, REFRESH, CHAT, UPLOAD, DOCUMENT_DELETE)
+    assert [rule.must_work for rule in strict] == [True] * 7
     assert GENERAL.must_work is False
     # Nobody is logged in at a login, a registration or a refresh: only the address can count.
     assert (LOGIN.by, REGISTER.by, REFRESH.by) == ("address", "address", "address")
     assert GOOGLE_NONCE.by == "address"
     assert GOOGLE_NONCE.name not in (LOGIN.name, REGISTER.name)  # a counter of its own
     assert (CHAT.by, UPLOAD.by, GENERAL.by) == ("user", "user", "user")
+    assert DOCUMENT_DELETE.by == "user"
+    # A counter of its own: reading the list does not use it up, and it does not stop reading.
+    assert DOCUMENT_DELETE.name not in (GENERAL.name, UPLOAD.name)
     assert REFRESH.name == GENERAL.name  # one counter and one limit, two ways to fail
 
 
@@ -407,6 +418,23 @@ async def test_too_many_uploads_are_refused_before_the_file_is_looked_at(world: 
     assert world.auth.users_loaded == 2
 
 
+async def test_too_many_deletions_are_refused_before_anything_is_deleted(world: World) -> None:
+    client = world.client()
+    for _ in range(2):
+        response = await client.delete(f"/documents/{uuid4()}", headers=token_of(ANNA))
+        assert response.status_code == 204
+
+    refused = await client.delete(f"/documents/{uuid4()}", headers=token_of(ANNA))
+    other = await client.delete(f"/documents/{uuid4()}", headers=token_of(BEN))
+
+    assert (refused.status_code, refused.headers["Retry-After"]) == (429, "60")
+    assert refused.json()["code"] == "rate_limited"
+    assert other.status_code == 204  # each user has a counter of their own
+    assert len(world.documents.deleted) == 3
+    # Reading is counted elsewhere, so it still works.
+    assert (await client.get("/documents", headers=token_of(ANNA))).status_code == 200
+
+
 async def test_everything_else_shares_one_counter_that_is_not_the_one_of_the_questions(
     world: World,
 ) -> None:
@@ -451,6 +479,7 @@ async def test_without_redis_nobody_can_log_in_register_ask_or_upload(hangs: boo
         await client.post("/auth/refresh", json={"refresh_token": "any"}),
         await client.post("/chat", json={"question": "Why?"}, headers=anna),
         await client.post("/documents", files=FILE, headers=anna),
+        await client.delete(f"/documents/{uuid4()}", headers=anna),
     ]
     await world.close()
 
@@ -465,6 +494,7 @@ async def test_without_redis_nobody_can_log_in_register_ask_or_upload(hangs: boo
     # Nothing behind the limit was reached: no password, no account, no user, no model.
     assert (world.auth.logins, world.auth.registrations, world.auth.users_loaded) == ([], 0, 0)
     assert (world.chat.questions, world.documents.uploads, world.auth.refreshes) == ([], 0, 0)
+    assert world.documents.deleted == []
 
 
 async def test_without_redis_reading_still_works_and_still_needs_a_login(world: World) -> None:
@@ -538,6 +568,7 @@ def test_limits_are_on_by_default_with_the_approved_numbers(
         "google_nonce": Limit(30, 60),
         "chat": Limit(20, 60),
         "upload": Limit(10, 3600),
+        "document_delete": Limit(30, 60),
         "general": Limit(120, 60),
     }
     assert limits_of(settings).keys() == LIMITS.keys()  # no rule without a limit

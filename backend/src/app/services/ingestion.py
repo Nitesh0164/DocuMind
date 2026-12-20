@@ -23,7 +23,7 @@ knows that no attempt is still writing.
 """
 
 import asyncio
-from collections.abc import Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from itertools import islice
@@ -250,6 +250,47 @@ class IngestionService:
                 logger.info("ingestion_stopped", reason="document_deleted")
                 raise _ClaimLostError
 
+    async def _write(
+        self,
+        claim: _Claim,
+        write: Callable[[], Awaitable[None]],
+        undo: Callable[[], Awaitable[None]],
+    ) -> None:
+        """Every write to the storage or to ChromaDB goes through here.
+
+        Before: _check_may_write(). After: the same question again. A document can be
+        deleted while the write is on its way, and if we have lost our lock, its clean-up
+        can even be over. Then nobody else would ever remove what we have just written, so
+        we do it ourselves. This also runs after an error, a timeout or a cancellation:
+        the write may have arrived all the same.
+        """
+        await self._check_may_write(claim)
+        try:
+            await write()
+        except BaseException:
+            await asyncio.shield(self._undo_if_deleted(claim, undo))
+            raise
+        if await self._undo_if_deleted(claim, undo):
+            raise _ClaimLostError
+
+    async def _undo_if_deleted(self, claim: _Claim, undo: Callable[[], Awaitable[None]]) -> bool:
+        """True: the document is gone, and `undo` was tried. Never raises: what cannot be
+        undone here is found by the clean-up, which keeps looking."""
+        try:
+            async with self._session_factory() as session:
+                if await DocumentRepository(session).exists(claim.owner_id, claim.document_id):
+                    return False
+        except Exception as error:
+            # Not known. The next question to the database, before the next step, decides.
+            logger.error("ingestion_write_not_checked", error_type=type(error).__name__)
+            return False
+        logger.warning("ingestion_write_undone", reason="document_deleted")
+        try:
+            await undo()
+        except Exception as error:
+            logger.error("ingestion_write_not_undone", error_type=type(error).__name__)
+        return True
+
     async def _end(
         self, claim: _Claim, status: DocumentStatus, *, message: str | None, attempt_counts: bool
     ) -> bool:
@@ -323,8 +364,11 @@ class IngestionService:
         if not await self._storage.exists(key):  # an earlier attempt may have saved it
             thumbnail = path.with_name("thumbnail")
             await run_in_thread(thumbnail.write_bytes, image.thumbnail)
-            await self._check_may_write(claim)
-            await self._storage.save(key, thumbnail)
+            await self._write(
+                claim,
+                lambda: self._storage.save(key, thumbnail),
+                lambda: self._storage.delete(key),
+            )
         await self._check_claim(claim)  # a worker that was replaced must not spend money
         return await self._images.describe(claim.owner_id, claim.document_id, image)
 
@@ -373,19 +417,33 @@ class IngestionService:
             vectors = await self._embeddings.embed(
                 [tokens_of(chunk) for chunk in batch], user_id=claim.owner_id
             )
-            await self._check_may_write(claim)
-            await self._vectors.save(index, batch, vectors)
+            await self._save_vectors(claim, index, batch, vectors)
         # Copied last: if buying fails again and again, the copies do not pile up.
         for batch in _batches(to_copy):
             await self._check_claim(claim)
             wanted = {sources[chunk.text_hash] for chunk in batch}
             found = await self._vectors.load_vectors(claim.owner_id, claim.document_id, wanted)
-            await self._check_may_write(claim)
-            await self._vectors.save(
-                index, batch, [found[sources[chunk.text_hash]] for chunk in batch]
+            await self._save_vectors(
+                claim, index, batch, [found[sources[chunk.text_hash]] for chunk in batch]
             )
         logger.info("index_filled", bought=len(to_buy), copied=len(to_copy))
         return existing.index_ids
+
+    async def _save_vectors(
+        self,
+        claim: _Claim,
+        index: Index,
+        batch: Sequence[ChunkText],
+        vectors: Sequence[Sequence[float]],
+    ) -> None:
+        async def save() -> None:
+            await self._vectors.save(index, batch, vectors)
+
+        async def undo() -> None:
+            # Only what this attempt has written. Its index ID is its own.
+            await self._vectors.delete_indexes(claim.owner_id, claim.document_id, {index.id})
+
+        await self._write(claim, save, undo)
 
     async def _finish(
         self,

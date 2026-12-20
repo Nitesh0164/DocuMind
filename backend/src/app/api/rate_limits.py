@@ -39,6 +39,7 @@ def limits_of(settings: Settings) -> dict[str, Limit]:
         GOOGLE_NONCE.name: settings.rate_limit_google_nonce,
         CHAT.name: settings.rate_limit_chat,
         UPLOAD.name: settings.rate_limit_upload,
+        DOCUMENT_DELETE.name: settings.rate_limit_document_delete,
         GENERAL.name: settings.rate_limit_general,
     }
 
@@ -95,6 +96,8 @@ GOOGLE_NONCE = RateLimited("google_nonce", by="address", must_work=True)
 # These cost money or disk space.
 CHAT = RateLimited("chat", by="user", must_work=True)
 UPLOAD = RateLimited("upload", by="user", must_work=True)
+# It cannot be undone, and each one gives a worker something to do.
+DOCUMENT_DELETE = RateLimited("document_delete", by="user", must_work=True)
 # Everything else, which is only reading. This still works if Redis is down.
 GENERAL = RateLimited("general", by="user", must_work=False)
 # A new access token. The same counter and the same limit as GENERAL, but nobody is logged

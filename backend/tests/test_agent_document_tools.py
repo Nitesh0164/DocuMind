@@ -294,6 +294,56 @@ async def test_document_of_another_user_cannot_be_read_even_with_its_real_ids() 
     assert world.openai.requests == []
 
 
+async def test_document_that_was_deleted_since_the_run_began_is_not_read(
+    read_logs: ReadLogs,
+) -> None:
+    """ChromaDB still has its text for a while. PostgreSQL is asked first."""
+    world = World(answer())
+    world.texts.gone_after = 0
+    run = make_run(documents=[CONTRACT])
+
+    outcome = await world.run(run)
+
+    problem = "This document was deleted or changed, and cannot be summarized."
+    assert read(outcome) == {"error": problem}
+    assert (outcome.ok, outcome.sources) == (False, ())
+    assert world.vectors.reads == 0  # not even read
+    assert world.openai.requests == []
+    assert run.budget.model_calls == 0
+    assert world.texts.asked == [(USER_ID, CONTRACT.id, CONTRACT.index_id)]
+    assert any(line["event"] == "summary_refused" for line in read_logs())
+
+
+async def test_summary_of_a_document_that_is_deleted_meanwhile_is_not_shown() -> None:
+    """The model was already writing. Its summary is paid, but nobody gets to read it."""
+    world = World(answer())
+    world.texts.gone_after = 1
+    run = make_run(documents=[CONTRACT])
+
+    outcome = await world.run(run)
+
+    assert read(outcome) == {
+        "error": "This document was deleted or changed, and cannot be summarized."
+    }
+    assert ANSWER not in outcome.content
+    assert len(world.openai.requests) == 1
+    assert run.sources.all() == ()  # and it is no source of the answer
+    assert len(world.texts.asked) == 2
+
+
+async def test_saved_summary_of_a_deleted_document_is_not_given_again() -> None:
+    world = World(answer())
+    await world.run(make_run(documents=[CONTRACT]))
+    world.texts.gone_after = len(world.texts.asked)
+    later = make_run(documents=[CONTRACT])
+
+    outcome = await world.run(later)
+
+    assert outcome.ok is False
+    assert ANSWER not in outcome.content
+    assert len(world.openai.requests) == 1  # only the first one
+
+
 async def test_long_document_is_read_from_its_beginning_and_everybody_is_told() -> None:
     world = World(answer())
     long = document(2, "handbook.pdf")

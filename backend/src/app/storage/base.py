@@ -40,5 +40,10 @@ class Storage(Protocol):
     async def exists(self, key: str) -> bool: ...
 
     async def delete(self, key: str) -> None:
-        """Remove a file. It is fine if there is none."""
+        """Remove a file, and what an interrupted save() has left of it. It is fine if
+        there is nothing."""
+        ...
+
+    async def anything_left(self, key: str) -> bool:
+        """Is the file there, or something that an interrupted save() has left of it?"""
         ...

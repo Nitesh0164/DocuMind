@@ -9,7 +9,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
-from app.models import ContentType, DocumentStatus, UserRole
+from app.models import ContentType, DeletionStatus, DocumentStatus, UserRole
 from app.schemas.chat import ExactDecimal
 
 
@@ -98,3 +98,32 @@ class AdminDocumentListResponse(BaseModel):
     items: list[AdminDocumentResponse]
     next_cursor: str | None
     total: int
+
+
+class AdminCleanupCounts(BaseModel):
+    """Deleted documents, by what is known about their files and vectors."""
+
+    pending: int  # not removed yet. Also files of uploads that are running or have died
+    confirming: int  # removed, and waiting for the first later look
+    verified: int  # removed, and found empty at a later look. Still looked at sometimes
+    failed: int  # given up after too many attempts: somebody has to look at it
+
+
+class AdminCleanupResponse(BaseModel):
+    """Without the storage key and without anything that the user wrote."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    document_id: UUID
+    owner_id: UUID  # the account may be deleted by now, so there is no email here
+    status: DeletionStatus
+    attempts: int  # since the last progress
+    last_error: str | None  # a short code such as "vectors_unavailable"
+    created_at: datetime  # when the document was deleted
+    updated_at: datetime
+    next_attempt_at: datetime
+
+
+class AdminCleanupListResponse(BaseModel):
+    counts: AdminCleanupCounts
+    items: list[AdminCleanupResponse]  # not the verified ones. Failed first, then oldest

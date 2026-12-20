@@ -1,7 +1,14 @@
-import { useInfiniteQuery, type InfiniteData } from '@tanstack/react-query'
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type InfiniteData,
+} from '@tanstack/react-query'
 import { useMemo } from 'react'
-import { listDocuments } from '@/api/documents'
+import { deleteDocument, listDocuments } from '@/api/documents'
 import type { DocumentPage, UserDocument } from '@/api/types'
+import { DELETED_DOCUMENTS_KEY } from '@/lib/queryClient'
 
 export const DOCUMENTS_KEY = ['documents']
 /** What the cache holds: the pages that were loaded so far, the newest documents first. */
@@ -53,4 +60,48 @@ export function withNewDocument(all: DocumentPages, document: UserDocument): Doc
       total: page.total + 1,
     })),
   }
+}
+
+/** Takes a deleted document out of the pages that are loaded, and counts one less. */
+export function withoutDocument(all: DocumentPages, documentId: string): DocumentPages {
+  // The list may have been loaded again in the meantime, and then it is gone already.
+  if (!all.pages.some(({ items }) => items.some(({ id }) => id === documentId))) return all
+  return {
+    ...all,
+    pages: all.pages.map((page) => ({
+      ...page,
+      items: page.items.filter(({ id }) => id !== documentId),
+      total: Math.max(0, page.total - 1),
+    })),
+  }
+}
+
+/**
+ * Deletes one document on the server, and then everything this tab remembers of it.
+ *
+ * The list changes only after the server has said yes. Until then the document is still
+ * there, and showing it as gone would be a lie if the request fails.
+ */
+export function useDeleteDocument() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id }: UserDocument) => deleteDocument(id),
+    onSuccess: (_, { id }) => {
+      queryClient.setQueryData<DocumentPages>(
+        DOCUMENTS_KEY,
+        (all) => all && withoutDocument(all, id),
+      )
+      queryClient.setQueryData<string[]>(DELETED_DOCUMENTS_KEY, (ids = []) => [...ids, id])
+      // The picture and the video were loaded as files. They must leave the memory too.
+      queryClient.removeQueries({ queryKey: ['thumbnail', id] })
+      queryClient.removeQueries({ queryKey: ['video', id] })
+      // The server knows best, for example which document moves up from the next page.
+      void queryClient.invalidateQueries({ queryKey: DOCUMENTS_KEY })
+    },
+  })
+}
+
+/** The documents that were deleted in this tab since the login. */
+export function useDeletedDocuments(): string[] {
+  return useQuery<string[]>({ queryKey: DELETED_DOCUMENTS_KEY }).data ?? []
 }
