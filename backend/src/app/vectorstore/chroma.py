@@ -286,6 +286,23 @@ class ChromaStore:
             logger.warning("index_incomplete", expected=len(expected), found=len(actual))
         return actual == expected
 
+    async def count_document(self, owner_id: UUID, document_id: UUID) -> int:
+        """How many vectors a document has, of all its attempts."""
+        async with self._connected() as collection:
+            found = await collection.get(
+                where={"$and": _belongs_to(owner_id, document_id)}, include=[]
+            )
+        return len(found["ids"])
+
+    async def delete_document(self, owner_id: UUID, document_id: UUID) -> None:
+        """Delete every vector of a document, of all its attempts.
+
+        Only for a document that was deleted. It is fine if there are none. The filter is
+        the ID of the document: the same file, uploaded again, is another document.
+        """
+        async with self._connected() as collection:
+            await collection.delete(where={"$and": _belongs_to(owner_id, document_id)})
+
     async def delete_indexes(
         self, owner_id: UUID, document_id: UUID, index_ids: Collection[UUID]
     ) -> None:

@@ -1,6 +1,7 @@
 """Uploaded files and the pieces (chunks) they are split into.
 
-Deleting a row here does not delete its file or its ChromaDB vectors. Read
+Deleting a `documents` row does not delete its file or its ChromaDB vectors. Whoever
+deletes one must write a `document_deletions` row in the same transaction. Read
 docs/data-lifecycle.md before writing any code that deletes users or documents.
 """
 
@@ -16,6 +17,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -33,6 +35,12 @@ class DocumentStatus(StrEnum):
     PROCESSING = "processing"
     READY = "ready"
     FAILED = "failed"
+
+
+class DeletionStatus(StrEnum):
+    PENDING = "pending"  # the vectors and the files must still be removed
+    CONFIRMING = "confirming"  # removed once: a later look must still find nothing
+    FAILED = "failed"  # given up after too many attempts: a person must look at it
 
 
 class Document(IdMixin, TimestampMixin, Base):
@@ -130,3 +138,46 @@ class MediaText(IdMixin, CreatedAtMixin, Base):
     model: Mapped[str] = mapped_column(String(100))
     prompt: Mapped[str] = mapped_column(String(100))  # name and version: "describe_image@1"
     content: Mapped[str] = mapped_column(Text)
+
+
+class DocumentDeletion(IdMixin, TimestampMixin, Base):
+    """What is left of a deleted document outside PostgreSQL: its vectors and its files.
+
+    The row is written in the transaction that deletes the document, and it is removed only
+    after ChromaDB and the storage were found empty. In between, a worker cleans up, as
+    often as it takes. See app/services/document_cleanup.py.
+
+    There are no foreign keys on purpose: this row must outlive its document, and later
+    its owner.
+    """
+
+    __tablename__ = "document_deletions"
+    __table_args__ = (
+        UniqueConstraint("document_id"),
+        # The clean-up deletes the file under this key. The key of a document holds the ID
+        # of the document, and a file that is uploaded again gets a new ID. So this rule
+        # makes sure that a clean-up can never name the file of another document.
+        CheckConstraint(
+            "storage_key = owner_id::text || '/' || document_id::text",
+            name="storage_key_of_document",
+        ),
+        CheckConstraint("attempts >= 0", name="attempts_not_negative"),
+        # Serves "what is due now".
+        Index(None, "next_attempt_at"),
+    )
+
+    document_id: Mapped[UUID]
+    owner_id: Mapped[UUID]
+    storage_key: Mapped[str] = mapped_column(String(255))
+    status: Mapped[DeletionStatus] = mapped_column(
+        enum_type(DeletionStatus, "status"),
+        default=DeletionStatus.PENDING,
+        server_default=DeletionStatus.PENDING.value,
+    )
+    # How often a worker has started on this since the last progress.
+    attempts: Mapped[int] = mapped_column(default=0, server_default="0")
+    # Why the last attempt did not finish: a short code, never a text of a document.
+    last_error: Mapped[str | None] = mapped_column(String(50))
+    # No worker starts before this moment. A worker that starts moves it into the future,
+    # so that no second one starts at the same time.
+    next_attempt_at: Mapped[datetime] = mapped_column(server_default=func.now())

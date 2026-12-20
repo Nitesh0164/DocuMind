@@ -43,6 +43,12 @@ class DocumentRepository:
             select(Document).where(Document.owner_id == owner_id, Document.id == document_id)
         )
 
+    async def exists(self, owner_id: UUID, document_id: UUID) -> bool:
+        found = await self._session.scalar(
+            select(Document.id).where(Document.owner_id == owner_id, Document.id == document_id)
+        )
+        return found is not None
+
     async def get_by_hash(self, owner_id: UUID, file_hash: str) -> Document | None:
         return await self._session.scalar(
             select(Document).where(Document.owner_id == owner_id, Document.file_hash == file_hash)

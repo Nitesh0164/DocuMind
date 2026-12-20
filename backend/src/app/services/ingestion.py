@@ -15,6 +15,11 @@ A worker can crash or be stopped at any moment, and two can get the same documen
 7. Delete the indexes of earlier attempts.
 
 Until step 6 nobody can see the result, and after it nothing can change it.
+
+A document can be deleted while it is processed. Its row is gone then, so step 6 fails and
+every check of the claim before it does. The whole attempt also runs under the lock of the
+document (document_lock.py): the clean-up after a deletion waits for that lock, and so it
+knows that no attempt is still writing.
 """
 
 import asyncio
@@ -41,6 +46,7 @@ from app.models import Chunk, ContentType, Document, DocumentStatus
 from app.repositories.chunk import ChunkRepository
 from app.repositories.document import DocumentRepository
 from app.services.cost_guard import DailyLimitError, TooExpensiveError
+from app.services.document_lock import DocumentLocks, HeldLock
 from app.services.embeddings import EmbeddingService
 from app.services.image_description import ImageDescriber
 from app.services.job_queue import JobQueue
@@ -88,6 +94,7 @@ class _Claim:
     owner_id: UUID
     document_id: UUID
     attempt: int
+    lock: HeldLock | None = None  # the lock of the document, which this attempt holds
 
 
 def _batches(items: Sequence[T]) -> Iterator[list[T]]:
@@ -106,8 +113,14 @@ class IngestionService:
         limits: PdfLimits,
         images: ImageDescriber | None = None,
         videos: VideoDescriber | None = None,
+        *,
+        locks: DocumentLocks | None = None,
     ) -> None:
-        """Without the last two, only PDFs can be processed. The evals need no more."""
+        """Without `images` and `videos`, only PDFs can be processed. The evals need no more.
+
+        Without `locks`, nothing tells a clean-up that an attempt is running. Only for places
+        where no document is ever deleted, like the evals. The worker always has them.
+        """
         self._session_factory = session_factory
         self._storage = storage
         self._embeddings = embeddings
@@ -115,6 +128,7 @@ class IngestionService:
         self._limits = limits
         self._images = images
         self._videos = videos
+        self._locks = locks
 
     async def requeue_waiting(self, queue: JobQueue) -> None:
         """Queue all that wait or were abandoned. Those already queued stay as they are."""
@@ -125,7 +139,20 @@ class IngestionService:
 
     async def ingest(self, owner_id: UUID, document_id: UUID) -> None:
         """Process a document if it needs it. Raises RetryLaterError if it should run again."""
-        claimed = await self._claim(owner_id, document_id)
+        if self._locks is None:
+            await self._ingest(owner_id, document_id, None)
+            return
+        # Taken before the row is read, and kept until the last write of this attempt.
+        async with self._locks.hold(document_id) as lock:
+            if lock is None:
+                # Another attempt is running, or the document was deleted and is being
+                # cleaned up. If it still waits afterwards, it is queued again in a minute.
+                logger.info("ingestion_skipped", reason="document_busy")
+                return
+            await self._ingest(owner_id, document_id, lock)
+
+    async def _ingest(self, owner_id: UUID, document_id: UUID, lock: HeldLock | None) -> None:
+        claimed = await self._claim(owner_id, document_id, lock)
         if claimed is None:
             return
         document, claim = claimed
@@ -163,7 +190,9 @@ class IngestionService:
 
     # --- The claim ---
 
-    async def _claim(self, owner_id: UUID, document_id: UUID) -> tuple[Document, _Claim] | None:
+    async def _claim(
+        self, owner_id: UUID, document_id: UUID, lock: HeldLock | None
+    ) -> tuple[Document, _Claim] | None:
         async with self._session_factory() as session:
             repository = DocumentRepository(session)
             row = await repository.lock(owner_id, document_id)
@@ -174,7 +203,7 @@ class IngestionService:
             if document.status in (DocumentStatus.READY, DocumentStatus.FAILED) or is_busy:
                 logger.info("ingestion_skipped", status=document.status)
                 return None
-            claim = _Claim(uuid4(), owner_id, document_id, document.attempts + 1)
+            claim = _Claim(uuid4(), owner_id, document_id, document.attempts + 1, lock)
             await repository.claim(owner_id, document_id, claim.id, CLAIM_DURATION)
             if claim.attempt > MAX_ATTEMPTS:
                 # The worker crashed each time, so no attempt could report its failure.
@@ -194,10 +223,31 @@ class IngestionService:
         return document, claim
 
     async def _check_claim(self, claim: _Claim) -> None:
+        """Call this before anything is bought."""
+        if claim.lock is not None and not await claim.lock.still_held():
+            raise _ClaimLostError
         async with self._session_factory() as session:
             if not await DocumentRepository(session).is_claimed(
                 claim.owner_id, claim.document_id, claim.id
             ):
+                raise _ClaimLostError
+
+    async def _check_may_write(self, claim: _Claim) -> None:
+        """Call this right before every write to the storage or to ChromaDB.
+
+        A deleted document has no row any more, and its clean-up may be over already. A
+        file or a vector that is written now would stay forever. So: no row, no write. The
+        claim is not asked on purpose: vectors that are paid are still saved for the next
+        attempt, as long as the document exists.
+
+        The lock must still be ours as well. If its connection broke, a clean-up could run
+        next to us without either of us knowing.
+        """
+        if claim.lock is not None and not await claim.lock.still_held():
+            raise _ClaimLostError
+        async with self._session_factory() as session:
+            if not await DocumentRepository(session).exists(claim.owner_id, claim.document_id):
+                logger.info("ingestion_stopped", reason="document_deleted")
                 raise _ClaimLostError
 
     async def _end(
@@ -273,6 +323,7 @@ class IngestionService:
         if not await self._storage.exists(key):  # an earlier attempt may have saved it
             thumbnail = path.with_name("thumbnail")
             await run_in_thread(thumbnail.write_bytes, image.thumbnail)
+            await self._check_may_write(claim)
             await self._storage.save(key, thumbnail)
         await self._check_claim(claim)  # a worker that was replaced must not spend money
         return await self._images.describe(claim.owner_id, claim.document_id, image)
@@ -322,12 +373,14 @@ class IngestionService:
             vectors = await self._embeddings.embed(
                 [tokens_of(chunk) for chunk in batch], user_id=claim.owner_id
             )
+            await self._check_may_write(claim)
             await self._vectors.save(index, batch, vectors)
         # Copied last: if buying fails again and again, the copies do not pile up.
         for batch in _batches(to_copy):
             await self._check_claim(claim)
             wanted = {sources[chunk.text_hash] for chunk in batch}
             found = await self._vectors.load_vectors(claim.owner_id, claim.document_id, wanted)
+            await self._check_may_write(claim)
             await self._vectors.save(
                 index, batch, [found[sources[chunk.text_hash]] for chunk in batch]
             )

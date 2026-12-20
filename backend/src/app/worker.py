@@ -19,10 +19,12 @@ from app.llm.openai_provider import OpenAIProvider, create_openai_client
 from app.llm.openai_transcription import OpenAITranscription
 from app.llm.tracing import LLMTracer, create_langfuse_client
 from app.services.cost_guard import CostGuard
+from app.services.document_cleanup import ATTEMPT_DURATION, DocumentCleanupService
+from app.services.document_lock import DocumentLocks
 from app.services.embeddings import EmbeddingService
 from app.services.image_description import ImageDescriber
 from app.services.ingestion import JOB_DURATION, IngestionService, RetryLaterError
-from app.services.job_queue import INGEST_JOB, JobQueue
+from app.services.job_queue import CLEAN_JOB, INGEST_JOB, JobQueue
 from app.services.llm import LLMService
 from app.services.media_texts import MediaTexts
 from app.services.transcription import TranscriptionService
@@ -67,6 +69,24 @@ async def requeue_waiting(ctx: Context) -> None:
     await ingestion.requeue_waiting(JobQueue(ctx["redis"]))
 
 
+async def clean_deleted_document(
+    ctx: Context, document_id: str, request_id: str | None = None
+) -> None:
+    """Remove the vectors and files of a deleted document. `request_id` is the one of the
+    request that deleted it, for the logs."""
+    bind_contextvars(document_id=document_id)
+    if request_id:
+        bind_contextvars(request_id=request_id)
+    cleanup: DocumentCleanupService = ctx["cleanup"]
+    await cleanup.clean(UUID(document_id))
+
+
+async def queue_cleanups(ctx: Context) -> None:
+    """Find deleted documents whose clean-up is due: new, lost, or to be tried again."""
+    cleanup: DocumentCleanupService = ctx["cleanup"]
+    await cleanup.queue_due(JobQueue(ctx["redis"]))
+
+
 async def start(ctx: Context) -> None:
     """Runs once, before the first job. Nothing connects yet."""
     settings = get_settings()
@@ -80,17 +100,23 @@ async def start(ctx: Context) -> None:
     llm = LLMService(OpenAIProvider(ctx["openai"], settings.openai_model), ctx["tracer"], guard)
     texts = MediaTexts(sessions)
     speech = TranscriptionService(OpenAITranscription(ctx["openai"]), ctx["tracer"], guard)
+    storage = LocalStorage(settings.upload_dir)
+    vectors = ChromaStore(settings.chroma_url, collection_name(EMBEDDING_MODEL))
+    # One for both: the clean-up must see the lock that the processing holds.
+    locks = DocumentLocks(ctx["engine"])
     ctx["ingestion"] = IngestionService(
         sessions,
-        LocalStorage(settings.upload_dir),
+        storage,
         EmbeddingService(OpenAIEmbeddings(ctx["openai"]), ctx["tracer"], guard),
-        ChromaStore(settings.chroma_url, collection_name(EMBEDDING_MODEL)),
+        vectors,
         PdfLimits(max_pages=settings.max_pdf_pages),
         ImageDescriber(texts, llm),
         VideoDescriber(
             texts, llm, speech, guard, VideoLimits(max_seconds=settings.max_video_seconds)
         ),
+        locks=locks,
     )
+    ctx["cleanup"] = DocumentCleanupService(sessions, storage, vectors, locks)
 
 
 async def stop(ctx: Context) -> None:
@@ -121,9 +147,19 @@ class WorkerSettings:
             # PostgreSQL counts the real attempts. Restarts of the worker count only here.
             max_tries=10,
         ),
+        func(
+            clean_deleted_document,
+            name=CLEAN_JOB,
+            # The attempt ends itself first. PostgreSQL counts the attempts and decides
+            # when the next one starts, so arq does not try again by itself.
+            timeout=ATTEMPT_DURATION.total_seconds() + 15,
+            max_tries=1,
+        ),
     ]
     cron_jobs: ClassVar[list[CronJob]] = [
-        cron(requeue_waiting, second=0, run_at_startup=True, timeout=30)
+        cron(requeue_waiting, second=0, run_at_startup=True, timeout=30),
+        # Half a minute apart from the other one.
+        cron(queue_cleanups, second=30, run_at_startup=True, timeout=30),
     ]
     on_startup = start
     on_shutdown = stop

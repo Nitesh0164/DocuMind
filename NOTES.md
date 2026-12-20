@@ -6587,3 +6587,149 @@ The manual test is in `docs/google-sign-in.md`, section "Check it by hand".
 - **`.env.example` named a file that does not exist.** It said "described in README.md".
 - **Not checked yet:** a login with a real Google account, with the real script of Google.
   The worker still runs the image from before G2.
+
+## 2026-12-20 — Phase 10.0a: Clean-up after deleted documents (table, lock, worker job)
+
+**Built:** The part of "delete a document" that runs after the row is gone. A new table
+remembers which vectors and files still have to be removed. A worker job removes them, checks
+that they are gone, and looks a second time a minute later. A lock tells the clean-up that
+no worker is still processing that document. Nobody can delete a document yet: the route
+comes in 10.0b. The migration is applied to the development database (backup taken first;
+all old tables have the same row counts and checksums as before).
+
+**Files:**
+- `backend/migrations/versions/20261220_1800_create_document_deletions.py` (new) — the table
+- `backend/src/app/models/document.py` — `DocumentDeletion`, `DeletionStatus`
+- `backend/src/app/repositories/document_deletion.py` (new) — `add`, `take`, `list_due`,
+  `confirm_later`, `postpone`, `give_back`, `give_up_exhausted`, `remove`
+- `backend/src/app/repositories/document.py` — `exists`
+- `backend/src/app/services/document_lock.py` (new) — `DocumentLocks`, `HeldLock`, `lock_key`
+- `backend/src/app/services/document_cleanup.py` (new) — `DocumentCleanupService`
+- `backend/src/app/services/ingestion.py` — holds the lock, and asks before every write
+- `backend/src/app/services/job_queue.py` — `clean()`, `CLEAN_JOB`
+- `backend/src/app/vectorstore/chroma.py` — `delete_document`, `count_document`
+- `backend/src/app/worker.py` — job `clean_deleted_document`, cron `queue_cleanups`
+- `docs/data-lifecycle.md` — the new rules, "removed from the app" against "physically removed"
+- Tests: `tests/integration/test_document_cleanup.py` (new), `tests/integration/test_document_lock.py`
+  (new), and additions in `test_migrations.py`, `test_worker.py`, `test_job_queue.py`,
+  `test_models_metadata.py`, `ingestion_world.py`, `integration/conftest.py`
+
+**How it works:**
+1. When a document is deleted (10.0b), one transaction deletes its row and writes a row
+   into `document_deletions`: owner, document ID, storage key. From that moment the app
+   cannot reach the document. The vectors and the files are still there.
+2. A worker job makes an *attempt*. First it takes the row with one `UPDATE ... WHERE it is
+   due ... RETURNING`. That counts the attempt and moves `next_attempt_at` three minutes
+   into the future, so no second worker starts on it.
+3. It takes the lock of the document. If a worker is still processing that document, the
+   lock is taken, and the attempt ends with `document_busy`. It is tried again later.
+4. First visit (`pending`): delete the vectors (filter: `owner_id` and `doc_id`), the file
+   and the thumbnail. Check that all three are gone. The row becomes `confirming`.
+5. Second visit, a minute later (`confirming`): look again. If something is there, remove
+   it and come back. If nothing is there, delete the row, still under the lock. Done.
+6. A problem (ChromaDB down, disk error, too slow) is saved as a short code. The next
+   attempt waits 1, 2, 4, 8, 16, 32, then 60 minutes. After 10 attempts the row becomes
+   `failed`, stays, and an error is logged. A person has to look.
+7. Every minute a cron job queues all rows that are due. So a lost job, a crashed worker
+   or a restart only costs time.
+
+Two moments, not one: the document is *removed from the app* at once (step 1). It is
+*physically removed* later (steps 4 and 5), normally within seconds, but minutes or more
+if the worker is busy or ChromaDB is down. In between nothing in the app can reach the
+vectors or the file, because search and downloads start from the row in PostgreSQL.
+
+Why a running ingestion cannot write after the clean-up:
+- It takes the lock *before* it reads the row, and keeps it to the end. So the clean-up
+  and an ingestion of the same document never run at the same time.
+- An ingestion that starts after the deletion finds no row and does nothing.
+- Right before each write (thumbnail, vectors) it asks: does the row still exist, and do
+  I still have the lock? If not, it stops. A connection that broke loses the lock without
+  telling anybody, so it must ask PostgreSQL (`pg_locks`).
+- The second visit comes later than any single write to ChromaDB can take (30 seconds).
+
+Known limits: a worker that is killed in the middle of copying a file can leave a part
+file with a random name, which no clean-up knows. Vectors are only looked for in the
+collection of the current embedding model. A `failed` row is only visible in the log and
+in the table for now (`docs/data-lifecycle.md` has the two SQL statements).
+
+**Key concepts:**
+- **Transactional outbox:** when a change in the database must cause work somewhere else,
+  write a row about that work in the same transaction. Either both exist or neither. A
+  worker reads the rows and does the work. Nothing is lost if the queue or a server fails.
+- **Advisory lock:** a lock in PostgreSQL on a number that the programs agree on, not on a
+  row. `pg_try_advisory_lock` never waits. It belongs to one connection, and PostgreSQL
+  frees it when that connection ends, so a crashed worker cannot keep it.
+- **Lease:** "this is mine until 12:03". If the holder crashes, nobody has to free
+  anything: after that time, others may take it. Here it is `next_attempt_at`.
+- **Idempotent:** doing a step twice has the same result as doing it once. "Delete if it
+  is there" is idempotent. That makes "try again" always safe.
+- **Exponential backoff:** wait twice as long after each failure, up to a limit. A service
+  that is down is not asked 60 times a minute.
+- **At-least-once:** a job can run more than once (crash after the work, before it is
+  recorded), but never zero times. It is only safe together with idempotent steps.
+- **Fencing by a check before the write:** a worker that was told to stop may not know it.
+  So it must ask the source of truth right before it changes something.
+
+**Decisions:**
+- *The lock is the proof that no ingestion runs.* Rejected: wait until `claimed_until`
+  has passed. That is a guess from a clock: it says when a worker should have stopped, not
+  that it has.
+- *Two visits before the row is removed.* Rejected: remove it after the first check. A
+  request that ChromaDB has already received, or a file copy in a thread, can still land
+  a moment after the processing itself has ended.
+- *The write check asks for the row, not for the claim.* Rejected: stop if the claim is
+  lost. If another worker takes over a document that still exists, vectors that are paid
+  should still be saved, so that the next attempt does not buy them again.
+- *The database refuses a storage key that does not hold the document ID* (check
+  constraint). Rejected: trust the code. A wrong key would delete another user's file.
+- *No foreign keys in `document_deletions`.* Rejected: `ON DELETE CASCADE` to `users`.
+  Deleting a user would then delete the only record of files that still exist.
+- *`failed` after 10 attempts, and no automatic retry after that.* Rejected: retry for
+  ever. A problem that nobody looks at would never be seen.
+- *The attempt is counted when it starts.* Rejected: count when it fails. A row that
+  crashes every worker would never be counted.
+
+**Commands:**
+```bash
+cd backend
+uv run pytest tests/test_worker.py tests/test_job_queue.py tests/test_models_metadata.py
+uv run pytest -m integration tests/integration/test_document_cleanup.py \
+    tests/integration/test_document_lock.py tests/integration/test_migrations.py
+uv run alembic upgrade head        # adds the table (back up the database first)
+```
+Mutation check: 20 single lines of the new code were broken, one at a time (no lock, no
+check before a write, no owner filter, no limit of attempts...). A test failed each time.
+Rows that have failed, and how to start them again: `docs/data-lifecycle.md`.
+
+**Interview Q&A:**
+1. *A document is deleted while a worker processes it. How do you make sure that nothing
+   is left behind?* The delete removes the row and records the clean-up in one
+   transaction. The worker holds a lock for its whole run and asks for the row before each
+   write, so it stops. The clean-up needs the same lock, so it cannot run next to the
+   worker. Then it deletes, and a minute later it checks again before it forgets the job.
+2. *Why not delete the vectors and the file inside the request?* Three systems cannot be
+   changed in one transaction. If ChromaDB is down, the request would fail, or the row
+   would be gone and the rest forgotten. With a row that records the work, the request is
+   fast and the work is repeated until it is done.
+3. *Could an old clean-up delete a file that the user has uploaded again?* No. The
+   clean-up only knows the ID of the deleted document. The new upload has a new ID, so
+   another storage key and other vectors. The database also refuses a clean-up row whose
+   key does not contain its own document ID.
+
+**Gotchas:**
+- **A pooled connection keeps its session lock.** An advisory lock belongs to the
+  connection, and a pool gives that connection to the next caller. So the lock is released
+  before the connection goes back, and if that fails, the connection is closed for good.
+- **`pg_locks` shows all databases of the server.** A test that ended the holder of "any
+  advisory lock" would also have hit the worker of the development stack. The tests filter
+  by the current database.
+- **Paid vectors would have been thrown away.** My first write check asked for the claim.
+  A takeover by another worker then lost a batch that was already paid. The check now asks
+  only if the document exists (and for the lock).
+- **`int ** int` is `Any` for mypy** (the result could be a float for a negative
+  exponent). `1 << (n - 1)` has a clear type.
+- **A lock that is asked for only before a purchase is asked too early.** The mutation
+  check showed that no test noticed when the write check ignored the lock. A test now
+  ends the connection of the lock while OpenAI is answering: nothing may be written then.
+- **The test machine was slow** (about 1 GB of free memory): 4 to 8 seconds per
+  integration test. A first run seemed to hang, but it was only slow.

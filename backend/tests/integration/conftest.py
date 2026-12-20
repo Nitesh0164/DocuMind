@@ -29,7 +29,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.pool import NullPool
 
 from app.core.database import create_session_factory
-from app.models import UsageLog, User
+from app.models import DocumentDeletion, UsageLog, User
 
 Sessions = async_sessionmaker[AsyncSession]
 
@@ -150,6 +150,7 @@ async def engine(test_database_url: URL) -> AsyncIterator[AsyncEngine]:
     async with engine.begin() as connection:
         await connection.execute(delete(UsageLog))
         await connection.execute(delete(User))
+        await connection.execute(delete(DocumentDeletion))  # points to nothing, so it stays
     await engine.dispose()
 
 

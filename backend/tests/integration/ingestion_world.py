@@ -16,6 +16,7 @@ from app.ingestion.pdf import PdfChunk
 from app.llm.tracing import LLMTracer
 from app.models import Chunk, ContentType, Document, DocumentStatus, UsageLog, User, UserRole
 from app.services.cost_guard import CostGuard
+from app.services.document_lock import DocumentLocks
 from app.services.embeddings import EmbeddingService
 from app.services.image_description import ImageDescriber
 from app.services.ingestion import IngestionService
@@ -57,6 +58,13 @@ class World:
     chroma_url: HttpUrl = CHROMA_URL
     vision: FakeOpenAI = field(default_factory=FakeOpenAI)  # describes images and videos
     speech: FakeSpeech = field(default_factory=FakeSpeech)
+    # True: like the real worker, which holds the lock of a document while it processes it.
+    # False: like a worker that has lost that lock without noticing. Then a second worker
+    # can run next to it, and only the claim protects the document.
+    with_locks: bool = False
+
+    def locks(self) -> DocumentLocks:
+        return DocumentLocks(self.sessions.kw["bind"])
 
     def store(self) -> ChromaStore:
         return ChromaStore(self.chroma_url, self.collection.name)
@@ -76,6 +84,7 @@ class World:
             PdfLimits(max_pages=20),
             ImageDescriber(texts, llm),
             VideoDescriber(texts, llm, speech, guard, VideoLimits(max_seconds=180)),
+            locks=self.locks() if self.with_locks else None,
         )
 
     async def run(self, document: Document, store: ChromaStore | None = None) -> None:

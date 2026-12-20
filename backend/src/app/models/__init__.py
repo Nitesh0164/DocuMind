@@ -8,7 +8,9 @@ from app.models.chat import ChatSession, Message, MessageRole
 from app.models.document import (
     Chunk,
     ContentType,
+    DeletionStatus,
     Document,
+    DocumentDeletion,
     DocumentStatus,
     MediaText,
 )
@@ -20,7 +22,9 @@ __all__ = [
     "ChatSession",
     "Chunk",
     "ContentType",
+    "DeletionStatus",
     "Document",
+    "DocumentDeletion",
     "DocumentStatus",
     "MediaText",
     "Message",
