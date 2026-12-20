@@ -1,0 +1,9 @@
+# Only for Dockerfile.prod. Allow-list: ignore everything, then name what the image needs.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src
+!alembic.ini
+!migrations
+**/__pycache__

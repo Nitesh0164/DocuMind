@@ -8,7 +8,8 @@ import pytest
 from dotenv import dotenv_values
 from pydantic import ValidationError
 
-from app.core.config import Settings, get_settings
+from app.core import config
+from app.core.config import Settings, get_settings, secrets_dir
 
 ENV_EXAMPLE = Path(__file__).resolve().parents[2] / ".env.example"
 
@@ -425,3 +426,100 @@ def test_address_that_google_publishes_is_accepted(
     settings = Settings(_env_file=None)
 
     assert str(settings.google_certs_url) == "https://www.googleapis.com/oauth2/v3/certs"
+
+
+# --- Secrets as files (production) ---
+
+SECRET_NAMES = ["JWT_SECRET", "OPENAI_API_KEY", "DATABASE_URL", "REDIS_URL"]
+
+
+def write_secrets(folder: Path, **values: str) -> Path:
+    for name, value in values.items():
+        (folder / name).write_text(value + "\n", encoding="utf-8")  # editors add a line break
+    return folder
+
+
+def test_secrets_are_read_from_files_named_like_the_variables(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for name in SECRET_NAMES:
+        monkeypatch.delenv(name)
+    write_secrets(
+        tmp_path,
+        jwt_secret="j" * 40,
+        openai_api_key="sk-from-a-file",
+        database_url="postgresql+asyncpg://u:from-a-file@db.test:5432/name",
+        redis_url="redis://:from-a-file@redis.test:6379/0",
+        postgres_password="not a setting of the app",  # noqa: S106 - for PostgreSQL: ignored
+    )
+
+    settings = Settings(_env_file=None, _secrets_dir=tmp_path)
+
+    assert settings.jwt_secret.get_secret_value() == "j" * 40  # without the line break
+    assert settings.openai_api_key.get_secret_value() == "sk-from-a-file"
+    assert settings.database_url.password == "from-a-file"  # noqa: S105
+    assert settings.redis_url.password == "from-a-file"  # noqa: S105
+
+
+def test_variable_wins_over_a_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("JWT_SECRET", "e" * 40)
+    write_secrets(tmp_path, jwt_secret="f" * 40)
+
+    settings = Settings(_env_file=None, _secrets_dir=tmp_path)
+
+    assert settings.jwt_secret.get_secret_value() == "e" * 40
+
+
+@pytest.mark.parametrize("name", SECRET_NAMES)
+def test_secret_that_is_in_no_file_and_no_variable_stops_the_app(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    monkeypatch.delenv(name)
+
+    with pytest.raises(ValidationError, match=name.lower()):
+        Settings(_env_file=None, _secrets_dir=tmp_path)
+
+
+def test_example_values_are_refused_in_files_too(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("JWT_SECRET")
+    write_secrets(tmp_path, jwt_secret="change-me-to-a-long-random-string")  # noqa: S106
+
+    with pytest.raises(ValidationError, match="example value") as error:
+        Settings(_env_file=None, _secrets_dir=tmp_path)
+    assert "change-me" not in str(error.value)  # an error never repeats a secret
+
+
+def test_secrets_folder_is_only_used_if_it_is_named(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("SECRETS_DIR", raising=False)
+    assert secrets_dir() is None  # development: nothing changes
+
+    monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
+    assert secrets_dir() == tmp_path
+
+    monkeypatch.setenv("SECRETS_DIR", str(tmp_path / "missing"))
+    with pytest.raises(ValueError, match="SECRETS_DIR is not a folder"):
+        secrets_dir()
+
+
+def test_get_settings_hands_the_named_folder_to_the_settings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    seen: dict[str, object] = {}
+
+    class Recorder:
+        def __init__(self, **given: object) -> None:
+            seen.update(given)
+
+    monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "Settings", Recorder)
+    get_settings.cache_clear()
+    try:
+        get_settings()
+    finally:
+        get_settings.cache_clear()
+
+    assert seen == {"_secrets_dir": tmp_path}

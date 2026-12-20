@@ -46,8 +46,10 @@ def limits_of(settings: Settings) -> dict[str, Limit]:
 
 def address_of(request: Request) -> str:
     """Where the connection comes from. Headers such as X-Forwarded-For are not read here:
-    any client can write them. Behind a proxy, the server program must be told which proxy
-    to trust (Phase 10). Until then, all users behind one proxy share one address."""
+    any client can write them. Behind a proxy, the server program is told which one
+    address to trust (FORWARDED_ALLOW_IPS of Uvicorn, set in docker-compose.prod.yml), and
+    it then puts the address that this proxy has seen into `request.client`. Without that
+    setting, all users behind one proxy share one address."""
     return f"ip:{request.client.host}" if request.client else "ip:unknown"
 
 

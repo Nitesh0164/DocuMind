@@ -3,13 +3,22 @@
 
 .DEFAULT_GOAL := help
 .PHONY: help install hooks dev dev-backend dev-frontend test test-integration test-all \
-	coverage-services lint migrate migration infra up watch down
+	coverage-services lint migrate migration infra up watch down \
+	prod-secrets prod-build prod-up prod-down prod-ps prod-logs prod-backup prod-restore \
+	prod-proxy-check
 
 UV := uv --directory backend run
 # Every file in app/services must be tested at least this much, in percent. The total of
 # all files has its own limit: fail_under in backend/pyproject.toml.
 SERVICES_MIN_COVERAGE := 80
 NPM := npm --prefix frontend
+# Production. Always with --env-file: without it, Compose would read the .env of
+# development. docs/deployment.md explains every target.
+PROD_ENV_FILE ?= .env.prod
+# The backup scripts read it from their environment.
+export PROD_ENV_FILE
+PROD := docker compose --env-file $(PROD_ENV_FILE) -f docker-compose.prod.yml
+PROXY_CHECK := docker compose -f deploy/proxy-check/docker-compose.yml
 
 help:
 	@echo make install  - install backend and frontend dependencies
@@ -26,6 +35,15 @@ help:
 	@echo make up       - build and start the full Docker stack
 	@echo make watch    - start the full stack and copy code changes into it
 	@echo make down     - stop the Docker stack and keep its data
+	@echo make prod-secrets - production: create the secret files in ./secrets, once
+	@echo make prod-build   - production: build the three images
+	@echo make prod-up      - production: start the stack from .env.prod and ./secrets
+	@echo make prod-down    - production: stop the stack and keep its data
+	@echo make prod-ps      - production: show the containers and their health
+	@echo make prod-logs    - production: follow the logs
+	@echo make prod-backup  - production: save database, vectors and files together
+	@echo make prod-restore from=backups/NAME - production: replace all data by a backup
+	@echo make prod-proxy-check - check the production nginx with a stand-in API, no cost
 
 install:
 	uv --directory backend sync
@@ -91,3 +109,41 @@ watch:
 
 down:
 	docker compose down
+
+# --- Production (docker-compose.prod.yml). Nothing here touches the development stack. ---
+
+# Never changes a file that exists.
+prod-secrets:
+	$(UV) python tools/make_secrets.py ../secrets
+
+prod-build:
+	$(PROD) build
+
+# No --build: production runs the images that prod-build made, nothing newer by accident.
+prod-up:
+	$(PROD) up --detach --wait --no-build
+
+# Keeps the volumes. Never add --volumes here: that deletes the data.
+prod-down:
+	$(PROD) down
+
+prod-ps:
+	$(PROD) ps
+
+prod-logs:
+	$(PROD) logs --follow --tail 100
+
+# The app is down while the backup runs. Needs a shell (on Windows: Git Bash).
+prod-backup:
+	sh deploy/backup.sh backups
+
+# The script refuses to run without this word. Naming the backup with from= is the "yes".
+prod-restore: export RESTORE_CONFIRM := replace-everything
+prod-restore:
+	sh deploy/restore.sh "$(from)"
+
+# Needs prod-build first. Starts nginx with a stand-in for the API, asks it, removes it.
+prod-proxy-check:
+	$(PROXY_CHECK) up --detach --wait
+	$(UV) python tools/proxy_check.py check
+	$(PROXY_CHECK) down

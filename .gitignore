@@ -2,6 +2,10 @@
 __pycache__/
 *.pyc
 .env
+# Production: settings and one file per secret. Never commit them.
+.env.prod
+secrets/
+backups/
 chroma_db/
 uploads/
 *.db

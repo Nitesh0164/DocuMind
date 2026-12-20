@@ -1,0 +1,65 @@
+# Checks the production nginx without the real API: `make prod-proxy-check`.
+# A stand-in for the API (backend/tools/proxy_check.py) and nginx twice. Nothing here
+# keeps data, costs money or needs a secret.
+name: documind-proxycheck
+
+x-nginx: &nginx
+  image: documind-frontend:${IMAGE_TAG:-prod}
+  user: "101:101"
+  read_only: true
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp:mode=1777
+    - /etc/nginx/conf.d:uid=101,gid=101,mode=0755
+  depends_on:
+    mock-api:
+      condition: service_healthy
+  # So that `up --wait` returns only when nginx answers.
+  healthcheck:
+    test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+    interval: 2s
+    timeout: 5s
+    retries: 15
+
+services:
+  mock-api:
+    image: python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
+    user: "65534:65534"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    command: ["python", "/proxy_check.py", "serve", "--port", "8000"]
+    volumes:
+      - ../../backend/tools/proxy_check.py:/proxy_check.py:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request as u; u.urlopen("http://127.0.0.1:8000/api/v1/health", timeout=4)
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  # As in docker-compose.prod.yml on one machine: nobody in front of nginx is trusted.
+  # HSTS is switched on, to show that it is still not sent over plain HTTP.
+  frontend:
+    <<: *nginx
+    environment:
+      API_UPSTREAM: mock-api:8000
+      HSTS_ENABLED: "true"
+      TRUSTED_PROXIES: ""
+    ports:
+      - "127.0.0.1:8090:8080"
+
+  # As behind a load balancer: connections from private addresses count as the trusted
+  # proxy. The check itself comes from such an address, so it plays the load balancer.
+  frontend-behind-proxy:
+    <<: *nginx
+    environment:
+      API_UPSTREAM: mock-api:8000
+      HSTS_ENABLED: "true"
+      TRUSTED_PROXIES: "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"
+    ports:
+      - "127.0.0.1:8091:8080"

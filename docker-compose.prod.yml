@@ -1,0 +1,349 @@
+# Production stack. Not for development: that is docker-compose.yml, which this file never
+# touches. It has its own name, so its containers, networks and volumes are separate.
+#
+# Start it only with the make targets (make prod-up): they pass --env-file .env.prod.
+# Without that flag, Compose would read the .env of development instead.
+#
+#   browser --> frontend (nginx) --/api--> api --> postgres, redis, chroma
+#                                          worker --^
+#
+# Only the frontend can be reached from outside. See docs/deployment.md.
+name: documind-prod
+
+# --- Rules for every container ---
+x-hardening: &hardening
+  restart: unless-stopped
+  # The files of the image cannot be changed. What must be written is a volume or /tmp.
+  read_only: true
+  # No special rights of root (binding low ports, changing owners, raw network, ...).
+  cap_drop: ["ALL"]
+  # A program can never get more rights than it started with, also not through sudo/setuid.
+  security_opt: ["no-new-privileges:true"]
+  # Keep 5 files of 10 MB per container. Without it, logs fill the disk.
+  logging: &logging
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+
+# --- The API, the worker and the migrations: one image, three commands ---
+x-backend: &backend
+  <<: *hardening
+  build:
+    context: ./backend
+    dockerfile: Dockerfile.prod
+  image: documind-backend:${IMAGE_TAG:-prod}
+  user: "10001:10001"
+  # A tiny first program that passes signals on and cleans up finished child programs
+  # (ffmpeg, the program that reads PDFs).
+  init: true
+  tmpfs:
+    # In memory. Uploads and videos pass through here in pieces, then go to the volume.
+    - /tmp:size=256m,mode=1777
+  environment: &backend-environment
+    # Secrets are files in this folder, never variables: see "secrets" at the end.
+    # DATABASE_URL, REDIS_URL, JWT_SECRET and OPENAI_API_KEY come from there.
+    SECRETS_DIR: /run/secrets
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    # The page and the API have one address, so no other origin may call the API.
+    CORS_ORIGINS: ${CORS_ORIGINS:-}
+    # No default on purpose: true only if visitors use HTTPS. See .env.prod.example.
+    HSTS_ENABLED: ${HSTS_ENABLED:?Set HSTS_ENABLED in .env.prod. See .env.prod.example}
+    # Fixed for production. The API docs would show every route to everybody.
+    API_DOCS_ENABLED: "false"
+    RATE_LIMIT_ENABLED: "true"
+    ANSWER_CACHE_ENABLED: ${ANSWER_CACHE_ENABLED:-true}
+    ANSWER_CACHE_TTL_SECONDS: ${ANSWER_CACHE_TTL_SECONDS:-3600}
+    ACCESS_TOKEN_MINUTES: ${ACCESS_TOKEN_MINUTES:-15}
+    REFRESH_TOKEN_DAYS: ${REFRESH_TOKEN_DAYS:-7}
+    OPENAI_MODEL: ${OPENAI_MODEL:-gpt-6-luna}
+    DAILY_COST_LIMIT_USD: ${DAILY_COST_LIMIT_USD:-0.025}
+    LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
+    LANGFUSE_CAPTURE_CONTENT: ${LANGFUSE_CAPTURE_CONTENT:-false}
+    UPLOAD_DIR: /app/uploads
+    MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-20}
+    MAX_VIDEO_SECONDS: ${MAX_VIDEO_SECONDS:-180}
+    MAX_DOCUMENTS_PER_USER: ${MAX_DOCUMENTS_PER_USER:-50}
+    MAX_PDF_PAGES: ${MAX_PDF_PAGES:-500}
+    CHROMA_URL: http://chroma:8000
+    # The fine-tuned model has no service here.
+    LOCAL_MODEL_ENABLED: "false"
+    AGENT_ENABLED: ${AGENT_ENABLED:-false}
+    AGENT_MAX_COST_USD: ${AGENT_MAX_COST_USD:-0.01}
+    WEB_SEARCH_ENABLED: ${WEB_SEARCH_ENABLED:-false}
+    WEB_SEARCHES_PER_USER_PER_DAY: ${WEB_SEARCHES_PER_USER_PER_DAY:-5}
+    WEB_SEARCHES_PER_MONTH: ${WEB_SEARCHES_PER_MONTH:-300}
+    GOOGLE_AUTH_ENABLED: ${GOOGLE_AUTH_ENABLED:-false}
+    GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+  secrets:
+    - database_url
+    - redis_url
+    - jwt_secret
+    - openai_api_key
+    - tavily_api_key
+    - langfuse_public_key
+    - langfuse_secret_key
+
+services:
+  postgres:
+    <<: *hardening
+    # The tag says which version, the checksum says which bytes. A tag can be moved.
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+    # The image would start as root and change to this user. We start as this user.
+    user: "70:70"
+    # A name the server reports about itself. The tests refuse to work on a server that is
+    # not called documind-docker, so they can never drop a table here.
+    command: ["postgres", "-c", "cluster_name=documind-prod"]
+    environment:
+      POSTGRES_USER: documind
+      POSTGRES_DB: documind
+      # Read once, when the volume is empty. A new password in the file does not change
+      # the password of a database that exists.
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    tmpfs:
+      - /var/run/postgresql:mode=1777
+      - /tmp:mode=1777
+    networks: [data]
+    mem_limit: 512m
+    pids_limit: 200
+    # Time to write everything to disk before Docker kills it.
+    stop_grace_period: 60s
+    healthcheck:
+      # -h checks the network port, which only opens once first-time setup is done.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "documind", "-d", "documind"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  redis:
+    <<: *hardening
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    user: "999:1000"
+    # The password comes from a file. `exec` makes Redis the first program, so it gets the
+    # stop signal itself. Redis then replaces its command line with a title, so the
+    # password is not shown by `ps`. --appendonly writes every change to disk: queued
+    # jobs survive a restart.
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly yes --requirepass "$$(cat /run/secrets/redis_password)"
+    secrets:
+      - redis_password
+    volumes:
+      - redis_data:/data
+    tmpfs:
+      - /tmp:mode=1777
+    networks: [data]
+    mem_limit: 256m
+    pids_limit: 100
+    healthcheck:
+      # $$ passes a single $ to the container instead of Compose filling it in.
+      test:
+        - CMD-SHELL
+        - REDISCLI_AUTH="$$(cat /run/secrets/redis_password)" redis-cli ping | grep -q PONG
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  chroma:
+    <<: *hardening
+    # The image of ChromaDB runs as root and has no folder for its data. Ours adds a
+    # folder that belongs to user 10002 and nothing else: deploy/chroma/Dockerfile.
+    build:
+      context: ./deploy/chroma
+    image: documind-chroma:${IMAGE_TAG:-prod}
+    user: "10002:10002"
+    volumes:
+      - chroma_data:/data
+    tmpfs:
+      - /tmp:mode=1777
+    # ChromaDB has no login. It is only on the network without a way out, and has no port
+    # on the host. Never give it one.
+    networks: [data]
+    mem_limit: 1g
+    pids_limit: 200
+    stop_grace_period: 30s
+    healthcheck:
+      # The image has no curl. Bash can open a connection by itself.
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/8000
+          && printf 'GET /api/v2/heartbeat HTTP/1.0\r\n\r\n' >&3
+          && head -1 <&3 | grep -q 200
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # Runs once and ends: brings the tables up to date. The API and the worker start only
+  # if it ended without an error. So two containers never change the tables at once, and
+  # new code never runs on old tables.
+  migrate:
+    <<: *backend
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    networks: [data]
+    mem_limit: 512m
+    pids_limit: 100
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *backend
+    environment:
+      <<: *backend-environment
+      # The one address that may say who the visitor is: nginx. Uvicorn reads this itself
+      # and ignores X-Forwarded-For from every other address. Never "*".
+      FORWARDED_ALLOW_IPS: ${FRONTEND_EDGE_IP:-10.90.0.2}
+    volumes:
+      # Shared: the API saves uploaded files here, and the worker reads them.
+      - uploads_data:/app/uploads
+    networks: [edge, data, egress]
+    mem_limit: 1g
+    pids_limit: 200
+    stop_grace_period: 30s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      chroma:
+        condition: service_healthy
+    healthcheck:
+      # The image has no curl, but it has Python. A 503 makes urlopen fail.
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request as u; u.urlopen("http://127.0.0.1:8000/api/v1/health", timeout=4)
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+  worker:
+    <<: *backend
+    command: ["arq", "app.worker.WorkerSettings", "--custom-log-dict", "app.worker.LOG_CONFIG"]
+    volumes:
+      - uploads_data:/app/uploads
+    # No "edge": nginx cannot reach the worker, and the worker listens on no port.
+    networks: [data, egress]
+    mem_limit: 1536m
+    pids_limit: 300
+    # Time to finish the step of a job. A job that is cut off is started again later.
+    stop_grace_period: 60s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      chroma:
+        condition: service_healthy
+    healthcheck:
+      # The worker writes "I am alive" to Redis. This reads it.
+      test: ["CMD", "arq", "--check", "app.worker.WorkerSettings"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 40s
+
+  frontend:
+    <<: *hardening
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.prod
+    image: documind-frontend:${IMAGE_TAG:-prod}
+    user: "101:101"
+    environment:
+      API_UPSTREAM: api:8000
+      HSTS_ENABLED: ${HSTS_ENABLED:?Set HSTS_ENABLED in .env.prod. See .env.prod.example}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-20}
+      # Proxies in front of nginx that may say who the visitor is. Empty: nobody.
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+    tmpfs:
+      - /tmp:mode=1777
+      # nginx writes its filled-in configuration here at every start.
+      - /etc/nginx/conf.d:uid=101,gid=101,mode=0755
+    ports:
+      # The only port of the whole stack. 127.0.0.1 keeps it private to this machine
+      # until PUBLISH_ADDRESS says otherwise.
+      - "${PUBLISH_ADDRESS:-127.0.0.1}:${PUBLISH_PORT:-8080}:8080"
+    networks:
+      public: {}
+      edge:
+        # Fixed, because the API trusts exactly this address: FORWARDED_ALLOW_IPS.
+        ipv4_address: ${FRONTEND_EDGE_IP:-10.90.0.2}
+    # nginx starts one small process per CPU core.
+    mem_limit: 256m
+    pids_limit: 100
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+networks:
+  # The database, Redis and ChromaDB. "internal" means no way out: these containers
+  # cannot reach the internet, and the internet cannot reach them.
+  data:
+    internal: true
+  # Only nginx and the API. Its addresses are fixed so that the API can name nginx.
+  # Other containers get an address from the upper half, never the one of nginx.
+  edge:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${EDGE_SUBNET:-10.90.0.0/28}
+          ip_range: ${EDGE_IP_RANGE:-10.90.0.8/29}
+  # The way out for the API and the worker: OpenAI, Google's keys, Langfuse, Tavily.
+  egress: {}
+  # Carries the published port of nginx.
+  public: {}
+
+volumes:
+  postgres_data:
+  redis_data:
+  chroma_data:
+  uploads_data:
+
+# Each secret is a file in ./secrets (make prod-secrets creates them; Git ignores the
+# folder). Compose shows a file to a container as /run/secrets/<name>, and only to the
+# containers that list it. A value in a file is not in `docker inspect`, not in the
+# environment and not in a log.
+secrets:
+  postgres_password:
+    file: ${SECRETS_PATH:-./secrets}/postgres_password
+  database_url:
+    file: ${SECRETS_PATH:-./secrets}/database_url
+  redis_password:
+    file: ${SECRETS_PATH:-./secrets}/redis_password
+  redis_url:
+    file: ${SECRETS_PATH:-./secrets}/redis_url
+  jwt_secret:
+    file: ${SECRETS_PATH:-./secrets}/jwt_secret
+  openai_api_key:
+    file: ${SECRETS_PATH:-./secrets}/openai_api_key
+  # Optional. An empty file means "no key".
+  tavily_api_key:
+    file: ${SECRETS_PATH:-./secrets}/tavily_api_key
+  langfuse_public_key:
+    file: ${SECRETS_PATH:-./secrets}/langfuse_public_key
+  langfuse_secret_key:
+    file: ${SECRETS_PATH:-./secrets}/langfuse_secret_key
