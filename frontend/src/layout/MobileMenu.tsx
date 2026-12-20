@@ -2,6 +2,7 @@ import { Dialog } from 'radix-ui'
 import { useEffect, useState } from 'react'
 import { CloseIcon, MenuIcon } from '@/components/icons'
 import { Button } from '@/components/ui/button'
+import { markScrolling } from '@/lib/scrolling'
 import { Sidebar } from './Sidebar.tsx'
 
 /** On small screens, the sidebar slides in from the left. */
@@ -27,9 +28,10 @@ export function MobileMenu() {
         <Dialog.Overlay className="fixed inset-0 bg-black/40" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="bg-background fixed inset-y-0 left-0 w-[300px] max-w-[85vw] overflow-y-auto p-2.5"
+          onScroll={markScrolling}
+          className="bg-background scrollbar-slim fixed inset-y-0 left-0 flex w-[300px] max-w-[85vw] flex-col overflow-y-auto p-2.5"
         >
-          <div className="flex items-center justify-between pl-5">
+          <div className="flex shrink-0 items-center justify-between pl-5">
             <Dialog.Title className="text-xl font-semibold">Menu</Dialog.Title>
             <Dialog.Close asChild>
               <Button variant="ghost" size="icon" aria-label="Close the menu">

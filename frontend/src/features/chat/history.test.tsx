@@ -266,7 +266,8 @@ describe('the list of chats', () => {
     })
     const user = openApp('/')
     expect(await screen.findByRole('link', { name: 'Title of 5' })).toBeVisible()
-    expect(sidebar().queryByRole('link', { name: 'Title of 6' })).not.toBeInTheDocument()
+    // The sidebar has all loaded chats in a list that scrolls: see src/layout/sidebar.test.tsx.
+    expect(sidebar().getByRole('link', { name: 'Title of 6' })).toBeVisible()
 
     await user.click(sidebar().getByRole('link', { name: 'See all chats →' }))
     const list = within(await screen.findByRole('list', { name: 'Your chats' }))
