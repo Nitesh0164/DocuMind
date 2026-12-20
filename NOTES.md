@@ -7415,3 +7415,167 @@ make prod-backup
   with a public address, a real HTTPS proxy in front, a Linux server.
 - **Render is not this.** The API and the worker share a volume here. On Render they
   cannot share a disk, so Phase 10.3 needs a storage of the S3 kind first.
+
+## 2026-12-20 — Phase 10.2a: CI workflow for backend and frontend
+
+**Built:** A GitHub Actions workflow that runs on every pull request and every push to
+`main`: lint, format and types of the backend; unit and integration tests with both
+coverage limits; lint, tests and build of the frontend; the browser tests. A last job
+fails unless every other job has succeeded. A test file reads the workflow and guards its
+rules. **Not run on GitHub yet**: that needs a push (step 10.2c).
+
+**Files:**
+- `.github/workflows/ci.yml` (new)
+- `backend/tools/ci_gate.py` (new): decides for the last job
+- `backend/tests/test_ci_workflow.py` (new): 52 tests
+- `.github/dependabot.yml` (new)
+
+**How it works:**
+- Five jobs run side by side on `ubuntu-24.04`. None waits for another, so one failure
+  does not hide the rest.
+- `backend-tests` installs ffmpeg, runs the unit tests, starts PostgreSQL, Redis and
+  ChromaDB with `make infra`, then runs the integration tests with `--cov-append`. The
+  coverage data of both runs is one file. Then the two limits are asked: 80% in total
+  (`fail_under` in `pyproject.toml`) and 80% for each file in `app/services`.
+- `ci-ok` has `if: always()` and `needs:` all five jobs. GitHub gives it their results as
+  JSON. `ci_gate.py` fails for everything that is not `success`: `failure`, `cancelled`,
+  `skipped`, and a job that is missing from the results.
+- The workflow uses no secret. Compose wants `JWT_SECRET` and `OPENAI_API_KEY` to read
+  `docker-compose.yml`, so two made-up values are written in the file.
+
+**Key concepts:**
+- **Workflow, job, step:** a workflow is a YAML file. Its jobs run on separate fresh
+  machines. A job is a list of steps on one machine.
+- **`GITHUB_TOKEN` permissions:** every run gets a token for the repository. `permissions:
+  contents: read` makes it read-only, so a hijacked step cannot push or change settings.
+- **`pull_request` and `pull_request_target`:** the first runs the code of the pull
+  request with a read-only token and no secrets. The second runs with rights of the
+  repository. On a public repository only the first is safe for code of strangers.
+- **Pinning an action by SHA:** `uses: actions/checkout@<40 characters>`. A tag such as
+  `v7` can be moved to other code by whoever controls that repository.
+- **Required check and skipped jobs:** GitHub treats a required check that was skipped as
+  passed. One gate job that always runs closes that hole.
+- **Concurrency group:** runs with the same group name. `cancel-in-progress` stops the
+  older one. Used for pull requests, never for `main`.
+
+**Decisions:**
+- One workflow in which every job always runs. Rejected: several workflows with path
+  filters. A required check that a filter skips stays "waiting" for ever, and a change in
+  one folder can break a test in another.
+- Infrastructure from `docker-compose.yml`, not GitHub's `services:`. Rejected:
+  `services:`, because the tests demand `cluster_name=documind-docker`, and a service
+  container cannot be given a command.
+- The gate is a small Python file with tests. Rejected: a line of `jq` in the workflow.
+  It cannot be tested without GitHub, and this is the line that decides about a merge.
+- The unit step does not ask for 80%. Rejected: asking in both steps. The unit tests
+  alone are at 79.90% today, because many service files are tested with a real database.
+  The limit is asked once, where the data of all tests is.
+- Dependabot only for actions and Docker images. Rejected: also Python and npm packages.
+  Those change by hand with their lock files, and monthly pull requests for 200 packages
+  would be noise.
+
+**Commands:**
+```
+uv --directory backend run pytest tests/test_ci_workflow.py --no-cov
+NEEDS='{"frontend":{"result":"skipped"}}' EXPECTED_JOBS=frontend python backend/tools/ci_gate.py
+gh run list --workflow ci.yml        # after the first push
+```
+
+**Interview Q&A:**
+1. *Your repository is public. What stops a pull request from stealing something in CI?*
+   There is nothing to steal: the workflow uses no secret, runs on `pull_request` with a
+   read-only token, and never pushes or deploys. A test fails if a secret is added.
+2. *Why one "CI passed" job instead of marking five jobs as required?* A skipped required
+   check counts as passed, and every new job would have to be added in the settings by
+   hand. The gate always runs, reads all results, and passes only on five times `success`.
+3. *How do you get one coverage number from two test runs?* The second run uses
+   `--cov-append`, so both write to the same data file. The report and the limit then see
+   every line that either run has reached.
+
+**Gotchas:**
+- **`make test` misses its own limit today: 79.90% against 80%.** Found while preparing the
+  unit step. It is not caused by CI. Either a few unit tests are added, or `make test`
+  stops asking for the limit. Open, for you to decide.
+- **YAML reads the word `on` as `true`.** The rules test finds the triggers under the key
+  `True`. GitHub itself reads `on` as a name.
+- **My first rule "no `secrets.` in the file" hit the path `secrets/openai_api_key`.** The
+  rule now looks inside `${{ ... }}`, the only place where a workflow can read a secret.
+- **The tests have only ever run on Windows.** Two are skipped there and run for the first
+  time on Linux. The combined coverage was not measured locally (20 minutes). The first
+  run on GitHub will show both.
+- **Dependabot's docs do not say** which file names it reads or whether it updates
+  checksums. Its first run will show whether it finds `Dockerfile.prod`.
+
+## 2026-12-20 — Phase 10.2b: CI job for the production images
+
+**Built:** The fifth job builds the three production images with a layer cache, runs the
+33 checks of nginx with the stand-in API, then starts the whole production stack with
+throwaway secrets and asks it ten questions. A new script, `deploy/smoke.sh`, does the
+asking and also works on a developer's machine.
+
+**Files:**
+- `.github/workflows/ci.yml`: job `production-images`
+- `deploy/smoke.sh` (new), `Makefile`: target `prod-smoke`
+- `docs/deployment.md`: the new script, blockers 13 and 15
+
+**How it works:**
+- Three `docker/build-push-action` steps with `load: true` and `push: false`. The image
+  goes to Docker on the runner under the name that `docker-compose.prod.yml` uses, and
+  nowhere else. A test compares folders, files and names with the compose file.
+- `cache-from` and `cache-to` with `type=gha`: BuildKit keeps its layers in the cache of
+  GitHub Actions, one scope per image. `mode=max` also keeps the first stage.
+- The nginx check is the three commands of `make prod-proxy-check`. It needs only
+  Python's own library, so the Python of the runner is enough.
+- Then: `.env.prod` from the example with `HSTS_ENABLED=false`, secrets from
+  `make_secrets.py`, a made-up OpenAI key, `make prod-up`, `sh deploy/smoke.sh`.
+- `smoke.sh` checks from outside (health through nginx, the page, its headers, no HSTS on
+  HTTP, API docs off, a wrong login gets 401) and from inside (migrations ended with 0,
+  no container is root or can write to its image, only nginx has a port).
+
+**Key concepts:**
+- **Layer cache in CI:** every run starts on an empty machine. Without a cache outside
+  the machine, each build starts from nothing.
+- **Build is not start:** an image can build and still fail to start (a missing file, a
+  wrong user, a bad setting). Starting the stack once finds that.
+- **Smoke test:** a few fast questions to a running system. It proves the chain is
+  connected, not that every feature works.
+- **`if: failure()` and `if: always()` on steps:** the first prints logs only when
+  something broke. The second removes containers in any case.
+
+**Decisions:**
+- Three build steps, not `docker compose build`. Rejected: compose, because it has no
+  simple way to use the cache of GitHub Actions per image. The test keeps both in step.
+- A script for the smoke check, not lines in the workflow. Rejected: inline shell. A
+  script can be run and tested here before it ever runs on GitHub.
+- The smoke check makes no account and uploads nothing. Rejected: the full check of
+  10.1d. That one waits 61 seconds for a rate limit and belongs to a release, not to
+  every push.
+- Nothing is pushed to a registry. Rejected: pushing the images for the deploy. Phase
+  10.3 decides how Render gets its images, and a push needs a token that can write.
+
+**Commands:**
+```
+make prod-up && make prod-smoke
+make prod-smoke url=http://127.0.0.1:8088     # with another port
+```
+
+**Interview Q&A:**
+1. *Why build the Docker images in CI if you do not push them?* To know on every pull
+   request that they still build and start. Otherwise a broken Dockerfile is found on the
+   day of the deploy.
+2. *How do you keep Docker builds fast in CI?* Order the Dockerfile so that what changes
+   rarely comes first, and keep BuildKit's layers in a cache outside the runner. Then only
+   the layers after the first changed file are built.
+3. *What is in your smoke test, and what is not?* In: the path browser, nginx, API,
+   database, Redis, and the lock-down (no root, read-only, no extra port). Not in:
+   anything that needs OpenAI, and anything slow.
+
+**Gotchas:**
+- **The curl of Windows does not know `/dev/null`.** `-o /dev/null` ended with code 23
+  and, with `set -e`, stopped the script. The script now takes the status code from a
+  last line that curl prints, and reads headers from normal output.
+- **`| tail -1` hid an exit code again.** A failed smoke check looked like "exit 0". I
+  ran it once more without the pipe: 1.
+- **Checked locally:** the smoke script against a throwaway stack (10 of 10, and it
+  fails on a dead address), the gate script, the rules tests. **Not checked:** the
+  workflow itself, the layer cache, the browser tests on Linux. They need GitHub.

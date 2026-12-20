@@ -5,7 +5,7 @@
 .PHONY: help install hooks dev dev-backend dev-frontend test test-integration test-all \
 	coverage-services lint migrate migration infra up watch down \
 	prod-secrets prod-build prod-up prod-down prod-ps prod-logs prod-backup prod-restore \
-	prod-proxy-check
+	prod-proxy-check prod-smoke
 
 UV := uv --directory backend run
 # Every file in app/services must be tested at least this much, in percent. The total of
@@ -44,6 +44,7 @@ help:
 	@echo make prod-backup  - production: save database, vectors and files together
 	@echo make prod-restore from=backups/NAME - production: replace all data by a backup
 	@echo make prod-proxy-check - check the production nginx with a stand-in API, no cost
+	@echo make prod-smoke   - production: ask the running stack if it works and is locked down
 
 install:
 	uv --directory backend sync
@@ -147,3 +148,7 @@ prod-proxy-check:
 	$(PROXY_CHECK) up --detach --wait
 	$(UV) python tools/proxy_check.py check
 	$(PROXY_CHECK) down
+
+# Needs prod-up first. With another port: make prod-smoke url=http://127.0.0.1:8088
+prod-smoke:
+	sh deploy/smoke.sh $(url)

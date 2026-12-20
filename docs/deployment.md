@@ -40,6 +40,7 @@ browser ──> 127.0.0.1:8080 ──> frontend (nginx: the built page, security
 | `frontend/nginx/` | The nginx configuration: template, page headers, start-up check |
 | `deploy/chroma/Dockerfile` | ChromaDB with a data folder that a non-root user owns |
 | `deploy/backup.sh`, `deploy/restore.sh` | Save and bring back all three stores together |
+| `deploy/smoke.sh` | Asks the running stack whether it works and is locked down |
 | `deploy/proxy-check/` | nginx with a stand-in API, for `make prod-proxy-check` |
 | `backend/tools/make_secrets.py` | Creates the secret files |
 | `backend/tools/proxy_check.py` | The stand-in API and the checks against nginx |
@@ -57,7 +58,8 @@ make prod-up                       # starts everything, waits until it is health
 ```
 
 Then open `http://127.0.0.1:8080`. Other targets: `make prod-ps`, `make prod-logs`,
-`make prod-down` (keeps the data), `make prod-backup`, `make prod-restore from=...`.
+`make prod-smoke` (ten quick checks of the running stack), `make prod-down` (keeps the
+data), `make prod-backup`, `make prod-restore from=...`.
 
 **Always use the make targets.** They pass `--env-file .env.prod`. A bare
 `docker compose -f docker-compose.prod.yml up` would read the `.env` of development.
@@ -343,6 +345,6 @@ were open after Phase 10.0 are 1, 2, 3, 4, 5 and 7.
 | 10 | Nothing here speaks HTTPS | **Prepared**: HSTS switch, trusted proxies, the port on `127.0.0.1` | The proxy or platform in front |
 | 11 | Google sign-in needs the public address | **Prepared**: the page policy has Google's addresses | Add the address to "Authorized JavaScript origins" of the client |
 | 12 | ChromaDB has no login | **Held here**: no port, a network without a way out | A private service on Render |
-| 13 | No CI | **Open** (Phase 10.2) | Install ffmpeg; build the three images; run `make prod-proxy-check` |
+| 13 | No CI | **Written** (Phase 10.2): `.github/workflows/ci.yml` runs lint, types, all tests with ffmpeg, both coverage limits, the three image builds, the nginx check and a start of this stack | Its first run on GitHub. Then mark the check "CI passed" as required for `main` |
 | 14 | Nobody is told when a container is unhealthy or the disk is full | **Open** | Monitoring of the platform |
-| 15 | Base images are fixed by checksum and do not update themselves | **Open** | A regular rebuild, and a tool that proposes new checksums (10.2) |
+| 15 | Base images are fixed by checksum and do not update themselves | **Prepared** (Phase 10.2): `.github/dependabot.yml` asks monthly for actions and Docker images | Its first run must show that it finds `Dockerfile.prod` and the checksums. A regular rebuild is still by hand |
