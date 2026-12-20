@@ -130,7 +130,7 @@ services:
     # `make up`: only `docker compose --profile local up -d llama` starts it.
     profiles: ["local"]
     # Pinned by its checksum: the tag "server" moves with every build of llama.cpp.
-    image: ghcr.io/ggml-org/llama.cpp:server@sha256:b5197d09c3a2c93bd2b8348b4e9c1080975213ed101f3af1b96276f27ab9a30b
+    image: ghcr.io/ggml-org/llama.cpp:server@sha256:ab99642c0973d2fd4ba23b8ebfd3431b68f3008fcb2ba0273ef26958828b7131
     command:
       - --model
       - /models/${LOCAL_MODEL_FILE:-documind-qwen2.5-1.5b.Q8_0.gguf}
