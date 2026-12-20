@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.rate_limits import limits_of
@@ -37,6 +38,9 @@ from app.services.answer_cache import AnswerCache
 from app.services.chat import ChatService
 from app.services.cost_guard import CostGuard
 from app.services.embeddings import EmbeddingService
+from app.services.google_auth import GoogleSignIn
+from app.services.google_identity import GoogleKeys, GoogleTokenVerifier, create_google_client
+from app.services.google_nonce import GoogleNonceStore
 from app.services.llm import LLMService
 from app.services.media_texts import MediaTexts
 from app.services.retrieval import RetrievalService
@@ -90,6 +94,29 @@ def create_agent(
     )
 
 
+def create_google_sign_in(
+    settings: Settings, redis: Redis, client: httpx.AsyncClient | None
+) -> GoogleSignIn | None:
+    """What a login with Google needs, or None if GOOGLE_AUTH_ENABLED is off.
+
+    `client` is given only if it is on. The settings have already checked that there is a
+    real client ID, and that the keys can only be read from Google.
+    """
+    if client is None or settings.google_client_id is None:
+        return None
+    keys = GoogleKeys(
+        client, str(settings.google_certs_url), timeout=settings.google_timeout_seconds
+    )
+    return GoogleSignIn(
+        verifier=GoogleTokenVerifier(keys, settings.google_client_id),
+        nonces=GoogleNonceStore(
+            redis,
+            ttl_seconds=settings.google_nonce_ttl_seconds,
+            timeout=settings.google_nonce_timeout_seconds,
+        ),
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Code before `yield` runs at startup, code after it at shutdown.
@@ -112,6 +139,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if settings.rate_limit_enabled
         else None
     )
+    # Only if it is switched on. Otherwise nothing can connect to Google at all, and the
+    # routes of that login answer 404. The same Redis client again.
+    google_client = (
+        create_google_client(settings.google_timeout_seconds)
+        if settings.google_auth_enabled
+        else None
+    )
+    app.state.google = create_google_sign_in(settings, app.state.redis, google_client)
     app.state.storage = LocalStorage(settings.upload_dir)
     openai_client = create_openai_client(settings)
     tracer = LLMTracer(
@@ -172,6 +207,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await asyncio.to_thread(tracer.close)
         if web_client is not None:
             await web_client.aclose()
+        if google_client is not None:
+            await google_client.aclose()
         if local_client is not None:
             await local_client.close()
         await openai_client.close()

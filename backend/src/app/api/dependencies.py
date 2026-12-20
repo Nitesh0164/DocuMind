@@ -3,7 +3,7 @@
 from collections.abc import AsyncIterator
 from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,6 +18,7 @@ from app.services.auth import AuthService
 from app.services.chat import ChatService
 from app.services.chat_history import ChatHistoryService
 from app.services.documents import DocumentService
+from app.services.google_auth import GoogleAuthService, GoogleSignIn
 from app.services.health import HealthService
 from app.services.job_queue import JobQueue
 
@@ -37,6 +38,30 @@ async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
 
 def get_auth_service(session: Annotated[AsyncSession, Depends(get_session)]) -> AuthService:
     return AuthService(UserRepository(session), session, get_settings())
+
+
+def get_google_client_id() -> str | None:
+    """The public ID that the page needs for the button of Google. None: no such login."""
+    settings = get_settings()
+    return settings.google_client_id if settings.google_auth_enabled else None
+
+
+def get_google_sign_in(request: Request) -> GoogleSignIn:
+    """What the lifespan in app/main.py has built. Without GOOGLE_AUTH_ENABLED, the routes
+    of the login with Google answer like a path that does not exist."""
+    if not get_settings().google_auth_enabled:
+        raise HTTPException(status_code=404)
+    google: GoogleSignIn = request.app.state.google
+    return google
+
+
+def get_google_auth_service(
+    google: Annotated[GoogleSignIn, Depends(get_google_sign_in)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> GoogleAuthService:
+    users = UserRepository(session)
+    # AuthService makes the tokens, so both ways to log in end in the same ones.
+    return GoogleAuthService(users, session, google, AuthService(users, session, get_settings()))
 
 
 def get_document_service(request: Request) -> DocumentService:
@@ -62,6 +87,8 @@ def get_admin_service(request: Request) -> AdminService:
 HealthServiceDep = Annotated[HealthService, Depends(get_health_service)]
 AdminServiceDep = Annotated[AdminService, Depends(get_admin_service)]
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
+GoogleAuthServiceDep = Annotated[GoogleAuthService, Depends(get_google_auth_service)]
+GoogleClientId = Annotated[str | None, Depends(get_google_client_id)]
 DocumentServiceDep = Annotated[DocumentService, Depends(get_document_service)]
 ChatServiceDep = Annotated[ChatService, Depends(get_chat_service)]
 ChatHistoryServiceDep = Annotated[ChatHistoryService, Depends(get_chat_history_service)]

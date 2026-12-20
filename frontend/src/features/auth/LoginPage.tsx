@@ -6,6 +6,7 @@ import { AuthForm } from './AuthForm.tsx'
 import { AuthLayout } from './AuthLayout.tsx'
 import { LoginPanel } from './AuthPanels.tsx'
 import { PasswordField, TextField } from './FormFields.tsx'
+import { GoogleSignIn } from './google/GoogleSignIn.tsx'
 import { getLoginState } from './login-state.ts'
 import { useAuthForm } from './useAuthForm.ts'
 import { checkEmail } from './validation.ts'
@@ -40,6 +41,7 @@ export function LoginPage() {
         submitLabel="Log in"
         pendingLabel="Logging in…"
         className="max-w-[400px] gap-[18px]"
+        alternative={<GoogleSignIn />}
         footer={
           <>
             New to DocuMind?{' '}

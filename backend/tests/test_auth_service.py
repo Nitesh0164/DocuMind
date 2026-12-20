@@ -60,6 +60,7 @@ async def test_register_saves_a_normal_user_with_a_hash(
     user = await service.register(NAME, EMAIL, PASSWORD)
 
     assert (user.full_name, user.role) == (NAME, UserRole.USER)
+    assert user.password_hash is not None
     assert await verify_password(PASSWORD, user.password_hash)
     assert database.users == [user]
     assert database.commits == 1
@@ -111,6 +112,40 @@ async def test_every_login_failure_gives_the_same_answer_after_the_same_work(
     assert len(answers) == 1
     # Each attempt did one real Argon2 check with the same cost, so the time is similar.
     assert [value.split("$")[3] for value in checked_hashes] == ["m=19456,t=2,p=1"] * 3
+
+
+async def test_account_without_a_password_cannot_be_opened_with_any_password(
+    service: AuthService, database: FakeDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An account that was made with Google has no password. It answers like an email that
+    nobody has: the same error after the same slow check, so nobody learns that it exists."""
+    await database.add(User(email="google@example.com", password_hash=None, google_sub="123"))
+    await service.register(NAME, EMAIL, PASSWORD)
+    checked: list[str] = []
+    real_check = verify_password
+
+    async def spy(password: SecretStr, password_hash: str) -> bool:
+        checked.append(password_hash)
+        return await real_check(password, password_hash)
+
+    monkeypatch.setattr(app.services.auth, "verify_password", spy)
+
+    answers = set()
+    for email, password in [
+        ("google@example.com", SecretStr("")),
+        ("google@example.com", SecretStr("None")),
+        ("google@example.com", PASSWORD),
+        ("unknown@example.com", PASSWORD),
+    ]:
+        with pytest.raises(InvalidCredentialsError) as error:
+            await service.login(email, password)
+        answers.add((error.value.status_code, error.value.code, error.value.message))
+
+    assert answers == {(401, "invalid_credentials", "Email or password is incorrect")}
+    # One real Argon2 check each time, against the hash that belongs to nobody.
+    assert len(checked) == 4
+    assert len(set(checked)) == 1
+    assert checked[0].split("$")[3] == "m=19456,t=2,p=1"
 
 
 async def test_login_returns_two_working_tokens(service: AuthService) -> None:
@@ -167,6 +202,7 @@ async def test_logs_name_the_user_by_id_and_hold_no_secrets(
         ("login_succeeded", str(user.id)),
         ("login_failed", None),
     ]
+    assert user.password_hash is not None
     for secret in [
         NAME,
         "@example.com",

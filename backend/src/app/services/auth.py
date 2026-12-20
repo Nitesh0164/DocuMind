@@ -81,14 +81,20 @@ class AuthService:
         user = await self._users.get_by_email(email)
         # Always check a hash, and give one answer for every kind of failure. Otherwise
         # the time or the message would reveal which emails have an account.
-        password_ok = await verify_password(
-            password, user.password_hash if user else UNKNOWN_USER_HASH
-        )
-        if user is None or not password_ok or not user.is_active:
+        # An account that was made with Google has no password. It is treated like an
+        # unknown email: the same check, the same time and the same answer.
+        known_hash = user.password_hash if user else None
+        password_ok = await verify_password(password, known_hash or UNKNOWN_USER_HASH)
+        if user is None or known_hash is None or not password_ok or not user.is_active:
             logger.warning("login_failed", user_id=str(user.id) if user else None)
             raise InvalidCredentialsError("Email or password is incorrect")
 
         logger.info("login_succeeded", user_id=str(user.id))
+        return self.tokens_for(user)
+
+    def tokens_for(self, user: User) -> TokenPairResponse:
+        """The two tokens of a user who has just proved who they are: with a password here,
+        or with Google in GoogleAuthService. Both logins end in exactly the same tokens."""
         refresh_token = create_token(
             user.id, TokenType.REFRESH, lifetime=self._refresh_lifetime, secret=self._secret
         )

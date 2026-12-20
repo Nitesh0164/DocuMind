@@ -26,6 +26,8 @@ os.environ["LANGFUSE_CAPTURE_CONTENT"] = "false"
 os.environ["AGENT_ENABLED"] = "false"
 os.environ["WEB_SEARCH_ENABLED"] = "false"
 os.environ["TAVILY_API_KEY"] = ""  # no test may ever reach the real service
+os.environ["GOOGLE_AUTH_ENABLED"] = "false"
+os.environ["GOOGLE_CLIENT_ID"] = ""  # a test that needs one makes its own
 # Off: there is no Redis in most tests. A test of the limits passes its own limiter.
 os.environ["RATE_LIMIT_ENABLED"] = "false"
 

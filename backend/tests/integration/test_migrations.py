@@ -29,6 +29,11 @@ SNAPSHOT_QUERIES = {
 }
 
 
+# The tests of older migrations go on to "head", and compare the rows with what they were.
+# A column that a later migration adds did not exist then, so each of them leaves it out
+# (- 'google_sub'). All columns that did exist are still compared.
+
+
 def table_names(connection: Connection) -> set[str]:
     return set(inspect(connection).get_table_names(schema="public")) - {"alembic_version"}
 
@@ -99,7 +104,7 @@ async def test_names_are_added_without_touching_accounts_and_documents(
     db_engine: AsyncEngine,
 ) -> None:
     """Starts with the database as it was before, and an account in it that has a document."""
-    rows = "SELECT to_jsonb(t) - 'full_name' FROM {} t"
+    rows = "SELECT to_jsonb(t) - 'full_name' - 'google_sub' FROM {} t"
     async with db_engine.connect() as connection:
         transaction = await connection.begin()
         await connection.run_sync(migrate, "c4e8a15f7b26")
@@ -177,7 +182,7 @@ async def add_conversation(connection: AsyncConnection) -> None:
 async def test_steps_are_added_without_touching_old_conversations(db_engine: AsyncEngine) -> None:
     """Starts with the database as it was before, and a conversation in it."""
     # "head" is later than this step now, so the column of the next one is left out too.
-    rows = "SELECT to_jsonb(t) - 'steps' - 'text_removed' FROM {} t ORDER BY 1"
+    rows = "SELECT to_jsonb(t) - 'steps' - 'text_removed' - 'google_sub' FROM {} t ORDER BY 1"
     steps = "SELECT steps FROM messages ORDER BY sequence"
     async with db_engine.connect() as connection:
         transaction = await connection.begin()
@@ -236,7 +241,7 @@ async def test_note_about_removed_text_is_added_without_touching_old_answers(
     db_engine: AsyncEngine,
 ) -> None:
     """Starts with the database as it was before, and a conversation in it."""
-    rows = "SELECT to_jsonb(t) - 'text_removed' FROM {} t ORDER BY 1"
+    rows = "SELECT to_jsonb(t) - 'text_removed' - 'google_sub' FROM {} t ORDER BY 1"
     removed = "SELECT text_removed FROM messages ORDER BY sequence"
     async with db_engine.connect() as connection:
         transaction = await connection.begin()
@@ -275,4 +280,224 @@ async def test_note_about_removed_text_is_added_without_touching_old_answers(
         assert after[:2] == before[:2]
         assert len(after[2]) == 3
         assert all(row in after[2] for row in before[2])  # the answer lost only this note
+        await transaction.rollback()
+
+
+BEFORE_GOOGLE = "2b8d4f6a9c15"
+ADMIN = "00000000-0000-0000-0000-00000000000a"
+ANNA = "00000000-0000-0000-0000-00000000000b"
+GONE = "00000000-0000-0000-0000-00000000000c"
+OLD_USER = """
+    INSERT INTO users (id, email, password_hash, full_name, role, is_active)
+    VALUES (:id, :email, :password_hash, :full_name, :role, :is_active)"""
+GOOGLE_USER = """
+    INSERT INTO users (id, email, password_hash, google_sub)
+    VALUES (gen_random_uuid(), :email, :password_hash, :google_sub)"""
+
+
+async def add_accounts_with_data(connection: AsyncConnection) -> None:
+    """Three accounts as they are today: an admin, a user with data, a closed account."""
+    await connection.execute(
+        text(OLD_USER),
+        [
+            {
+                "id": ADMIN,
+                "email": "admin@example.com",
+                "password_hash": "hash-of-the-admin",
+                "full_name": "The Admin",
+                "role": "admin",
+                "is_active": True,
+            },
+            {
+                "id": ANNA,
+                "email": "anna@example.com",
+                "password_hash": "hash-of-anna",
+                "full_name": None,
+                "role": "user",
+                "is_active": True,
+            },
+            {
+                "id": GONE,
+                "email": "gone@example.com",
+                "password_hash": "hash-of-gone",
+                "full_name": "Gone",
+                "role": "user",
+                "is_active": False,
+            },
+        ],
+    )
+    await connection.execute(
+        text(
+            """
+            INSERT INTO documents (id, owner_id, filename, type, size_bytes, file_hash,
+                                   storage_key)
+            VALUES (gen_random_uuid(), :owner, 'old.pdf', 'pdf', 1, repeat('a', 64), 'key');
+            """
+        ),
+        {"owner": ANNA},
+    )
+    await connection.execute(
+        text(
+            "INSERT INTO chat_sessions (id, user_id, title)"
+            " VALUES ('00000000-0000-0000-0000-000000000002', :owner, 'An old question')"
+        ),
+        {"owner": ANNA},
+    )
+    question = {"role": "user", "content": "How long?", "sources": "[]", "model": None}
+    answer = {"role": "assistant", "content": "Long.", "sources": "[]", "model": "m"}
+    await connection.execute(text(OLD_MESSAGE), [question, answer])
+    await connection.execute(
+        text(
+            "INSERT INTO usage_logs (id, user_id, operation, provider, model, input_tokens,"
+            " output_tokens, cost_usd, latency_ms)"
+            " VALUES (gen_random_uuid(), :owner, 'chat', 'openai', 'm', 10, 5, 0.0001, 20)"
+        ),
+        {"owner": ANNA},
+    )
+
+
+async def test_google_identity_is_added_without_touching_accounts_and_their_data(
+    db_engine: AsyncEngine,
+) -> None:
+    """Starts with the database as it is today: accounts, roles, a document and a chat."""
+    tables = ("users", "documents", "chat_sessions", "messages", "usage_logs")
+    rows = "SELECT to_jsonb(t) - 'google_sub' FROM {} t ORDER BY 1"
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        await connection.run_sync(migrate, BEFORE_GOOGLE)
+        await add_accounts_with_data(connection)
+
+        async def read() -> list[Any]:
+            return [(await connection.scalars(text(rows.format(table)))).all() for table in tables]
+
+        async def logins() -> list[Any]:
+            query = "SELECT email, role, is_active, password_hash FROM users ORDER BY email"
+            return [tuple(row) for row in await connection.execute(text(query))]
+
+        before = await read()
+        assert [len(table) for table in before] == [3, 1, 1, 2, 1]
+        logins_before = await logins()
+        assert logins_before == [
+            ("admin@example.com", "admin", True, "hash-of-the-admin"),
+            ("anna@example.com", "user", True, "hash-of-anna"),
+            ("gone@example.com", "user", False, "hash-of-gone"),
+        ]
+
+        await connection.run_sync(migrate, "head")
+
+        # Every row of every table is as it was: the same roles, passwords, documents, chats.
+        assert await read() == before
+        assert await logins() == logins_before
+        # Nobody is connected with Google, whatever their email is.
+        assert (await connection.scalars(text("SELECT google_sub FROM users"))).all() == [None] * 3
+        # Code from before the migration does not name the new column. It still works.
+        await connection.execute(
+            text(OLD_USER),
+            {
+                "id": "00000000-0000-0000-0000-00000000000d",
+                "email": "late@example.com",
+                "password_hash": "hash",
+                "full_name": None,
+                "role": "user",
+                "is_active": True,
+            },
+        )
+        await connection.execute(text("DELETE FROM users WHERE email = 'late@example.com'"))
+
+        await connection.run_sync(migrate, BEFORE_GOOGLE)
+        assert await read() == before
+        assert await logins() == logins_before
+        await transaction.rollback()
+
+
+@pytest.mark.parametrize(
+    ("user", "rule"),
+    [
+        # No password and no Google account: nobody could ever log in.
+        (
+            {"email": "x@example.com", "password_hash": None, "google_sub": None},
+            "ck_users_has_login_method",
+        ),
+        (
+            {"email": "x@example.com", "password_hash": None, "google_sub": ""},
+            "ck_users_google_sub_not_empty",
+        ),
+        # The Google account of somebody else.
+        (
+            {"email": "x@example.com", "password_hash": None, "google_sub": "111"},
+            "uq_users_google_sub",
+        ),
+        (
+            {"email": "x@example.com", "password_hash": "hash", "google_sub": "111"},
+            "uq_users_google_sub",
+        ),
+        # The email of somebody else. It is not connected: it is refused.
+        (
+            {"email": "google@example.com", "password_hash": None, "google_sub": "999"},
+            "uq_users_email",
+        ),
+    ],
+)
+async def test_database_refuses_accounts_that_break_the_google_rules(
+    db_engine: AsyncEngine, user: dict[str, Any], rule: str
+) -> None:
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        await connection.execute(
+            text(GOOGLE_USER),
+            {"email": "google@example.com", "password_hash": None, "google_sub": "111"},
+        )
+
+        with pytest.raises(IntegrityError, match=rule):
+            await connection.execute(text(GOOGLE_USER), user)
+        await transaction.rollback()
+
+
+async def test_way_back_is_closed_while_accounts_without_a_password_exist(
+    db_engine: AsyncEngine,
+) -> None:
+    """The old table cannot hold them. They are not deleted and get no invented password."""
+    columns = "SELECT column_name FROM information_schema.columns WHERE table_name = 'users'"
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        await connection.run_sync(migrate, BEFORE_GOOGLE)
+        await add_accounts_with_data(connection)
+        await connection.run_sync(migrate, "head")
+        await connection.execute(
+            text(GOOGLE_USER),
+            {"email": "google@example.com", "password_hash": None, "google_sub": "111"},
+        )
+        # Anna has connected her account later: she has both.
+        await connection.execute(
+            text("UPDATE users SET google_sub = '222' WHERE id = :id"), {"id": ANNA}
+        )
+
+        with pytest.raises(RuntimeError, match="1 accounts have no password"):
+            await connection.run_sync(migrate, BEFORE_GOOGLE)
+
+        # Nothing was changed by the attempt.
+        assert "google_sub" in (await connection.scalars(text(columns))).all()
+        assert (await connection.scalar(text("SELECT version_num FROM alembic_version"))) != (
+            BEFORE_GOOGLE
+        )
+        assert (await connection.scalar(text("SELECT count(*) FROM users"))) == 4
+        assert (await connection.scalar(text("SELECT count(*) FROM documents"))) == 1
+
+        # After somebody has decided what happens to that account, the way back is open.
+        await connection.execute(text("DELETE FROM users WHERE email = 'google@example.com'"))
+        await connection.run_sync(migrate, BEFORE_GOOGLE)
+
+        assert "google_sub" not in (await connection.scalars(text(columns))).all()
+        # Anna kept her account, her password and her data. Only the connection is forgotten.
+        anna = (
+            await connection.execute(
+                text("SELECT email, role, password_hash FROM users WHERE id = :id"), {"id": ANNA}
+            )
+        ).one()
+        assert tuple(anna) == ("anna@example.com", "user", "hash-of-anna")
+        assert (await connection.scalar(text("SELECT count(*) FROM documents"))) == 1
+        assert (await connection.scalar(text("SELECT count(*) FROM messages"))) == 2
+        with pytest.raises(IntegrityError, match="password_hash"):
+            async with connection.begin_nested():
+                await connection.execute(text("UPDATE users SET password_hash = NULL"))
         await transaction.rollback()

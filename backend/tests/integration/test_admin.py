@@ -422,7 +422,8 @@ async def test_no_admin_answer_holds_a_password_a_token_a_file_name_or_a_chat(
             Message(session_id=chat.id, role=MessageRole.ASSISTANT, content="SECRET-ANSWER")
         )
         await session.commit()
-        hashes = list(await session.scalars(select(User.password_hash)))
+        hashes = [value for value in await session.scalars(select(User.password_hash)) if value]
+        assert len(hashes) >= 2  # everybody here has a password
         keys = list(await session.scalars(select(Document.storage_key)))
         file_hashes = list(await session.scalars(select(Document.file_hash)))
     await world.add_usage(anna, "0.0003")

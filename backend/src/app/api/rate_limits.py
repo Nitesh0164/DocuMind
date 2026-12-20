@@ -36,6 +36,7 @@ def limits_of(settings: Settings) -> dict[str, Limit]:
         LOGIN.name: settings.rate_limit_login_ip,
         LOGIN_ACCOUNT: settings.rate_limit_login_account,
         REGISTER.name: settings.rate_limit_register,
+        GOOGLE_NONCE.name: settings.rate_limit_google_nonce,
         CHAT.name: settings.rate_limit_chat,
         UPLOAD.name: settings.rate_limit_upload,
         GENERAL.name: settings.rate_limit_general,
@@ -87,6 +88,10 @@ class RateLimited:
 # Guessing passwords, and filling the database with accounts. Nobody is logged in yet.
 LOGIN = RateLimited("login", by="address", must_work=True)
 REGISTER = RateLimited("register", by="address", must_work=True)
+# The first step of a login with Google: each one saves an entry in Redis for ten minutes.
+# A page asks for one when it opens, so this has a counter of its own. With the counter
+# of LOGIN, opening the login page a few times would lock the password login.
+GOOGLE_NONCE = RateLimited("google_nonce", by="address", must_work=True)
 # These cost money or disk space.
 CHAT = RateLimited("chat", by="user", must_work=True)
 UPLOAD = RateLimited("upload", by="user", must_work=True)
@@ -98,6 +103,16 @@ GENERAL = RateLimited("general", by="user", must_work=False)
 REFRESH = RateLimited(GENERAL.name, by="address", must_work=True)
 
 LOGIN_ACCOUNT = "login_account"
+
+
+async def count_new_account(limiter: RateLimiter | None, request: Request) -> None:
+    """Count one new account for this address, on the counter of REGISTER.
+
+    A login with Google makes an account if there is none. That must not be a way around
+    the limit of the registration form, so both use one counter and one limit.
+    """
+    if limiter is not None:
+        await limiter.hit(REGISTER.name, address_of(request), must_work=True)
 
 
 async def count_login_attempt(limiter: RateLimiter | None, email: str) -> None:

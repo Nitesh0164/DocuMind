@@ -6064,3 +6064,526 @@ there are 244 px.
   `min-h-`. The pattern only looks for `max-h-` and a class that starts with `h-`.
 - **The complaint could not be seen at 1440 × 900**, where I had checked before. The check
   now starts with the real size of this laptop.
+
+## 2026-12-20 — Before Phase 10: Google sign-in, step G1 (database, settings, token check)
+
+**Built:** The ground for "Continue with Google", with nothing switched on yet. An account
+can now belong to a Google account and can exist without a password. New settings switch
+Google sign-in on and off (off by default). A new module checks a token of Google and says
+which Google account it is about. There is no route and no button yet: those are G2 and G3.
+
+**Files:**
+- `backend/migrations/versions/20261220_1200_add_google_identity.py` (new)
+- `backend/src/app/models/user.py` — `google_sub`, `password_hash` may be empty, three rules
+- `backend/src/app/services/google_identity.py` (new) — `GoogleKeys`, `GoogleTokenVerifier`
+- `backend/src/app/services/auth.py` — password login for an account without a password
+- `backend/src/app/core/config.py` — four `GOOGLE_*` settings and their checks
+- `.env.example`, `docker-compose.yml` — the new settings, off
+- `backend/pyproject.toml`, `backend/uv.lock` — `pyjwt[crypto]` (adds `cryptography`)
+- Tests: `tests/google_fakes.py` (new), `tests/test_google_identity.py` (new),
+  `tests/test_config.py`, `tests/test_auth_service.py`, `tests/conftest.py`,
+  `tests/integration/test_migrations.py`, `tests/integration/test_models.py`,
+  `tests/integration/test_admin.py`
+
+**How it works:**
+1. *The table.* `users` gets a column `google_sub`. It holds the number that Google gives
+   to an account ("sub", the subject). Most rows have nothing there (NULL). `password_hash`
+   may now be NULL too, for an account that is made with Google. Three rules live in the
+   database itself: one Google account is at most one row (`uq_users_google_sub`), the
+   number is never an empty text, and a row has a password or a Google account or both
+   (`ck_users_has_login_method`). The migration changes no existing row.
+2. *The settings.* `GOOGLE_AUTH_ENABLED=false` is the default. `true` is refused at startup
+   unless `GOOGLE_CLIENT_ID` is a real ID. The address of Google's keys must be `https`.
+3. *The token check.* After the click, Google gives the browser an ID token: a signed text
+   with three parts (header, claims, signature). `GoogleTokenVerifier.verify` refuses it
+   unless all of this is true:
+   - it is signed with RS256 by a key that Google publishes (the signature)
+   - `aud` is exactly our client ID (made for us, not for another web site)
+   - `iss` is `accounts.google.com` or `https://accounts.google.com`
+   - `exp` is not over and `iat` is not in the future (30 seconds of tolerance)
+   - `sub` is there (the stable number of the account)
+   - `email_verified` is exactly `true`
+   - `nonce` is there. It is returned to the caller, which must check it and use it up (G2).
+4. *The keys.* `GoogleKeys` reads the public keys from Google over HTTPS with `httpx` and
+   keeps them in memory as long as Google's `Cache-Control: max-age` says (never under 5
+   minutes, never over 1 day). If a token names a key we do not have, the keys are read
+   again, but at most once per minute. If Google cannot be reached, nobody is let in (503).
+5. *Password login.* An account without a password answers exactly like an unknown email:
+   one Argon2 check against a hash that belongs to nobody, then "Email or password is
+   incorrect".
+
+**Key concepts:**
+- **ID token (OpenID Connect):** a JWT that says who logged in. It is for the web site that
+  asked (the audience). It is not an access token: it opens nothing at Google.
+- **`sub` (subject):** Google's number for an account. It never changes and is never given
+  to another account. An email can change and can get a new owner, so it is no identity.
+- **Asymmetric signature (RS256):** Google signs with a private key that only Google has.
+  Everybody can check the signature with the public key. Our own tokens use HS256: one
+  secret that signs and checks, which is fine because we are both sides.
+- **JWKS:** the list of public keys at a fixed address. Each key has a name (`kid`), and
+  the header of a token names the key that signed it. Google changes the keys regularly.
+- **Algorithm confusion:** the header of a token also names an algorithm. A server that
+  believes it can be told "none" (no signature), or "HS256 with the public key as the
+  secret". So the algorithm is fixed in our code and the header is only compared with it.
+- **Audience check:** without it, a token that a user gave to any other site with Google
+  login would log in here. The signature would be perfectly valid.
+- **Nullable unique column:** in PostgreSQL two NULLs are never equal, so a unique rule
+  allows many rows without a value and still forbids the same value twice.
+- **Check constraint:** a rule that the database tests on every INSERT and UPDATE, so it
+  holds even if the application has a bug.
+- **Fail closed:** if a check cannot be done (no keys), the answer is "no", not "yes".
+
+**Decisions:**
+- *PyJWT with `cryptography` and our own async key fetch.* Rejected: `google-auth`, the
+  library of Google. It fetches the keys with `requests`, which blocks the event loop (the
+  same problem as slowapi in Phase 9.1a), and it brings several more packages. Also
+  rejected: `jwt.PyJWKClient`, which is part of PyJWT but uses blocking `urllib`.
+- *One column on `users`.* Rejected: a table `user_identities` (user, provider, subject).
+  It is the right shape for several providers, but we have one, and it would add a join to
+  every login. It can be added later by moving this column.
+- *The downgrade refuses* while accounts without a password exist. Rejected: deleting them
+  (their documents and chats would be lost) or inventing a password (a login that nobody
+  knows). A person must decide.
+- *The verifier returns the nonce and does not check it.* It has no Redis and no browser
+  secret. Checking it is the job of G2, with an atomic compare-and-delete.
+- *Old keys are not used when Google is away.* Rejected: "use what we had". Google may
+  have taken a key back because it was stolen.
+- *One answer for every refused token*, with the reason only in our log. Rejected: telling
+  the caller what was wrong, which helps somebody who is building a false token.
+
+**Commands:**
+```bash
+cd backend
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+uv run pytest --cov                                   # 1,832 passed, 2 skipped, 82.85%
+uv run pytest tests/test_google_identity.py           # 91 tests, no network
+uv run pytest -m integration tests/integration/test_migrations.py \
+  tests/integration/test_models.py tests/integration/test_auth.py \
+  tests/integration/test_admin.py                     # 72 passed (needs `make up`)
+uv run alembic upgrade head                           # applies 5d9c2e7a41b8
+uv run alembic downgrade 2b8d4f6a9c15                 # the way back
+```
+Backup before the migration: `D:\AI Project\documind-backups\db-before-google-auth-20261220.dump`
+(36 KB, outside the repository). To restore it:
+`docker exec -i documind-postgres-1 pg_restore -U documind -d documind --clean --if-exists < that file`.
+The full suite (`make test-all`) was not run for this step.
+
+**Interview Q&A:**
+1. *How do you verify a Google ID token on the backend?* Read the key name from the header,
+   take that public key from Google's JWKS, and check the RS256 signature. Then check that
+   `aud` is my client ID, `iss` is Google, the token is not expired, and the email is
+   verified. I identify the user by `sub`. The algorithm is fixed in my code.
+2. *Why not find the account by email?* An email can change, and a provider can give an
+   address to a new person. If I connect accounts by email, whoever gets that address gets
+   the account with all its documents. `sub` never changes. An existing password account
+   with the same email is not connected: the sign-in is refused.
+3. *What happens when Google changes its signing keys?* A token arrives with a `kid` that
+   is not in my cache. I fetch the list again and find it. I do that at most once per
+   minute, so that invented key names cannot make my server send a flood of requests.
+
+**Gotchas:**
+- **A token with half a character crashed the check.** JSON can carry `"\ud800"`, which
+  cannot be turned into bytes, so the library raised `UnicodeEncodeError` instead of "invalid
+  token". That would have been a 500. A real token is plain ASCII, so anything else is
+  refused first. Found by a test with odd inputs.
+- **One broken key spoiled the whole list.** `RSAAlgorithm.from_jwk` raises `InvalidKeyError`,
+  `ValueError` or `TypeError`, depending on what is wrong. Only the first was caught. Found
+  because coverage showed that the `continue` under it never ran.
+- **Three older migration tests failed.** They go on to "head" and compare the rows with
+  what they were. "head" now has `google_sub`. Each of them leaves that one column out, as
+  one of them already did for `text_removed`. All old columns are still compared.
+- **`password_hash` is now `str | None`**, so mypy found every place that used it as a
+  text: the login, and two tests. The login treats "no password" like "no such user".
+- **The `api` and `worker` containers were not rebuilt.** They run older code, which works
+  with the new table: it never names `google_sub` and always saves a password.
+
+## 2026-12-20 — Before Phase 10: Google sign-in, step G2 (nonce, service, routes)
+
+**Built:** The backend of "Continue with Google" is complete. Three new routes: one says if
+Google sign-in exists, one starts a login (a nonce and a secret), one finishes it (a token
+of Google in, our normal access and refresh tokens out). A nonce lives ten minutes in Redis
+and works once. It is still switched off by default, and the pages have no button yet (G3).
+
+**Files:**
+- `backend/src/app/services/google_nonce.py` (new) — `GoogleNonceStore`, the Lua script
+- `backend/src/app/services/google_auth.py` (new) — `GoogleAuthService`, the account rules
+- `backend/src/app/services/auth.py` — `tokens_for()`, used by both ways to log in
+- `backend/src/app/services/google_identity.py` — `create_google_client()`, no redirects
+- `backend/src/app/repositories/user.py` — `get_by_google_sub`, `DuplicateGoogleAccountError`
+- `backend/src/app/api/v1/auth.py` — `GET /auth/providers`, `POST /auth/google/nonce`,
+  `POST /auth/google`
+- `backend/src/app/api/rate_limits.py` — rule `GOOGLE_NONCE`, `count_new_account()`
+- `backend/src/app/api/dependencies.py`, `backend/src/app/schemas/auth.py`, `backend/src/app/main.py`
+- `backend/src/app/core/config.py`, `.env.example` — only Google's own address for the keys,
+  `GOOGLE_NONCE_TTL_SECONDS`, `GOOGLE_NONCE_TIMEOUT_SECONDS`, `RATE_LIMIT_GOOGLE_NONCE`
+- Tests: `tests/test_google_nonce.py`, `tests/test_google_auth_service.py`,
+  `tests/test_google_auth_routes.py`, `tests/integration/test_google_nonce.py`,
+  `tests/integration/test_google_auth.py` (all new), `tests/google_fakes.py`,
+  `tests/test_config.py`, `tests/test_rate_limit_routes.py`
+
+**How it works:**
+1. *Start.* The page calls `POST /api/v1/auth/google/nonce`. The server makes two random
+   texts of 32 bytes each: a nonce and a secret. Redis gets one entry for ten minutes: the
+   SHA-256 of the nonce is the key, the SHA-256 of the secret is the value. The page gets
+   both texts. It gives the nonce to Google and keeps the secret in memory.
+2. *Click.* Google signs a token that contains the nonce and gives it to the page.
+3. *Finish.* The page calls `POST /api/v1/auth/google` with the token and the secret.
+   The server works in a fixed order:
+   - the token: signature, audience, issuer, dates, subject, verified email (G1). A token
+     that fails stops here, and the nonce is not touched.
+   - the nonce: one Lua script in Redis reads the entry, compares the hash of the secret,
+     and deletes the entry only if it fits. A wrong secret leaves the entry as it is.
+   - the account: looked up by `google_sub`. Found: log in. Not found and the email is
+     free: a new account with role `user` and no password. Not found and the email has an
+     account: 409 `account_exists`, and nothing is connected or changed.
+   - the tokens: `AuthService.tokens_for(user)`, the same call as after a password login.
+4. *Limits.* Starts have their own rule (30 a minute for one address). Finishing uses the
+   rule of the password login (5 a minute for one address, one counter for both). A new
+   account counts on the counter of the registration form (3 an hour for one address).
+5. *Switched off* (the default), both POST routes answer 404 and `GET /auth/providers`
+   answers `{"google": null}`.
+
+**Key concepts:**
+- **Nonce ("number used once"):** a random text that our server gives out and Google signs
+  into the token. A token whose nonce we do not know, or have already used, is refused. So
+  a token cannot be sent twice (replay), and only a login that we started counts.
+- **Binding to the browser:** the secret never goes to Google. Only the page that started
+  the login has it. So a copy of the token is not enough, and nobody can make the browser
+  of another person finish a login that it did not start (login CSRF). It is the idea of
+  PKCE: prove at the end that you are the one who began.
+- **Compare-and-delete:** "is it right?" and "use it up" must be one step. As two commands,
+  two requests with the same token could both read the entry before either deletes it.
+- **Lua script in Redis:** Redis runs a script from start to end before it does anything
+  else. That makes several commands atomic without a lock.
+- **Hash as the key:** Redis never holds the nonce or the secret, only their SHA-256.
+  Whoever can read Redis can finish no login. Plain SHA-256 is enough because 32 random
+  bytes cannot be guessed. A password needs Argon2 because people choose guessable ones.
+- **Allowlist:** a list of the values that are allowed, where everything else is refused.
+  The opposite (a list of forbidden values) always misses a case.
+- **Unique constraint as the last word:** two requests can both see "no such user" and both
+  insert. The check in the code cannot prevent that. The database refuses the second row.
+- **Rollback after a failed INSERT:** in PostgreSQL a transaction with an error accepts no
+  more commands. It must be rolled back before the session can read again.
+- **Fail closed:** if Redis does not answer, the answer is 503, never "let them in".
+
+**Decisions:**
+- *The server makes the secret* and returns it once. Rejected: the page makes it and sends
+  only its hash (exactly like PKCE). That is a little stronger, because the secret travels
+  once and not twice, but both go over HTTPS, and the page would need `crypto.subtle` and
+  more code that can go wrong.
+- *A wrong secret does not use the nonce up.* Rejected: delete on every attempt. Then
+  anybody who sees a nonce could spoil the login of the real user. A nonce is less
+  private than the secret: the page hands it to Google. Guessing a secret of 256 bits is not possible.
+- *Claims first, nonce second.* Rejected: the nonce first. Then a token that Google never
+  signed could use up the nonce of somebody else.
+- *The keys come only from `https://www.googleapis.com/oauth2/v3/certs`*, compared as a
+  whole text at startup. Rejected: "any https address" (G1). Whoever chooses where the
+  keys come from can sign a token for any account. The address is Google's `jwks_uri`.
+- *A rule of its own for starts.* Rejected: the counter of the login. A page starts a login
+  when it opens, so opening the login page five times would lock the password login.
+- *New accounts count as registrations.* Rejected: no count. Google sign-in would be a way
+  around the limit of 3 new accounts an hour.
+- *After a refused INSERT, look again for the Google account.* Rejected: answer 409. The
+  same person in two tabs would get an error although their account was just made. And
+  PostgreSQL may name the email rule or the Google rule first, so both errors are handled.
+- *The stored email is not updated* when the email at Google changes. It could belong to
+  another account here, and "nothing is changed" is the simpler promise.
+
+**Commands:**
+```bash
+cd backend
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+uv run pytest --cov                                   # 1,970 passed, 2 skipped, 83.39%
+uv run pytest tests/test_google_nonce.py tests/test_google_auth_service.py \
+  tests/test_google_auth_routes.py                    # 116 tests, no Docker
+uv run pytest -m integration tests/integration/test_google_auth.py \
+  tests/integration/test_google_nonce.py tests/integration/test_auth.py \
+  tests/integration/test_rate_limit.py tests/integration/test_migrations.py \
+  tests/integration/test_models.py tests/integration/test_admin.py   # 100 passed
+```
+The full suite (`make test-all`) was not run for this step. No real Google token has been
+checked yet: that needs a client ID (G4). The `api` container was not rebuilt.
+
+**Interview Q&A:**
+1. *How do you stop a stolen Google ID token from being replayed?* The token must contain a
+   nonce that my server gave out. The nonce is stored in Redis for ten minutes and deleted
+   when it is used. The request must also bring a secret that only the starting browser
+   has. Check and delete are one Lua script, so of many copies exactly one passes.
+2. *Two requests register the same Google account at the same moment. What happens?* Both
+   find no user and both insert. The unique constraint on `google_sub` (or on the email)
+   refuses the second. That request rolls back, reads the user that the first one saved,
+   and logs in. One row, and nobody sees an error.
+3. *A user has a password account. Somebody signs in with Google using the same email. Why
+   do you not connect them?* A matching email does not prove it is the same person. If I
+   connected them, the Google account would get all documents of the password account. I
+   answer 409 and change nothing. Connecting needs the user to prove both, which is a
+   separate feature.
+
+**Gotchas:**
+- **`int(1.5)` is 1.** The store turned the answer of Redis into a number, so a strange
+  answer could have meant "the nonce was right". It now accepts only the three exact
+  integers of the script. Found by a test with odd answers.
+- **The fake database refused every second password account.** It compared
+  `google_sub == google_sub`, and `None == None` is true in Python. In PostgreSQL two NULLs
+  are never equal. The fake now only compares real values.
+- **All new tests passed on the first run**, which proves little. So I broke the code on
+  purpose in five ways (nonce before the token, a wrong secret deletes, connect by email,
+  no registration count, no recovery after the race). Each was caught. The Lua script can
+  only be caught by the tests with the real Redis: the fake does not run Lua.
+- **A concurrent duplicate can be reported as an email error.** The same Google account
+  has the same email, and PostgreSQL names whichever rule it checks first. Treating only
+  `uq_users_google_sub` as "the same person was faster" would have answered 409.
+- **The nonce expires while a page stays open.** After ten minutes the page must ask for a
+  new one before the click can work. That is a task for the frontend in G3.
+
+## 2026-12-20 — Before Phase 10: Google sign-in, step G3 (the button on the pages)
+
+**Built:** The login and the registration page now show the official "Continue with
+Google" button below their own button, with an "or" line between them. It appears only if
+the server says that Google sign-in is on. A click opens Google's window. The answer of
+Google goes to our server together with the secret, and the server gives the same access
+and refresh tokens as a password login. Password login and registration are unchanged.
+
+**Files:**
+- `frontend/src/features/auth/google/gis.ts` (new) — loads the script of Google once, and
+  the types of the two functions we use
+- `frontend/src/features/auth/google/sign-in.ts` (new) — the login itself: nonce, secret,
+  setup of Google, the answer of Google, errors, refresh
+- `frontend/src/features/auth/google/GoogleSignIn.tsx` (new) — the "or" line, the place of
+  the button, the messages
+- `frontend/src/features/auth/google/google.test.tsx` (new) — 45 tests
+- `frontend/src/api/auth.ts` — `getAuthProviders`, `startGoogleLogin`, `logInWithGoogle`
+- `frontend/src/features/auth/AuthForm.tsx` — a new optional place `alternative`
+- `frontend/src/features/auth/LoginPage.tsx`, `RegisterPage.tsx` — put `<GoogleSignIn />` there
+- `frontend/src/test/fakeApi.ts`, `app.tsx`, `setup.ts` — test helpers (see below)
+- No new npm package. `package.json` and `package-lock.json` are unchanged.
+
+**How it works:**
+1. The page asks `GET /auth/providers` once. `{"google": null}` or no answer: nothing of
+   Google is shown, no script is loaded, and no nonce is asked for.
+2. With a client ID, `sign-in.ts` adds `<script src="https://accounts.google.com/gsi/client">`
+   to the page and asks our server `POST /auth/google/nonce`. The script comes first: if a
+   blocker stops it, the server is not asked at all.
+3. It calls `google.accounts.id.initialize({client_id, nonce, callback, auto_select: false,
+   ux_mode: 'popup'})`, once for this nonce. Then the component asks Google to draw its
+   button with `renderButton`.
+4. The user clicks and chooses an account in Google's window. Google calls our callback
+   with an ID token. The nonce is inside that token, signed by Google.
+5. The callback reads the nonce from the token, finds the secret that belongs to it in
+   memory, removes it from memory, and sends `POST /auth/google {credential, secret}`.
+6. The answer is a token pair. `startSession(tokens)` stores it, exactly like a password
+   login. `GuestRoute` sees the session and opens the app, or the page that was asked for.
+7. After nine of the ten minutes of a nonce, a new one is fetched and Google is set up
+   again, but only while the tab is visible and a button is on the page.
+
+Why `sign-in.ts` lives outside of React: React StrictMode shows a component, removes it
+and shows it again. Moving from login to registration does the same. If the nonce were
+fetched in a component, each of these would fetch a new one and set Google up again.
+So the state is in plain variables of the module (one per tab), and a component only says
+"a button is on the page now" (`attachGoogleSignIn`) and reads the state with
+`useSyncExternalStore`, the same way `AuthProvider` reads the session.
+
+What the user sees when something goes wrong:
+- 409 `account_exists`: "An account with this email already exists. Log in with your email
+  and password." The form stays filled. A new nonce is fetched for the next try.
+- 401 `google_nonce_invalid` or `google_token_invalid`, 403 `google_email_not_verified`:
+  the message of the server, and a new nonce (the server has used the old one up or will
+  not take it).
+- 429 and 503 at the login: the message of the server ("Too many requests. Please try
+  again in N seconds."). The nonce is kept, because the server did not look at it.
+- 429 and 503 at the start, or the script of Google does not load: the message, no button
+  of Google, and a button "Try Google sign-in again". The page never repeats by itself.
+- 404: "Google sign-in is not available right now." (it was switched off meanwhile).
+
+**Key concepts:**
+- **Google Identity Services (GIS):** the script of Google for sign-in in a browser. It
+  draws the button inside its own frame, so our page cannot fake a click or read the
+  Google password. It hands our page only an ID token.
+- **Official button:** `renderButton` draws it. Google does not allow a self-made button
+  with its logo for this flow, and its own button keeps Google's rules for colours and text.
+- **One Tap and automatic sign-in:** One Tap is a small window of Google that appears
+  without a click. It only appears if code calls `google.accounts.id.prompt()`. We never
+  call it, and our type for the script does not even have it. `auto_select: false` means
+  that nobody is logged in without a click.
+- **Module state and `useSyncExternalStore`:** state that must live longer than a component
+  goes into a module. `useSyncExternalStore(subscribe, getSnapshot)` lets React read it and
+  draw again when it changes. The snapshot must be the same object until something changes.
+- **React StrictMode:** in development, React runs every effect, its cleanup, and the effect
+  again. This finds effects that are not safe to repeat. Production runs them once.
+- **In-flight promise:** `preparing` holds the promise of the request that is on its way.
+  A second caller sees it and does nothing. This is how two callers share one request.
+- **Epoch counter:** a number that grows when everything starts again (after a login). An
+  answer that arrives late compares its number with the current one and is dropped.
+- **Page Visibility API:** `document.visibilityState` and the `visibilitychange` event say
+  if the tab is in front. A tab in the background gets no new nonce.
+- **In-memory secret:** the secret is in a variable of `sign-in.ts` only. Not in
+  sessionStorage, localStorage, a cookie, the address, the page or React state. A reload
+  loses it, and the page asks for a new one. Script from another tab or site cannot read it.
+- **ResizeObserver:** tells us the width of the form. Google needs the width of its button
+  in pixels (at most 400), so a narrow phone gets a narrower button.
+
+**Decisions:**
+- State in a module, and not in a React hook or a context. Rejected: `useEffect` with
+  `useRef` guards in the component. A ref lives only as long as its component, so going
+  from login to registration would fetch a second nonce and call `initialize` again.
+- The secret is looked up by the nonce inside the token. Rejected: "always send the newest
+  secret". After a refresh, a window of Google that was opened before can still answer
+  with the old nonce. With the newest secret, the server would refuse that login.
+- A new nonce one minute before the old one ends, plus a fallback: if the server still says
+  401, show the message and fetch a new one. Rejected: fetch a nonce at the click. The
+  click happens inside Google's frame, so our page does not see it in time.
+- The question about providers is not retried and does not block the form. Rejected:
+  waiting for it before showing the page. Password login must work if this request fails.
+- The button is below the form's own button. Rejected: above the form. That would move
+  every existing field down and change the first look of both pages.
+- Tests: `fakeApi` answers `/auth/providers` with `{"google": null}` by itself unless a
+  test asks for it. Rejected: adding the request to the lists in 20 older tests. They are
+  not about Google, and a default server has it switched off.
+- `getAuthProviders` does not take the abort signal of the query. With the signal, StrictMode
+  cancels the first request and sends a second one.
+
+**Commands:**
+```bash
+cd frontend
+npm run lint
+npm test                                  # 270 tests
+npx vitest run src/features/auth/google   # only the 45 Google tests
+npm run build
+```
+
+**Interview Q&A:**
+1. *How do you stop React StrictMode from fetching two nonces?* The fetch is not in the
+   component. A module keeps the promise of the request that is on its way and the nonce it
+   got. The component only reports that it is on the page. A second report finds the
+   promise or a fresh nonce and does nothing.
+2. *Where is the browser secret, and why not in sessionStorage?* In a variable of one
+   module. Storage can be read by any script that runs on the page, and it stays after the
+   tab should have forgotten it. The secret is needed for one request, so memory is enough.
+   The price is small: a reload asks for a new nonce.
+3. *What happens if the user leaves the login page open for an hour?* A nonce lives ten
+   minutes. A timer fetches a new one after nine, but only in a visible tab. A tab that
+   was hidden gets its new nonce when the user comes back. If a click still arrives with an
+   old nonce, the server answers 401, the page says "expired, try again" and is ready.
+
+**Gotchas:**
+- **Two requests for providers in StrictMode.** TanStack Query cancels a request when its
+  component is removed, if the request uses the query's signal. StrictMode removes the
+  component at once, so the request was sent twice. Fix: no signal for this one request.
+- **A script that never answers.** A `<script>` tag has no timeout. Ours gives up after ten
+  seconds, removes the tag (a failed tag never loads again) and lets the user try again.
+- **Mutation check.** Ten deliberate mistakes in the code. The first run missed two: a
+  used secret that could be sent again, and a failed start that repeats when the tab is
+  shown again. Two tests were added. Now all ten are caught.
+- **Google's button is at most 400 px wide.** The registration form is 420 px wide, so the
+  button there is 10 px shorter on each side than "Create account". It is centred.
+- **The registration page is 88 px higher now.** In a window of 1536 x 730 it already
+  scrolled by 64 px. Now it scrolls by 152 px, and the Google button sits at the lower
+  edge of the window. The login page still fits without scrolling.
+- **Not checked yet:** the real script of Google and a real Google account. The tests and
+  the layout check use a stand-in with the size of the real button. That is step G4, with
+  a real client ID. Page headers (CSP, `Cross-Origin-Opener-Policy:
+  same-origin-allow-popups`) for Google are a task for Phase 10.
+
+## 2026-12-20 — Before Phase 10: Google sign-in, step G4 (containers, live check, guide)
+
+**Built:** The `api` and the `frontend` container were built again, one after the other, so
+that they run the Google code of G1 to G3. The rebuilt pair was checked live: the three
+routes, the logs, and the real page in Chrome. A guide for Google sign-in was written:
+how to switch it on, how a login works, the account rules, and the manual test.
+**The test with a real Google account is not recorded here yet:** at the time of this
+entry `.env` had no client ID, so the API answered `{"google": null}`.
+
+**Files:**
+- `docs/google-sign-in.md` (new) — setup, flow, account rules, limits, messages, manual
+  test, what to do if the button does not appear, what is left for Phase 10
+- `docs/README.md` — a link to the guide
+- `.env.example` — the comment pointed to a `README.md` that does not exist yet. It now
+  points to `docs/google-sign-in.md`.
+- No code was changed in this step.
+
+**How it works:**
+1. `docker compose build api`, then `docker compose up --detach --wait --no-deps api`.
+   The same two commands for `frontend`. `--wait` returns when the health check passes.
+   `--no-deps` leaves Postgres, Redis and the worker alone.
+2. All six containers were healthy afterwards. `GET /auth/providers` answered
+   `{"google": null}`, and `POST /auth/google/nonce` answered 404: switched off.
+3. Smoke test: the API was started once with a placeholder client ID, given on the command
+   line (`GOOGLE_AUTH_ENABLED=true GOOGLE_CLIENT_ID=smoke-test... docker compose up ...`).
+   - `GET /auth/providers` showed the ID, also through the proxy of the page.
+   - `POST /auth/google/nonce`: 200, a nonce and a secret of 43 characters each,
+     `expires_in` 600, `Cache-Control: no-store`.
+   - `POST /auth/google` with a text that is no token: 401 `google_token_invalid`. With an
+     extra field: 422.
+   - The API logs of these requests held the path and the status only. The nonce, the
+     secret and the credential appeared 0 times.
+4. The real page in Chrome (Vite dev server in the container, so React StrictMode is on),
+   with the real API. Only the script of Google was a stand-in, so nothing went to Google.
+   One request for providers, one nonce request, one `initialize`, no `prompt()`. Still one
+   of each after login -> register -> login. A token with our nonce but without a real
+   signature was refused by the server, the page showed "The sign-in with Google did not
+   work. Try again.", fetched one new nonce and stayed on `/login`. Storage stayed empty.
+5. The API was started again without the placeholder. It is switched off again, as `.env`
+   says. Users before and after: 1 admin, 4 users, 0 with a Google account.
+
+**Key concepts:**
+- **Build and start are two things.** `build` makes a new image from the code. `up` makes a
+  container from the image and gives it the environment. New code needs both. A new value
+  in `.env` needs only `up`: Compose sees the changed value and makes a new container.
+- **`${NAME:-default}` in `docker-compose.yml`:** Compose fills it in when `up` runs. It
+  looks at the shell first, then at `.env`, then takes the default. That is why a value on
+  the command line could switch Google on for one start without touching `.env`.
+- **Health check:** a command that Docker runs inside the container every few seconds.
+  "healthy" means that the last runs succeeded, not only that the process exists.
+- **Authorized JavaScript origin:** the address of a page (scheme, host, port) that may use
+  a client ID. Google compares it exactly. `http://localhost:5173` and
+  `http://127.0.0.1:5173` are two different origins.
+- **Smoke test:** a short check that the main path works at all, right after a deployment.
+  It does not replace the tests. It finds what tests cannot: a wrong image or setting.
+- **`sessionStorage`:** storage of one tab. A reload keeps it, a closed tab loses it. Our
+  refresh token lives there, so F5 keeps the login, and a new tab starts logged out. This
+  is the same for a password login and a Google login.
+
+**Decisions:**
+- The guide is `docs/google-sign-in.md`, next to `docs/data-lifecycle.md`. Rejected: a new
+  `README.md` in the root now. The README is Phase 11.1 and needs numbers from
+  `evals/results/`. A half README would have to be rewritten.
+- A placeholder client ID for the smoke test, given on the command line. Rejected: editing
+  `.env`. That file is never read or changed by the assistant. Also rejected: skipping the
+  live check until the real ID is there. Then a problem of the image and a problem of the
+  Google setup could not be told apart.
+- The script of Google was a stand-in in the browser check. Rejected: loading the real one
+  with the placeholder ID. Google would only answer with an error for an unknown client.
+- The `worker` was not rebuilt. It was not asked for, and it does not serve logins.
+
+**Commands:**
+```bash
+docker compose build api      && docker compose up --detach --wait --no-deps api
+docker compose build frontend && docker compose up --detach --wait --no-deps frontend
+docker compose ps
+curl http://localhost:8000/api/v1/auth/providers
+# after the two Google lines are in .env:
+docker compose up --detach --wait api
+```
+The manual test is in `docs/google-sign-in.md`, section "Check it by hand".
+
+**Interview Q&A:**
+1. *You changed a value in `.env`, but the container still has the old one. Why?* The
+   environment is given to a container when it is created. `docker compose up` compares
+   the settings and creates a new container if they changed. `restart` keeps the old one.
+2. *Why must the page be opened as `localhost` and not `127.0.0.1`?* Google ties a client
+   ID to a list of origins and compares the text exactly. An origin is scheme, host and
+   port. `127.0.0.1` is another host name, so the button would not load.
+3. *How do you check that no token ends up in the logs?* Make a login, keep the nonce, the
+   secret and the credential in the test script, then search the logs of the container
+   for these exact texts. Here each was found 0 times. Only path and status are logged.
+
+**Gotchas:**
+- **Google stayed switched off after the rebuild.** The container had
+  `GOOGLE_AUTH_ENABLED=false` and no client ID. The setup in the Google Cloud Console does
+  not reach the API by itself: the two lines must be in `.env`, and the API needs `up`.
+- **The worker was "unhealthy" for two minutes.** During the build the machine was busy
+  (1.4 GB of free memory), and four health checks ran longer than their 10 seconds. The
+  worker itself kept working, and the state went back to healthy without any action.
+- **`.env.example` named a file that does not exist.** It said "described in README.md".
+- **Not checked yet:** a login with a real Google account, with the real script of Google.
+  The worker still runs the image from before G2.
