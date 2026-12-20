@@ -9,6 +9,12 @@ from structlog.contextvars import bound_contextvars
 
 from app.core.logging import get_logger
 from app.ingestion.limits import PdfLimits
+from app.services.document_cleanup import (
+    ATTEMPT_DURATION,
+    CONFIRM_DELAY,
+    LEASE,
+    DocumentCleanupService,
+)
 from app.services.ingestion import (
     CLAIM_DURATION,
     JOB_DURATION,
@@ -17,12 +23,15 @@ from app.services.ingestion import (
     IngestionService,
     RetryLaterError,
 )
-from app.services.job_queue import INGEST_JOB
+from app.services.job_queue import CLEAN_JOB, INGEST_JOB, JobQueue
+from app.vectorstore import chroma
 from app.worker import (
     WorkerSettings,
     bind_job_id,
+    clean_deleted_document,
     ingest_document,
     ping,
+    queue_cleanups,
     requeue_waiting,
     start,
     stop,
@@ -39,7 +48,10 @@ def test_jobs_are_registered() -> None:
 
     assert jobs["ping"].coroutine is ping
     assert jobs[INGEST_JOB].coroutine is ingest_document
-    assert [job.coroutine for job in WorkerSettings.cron_jobs] == [requeue_waiting]
+    assert jobs[CLEAN_JOB].coroutine is clean_deleted_document
+    assert [job.coroutine for job in WorkerSettings.cron_jobs] == [requeue_waiting, queue_cleanups]
+    # Both look every minute, also right after a restart.
+    assert all(job.run_at_startup for job in WorkerSettings.cron_jobs)
 
 
 def test_times_fit_into_each_other() -> None:
@@ -50,6 +62,18 @@ def test_times_fit_into_each_other() -> None:
     assert PdfLimits(1).seconds < JOB_DURATION.total_seconds()
     assert JOB_DURATION.total_seconds() < timeout < CLAIM_DURATION.total_seconds()
     assert len(RETRY_DELAYS) == MAX_ATTEMPTS - 1
+
+
+def test_times_of_a_cleanup_fit_into_each_other() -> None:
+    """The attempt ends itself first, then arq would, and only then others may take over."""
+    job = next(j for j in WorkerSettings.functions if j.name == CLEAN_JOB)
+    assert job.timeout_s is not None
+
+    assert ATTEMPT_DURATION.total_seconds() < job.timeout_s < LEASE.total_seconds()
+    # PostgreSQL decides when a clean-up is tried again. arq must not do it as well.
+    assert job.max_tries == 1
+    # The second look comes later than any single write to ChromaDB can take.
+    assert CONFIRM_DELAY.total_seconds() > chroma._TIMEOUT_SECONDS
 
 
 def test_finished_job_leaves_no_result() -> None:
@@ -85,6 +109,40 @@ async def test_job_passes_the_ids_on_and_names_them_in_the_log(read_logs: ReadLo
     assert line["request_id"] == "request-1"
 
 
+class FakeCleanup:
+    def __init__(self) -> None:
+        self.cleaned: list[UUID] = []
+        self.queues: list[JobQueue] = []
+
+    async def clean(self, document_id: UUID) -> None:
+        self.cleaned.append(document_id)
+        get_logger("test").info("working")
+
+    async def queue_due(self, queue: JobQueue) -> None:
+        self.queues.append(queue)
+
+
+async def test_cleanup_job_passes_the_id_on_and_names_it_in_the_log(read_logs: ReadLogs) -> None:
+    document_id = uuid4()
+    cleanup = FakeCleanup()
+
+    with bound_contextvars():
+        await clean_deleted_document({"cleanup": cleanup}, str(document_id), request_id="request-1")
+
+    assert cleanup.cleaned == [document_id]
+    [line] = read_logs()
+    assert line["document_id"] == str(document_id)
+    assert line["request_id"] == "request-1"
+
+
+async def test_worker_looks_for_cleanups_that_are_due() -> None:
+    cleanup = FakeCleanup()
+
+    await queue_cleanups({"cleanup": cleanup, "redis": object()})
+
+    assert len(cleanup.queues) == 1
+
+
 async def test_retry_is_passed_to_arq() -> None:
     ingestion = FakeIngestion(RetryLaterError(timedelta(seconds=30)))
 
@@ -98,7 +156,12 @@ async def test_worker_starts_and_stops_without_any_service() -> None:
     ctx: dict[str, object] = {}
 
     await start(ctx)
-    assert isinstance(ctx["ingestion"], IngestionService)
+    ingestion, cleanup = ctx["ingestion"], ctx["cleanup"]
+    assert isinstance(ingestion, IngestionService)
+    assert isinstance(cleanup, DocumentCleanupService)
+    # The processing holds the lock of its document, and the clean-up asks the same locks.
+    assert ingestion._locks is not None
+    assert ingestion._locks is cleanup._locks
     await stop(ctx)
 
 

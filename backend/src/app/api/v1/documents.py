@@ -1,4 +1,4 @@
-"""Uploading documents and following their status: /api/v1/documents/..."""
+"""Uploading documents, following their status and deleting them: /api/v1/documents/..."""
 
 from http import HTTPStatus
 from typing import Annotated
@@ -7,7 +7,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Request, Response
 
 from app.api.dependencies import CurrentUser, DocumentServiceDep, UploadingUser
-from app.api.rate_limits import GENERAL, UPLOAD
+from app.api.rate_limits import DOCUMENT_DELETE, GENERAL, UPLOAD
 from app.api.uploads import UPLOAD_BODY, receive_file
 from app.api.v1.auth import RATE_LIMITED, errors
 from app.models import Document
@@ -89,6 +89,33 @@ async def get_document(
     document_id: UUID, user: CurrentUser, service: DocumentServiceDep
 ) -> Document:
     return await service.get(user.id, document_id)
+
+
+@router.delete(
+    "/{document_id}",
+    status_code=HTTPStatus.NO_CONTENT,
+    dependencies=[Depends(DOCUMENT_DELETE)],
+    response_class=Response,
+    responses=errors(
+        HTTPStatus.UNAUTHORIZED,
+        HTTPStatus.NOT_FOUND,
+        HTTPStatus.UNPROCESSABLE_ENTITY,
+        HTTPStatus.SERVICE_UNAVAILABLE,
+    ),
+)
+async def delete_document(
+    document_id: UUID, user: CurrentUser, service: DocumentServiceDep
+) -> Response:
+    """Delete one of your documents. This cannot be undone.
+
+    It is gone from your list, from search, chat and summaries at once. Its file and its
+    search data are erased from the server shortly afterwards. Answers in your chats stay
+    as they are, with the sources that they name.
+
+    You get a 404 if the document is not yours, or deleted already.
+    """
+    await service.delete(user.id, document_id)
+    return Response(status_code=HTTPStatus.NO_CONTENT)
 
 
 @router.get(

@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, within } from '@testing-library/react'
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { logOut, startSession } from '@/api/session'
 import type { UserDocument } from '@/api/types'
@@ -415,4 +415,171 @@ it('closes the menu of small screens after a click', async () => {
   await user.click(within(menu).getByRole('link', { name: 'Documents' }))
 
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+})
+
+describe('deleting a document', () => {
+  const isDelete = ({ method }: FakeRequest) => method === 'DELETE'
+  const deleteButton = (name: string) => screen.findByRole('button', { name: `Delete ${name}` })
+  const dialog = () => screen.findByRole('alertdialog', { name: 'Delete this document?' })
+  /** While the dialog is open, the page behind it is hidden from screen readers. */
+  const namesBehindDialog = () =>
+    within(screen.getByRole('list', { name: 'Your documents', hidden: true }))
+      .getAllByRole('listitem', { hidden: true })
+      .map((row) => row.querySelector('p')?.textContent)
+
+  /** A server that really forgets a deleted document, if `onDelete` answers 204. */
+  function backendThatDeletes(
+    documents: UserDocument[],
+    onDelete: (sent: FakeRequest) => Response | Promise<Response> = () =>
+      new Response(null, { status: 204 }),
+  ) {
+    let left = documents
+    return fakeApi(async (sent) => {
+      if (isDelete(sent)) {
+        const answer = await onDelete(sent)
+        if (answer.status === 204) left = left.filter(({ id }) => `/documents/${id}` !== sent.path)
+        return answer
+      }
+      if (sent.path === FIRST_PAGE) return json(200, onePage(left))
+      return workingBackend(sent)
+    })
+  }
+
+  it('asks first, and deletes nothing if the user says no', async () => {
+    const requests = backendThatDeletes([aDocument(), aDocument({ filename: 'other.pdf' })])
+    const user = openApp('/documents')
+
+    await user.click(await deleteButton('report.pdf'))
+
+    const question = await dialog()
+    expect(question).toHaveTextContent('report.pdf')
+    expect(question).toHaveTextContent('This cannot be undone.')
+    // Enter on a button that was hit by mistake must not delete anything.
+    expect(within(question).getByRole('button', { name: 'Cancel' })).toHaveFocus()
+
+    await user.keyboard('{Enter}')
+
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    expect(await namesIn()).toEqual(['report.pdf', 'other.pdf'])
+    expect(requests.filter(isDelete)).toEqual([])
+    expect(await deleteButton('report.pdf')).toHaveFocus() // back where the user was
+  })
+
+  it('removes the document from the page and the sidebar after a yes', async () => {
+    const requests = backendThatDeletes([aDocument(), aDocument({ filename: 'other.pdf' })])
+    const user = openApp('/documents')
+    expect(await screen.findByRole('button', { name: 'My Documents (2)' })).toBeVisible()
+
+    await user.click(await deleteButton('report.pdf'))
+    await user.click(within(await dialog()).getByRole('button', { name: 'Delete' }))
+
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument())
+    expect(await namesIn()).toEqual(['other.pdf'])
+    expect(screen.getByRole('button', { name: 'My Documents (1)' })).toBeVisible()
+    expect(screen.getByText('report.pdf was deleted.')).toHaveAttribute('role', 'status')
+    // The button is gone with its row. The list takes the focus, not the top of the page.
+    await waitFor(async () => expect(await mainList()).toHaveFocus())
+    const sent = requests.filter(isDelete)
+    expect(sent.map(({ path, token, body }) => [path, token, body])).toEqual([
+      ['/documents/report.pdf', 'anna', null],
+    ])
+  })
+
+  it('shows the empty page after the last document was deleted', async () => {
+    backendThatDeletes([aDocument()])
+    const user = openApp('/documents')
+
+    await user.click(await deleteButton('report.pdf'))
+    await user.click(within(await dialog()).getByRole('button', { name: 'Delete' }))
+
+    expect(await screen.findByText('You have no documents yet')).toBeVisible()
+    expect(screen.getByText('report.pdf was deleted.')).toHaveAttribute('role', 'status')
+    expect(screen.getByRole('button', { name: 'My Documents (0)' })).toBeVisible()
+  })
+
+  it('keeps the document and says why if the server refuses, and can try again', async () => {
+    let isBusy = true
+    const requests = backendThatDeletes([aDocument()], () =>
+      isBusy
+        ? apiError(429, 'rate_limit_exceeded', 'Too many requests. Try again in 20 seconds.')
+        : new Response(null, { status: 204 }),
+    )
+    const user = openApp('/documents')
+    await user.click(await deleteButton('report.pdf'))
+    await user.click(within(await dialog()).getByRole('button', { name: 'Delete' }))
+
+    expect(await within(await dialog()).findByRole('alert')).toHaveTextContent(
+      'The document was not deleted. Too many requests. Try again in 20 seconds.',
+    )
+    expect(namesBehindDialog()).toEqual(['report.pdf'])
+    expect(requests.filter(isDelete)).toHaveLength(1) // a change is never repeated by itself
+
+    isBusy = false
+    await user.click(within(await dialog()).getByRole('button', { name: 'Try again' }))
+
+    expect(await screen.findByText('You have no documents yet')).toBeVisible()
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  })
+
+  it('says so if the server cannot count requests right now', async () => {
+    backendThatDeletes([aDocument()], () =>
+      apiError(503, 'rate_limit_unavailable', 'Please try again in a moment.'),
+    )
+    const user = openApp('/documents')
+    await user.click(await deleteButton('report.pdf'))
+    await user.click(within(await dialog()).getByRole('button', { name: 'Delete' }))
+
+    expect(await within(await dialog()).findByRole('alert')).toHaveTextContent(
+      'The document was not deleted. Please try again in a moment.',
+    )
+    expect(namesBehindDialog()).toEqual(['report.pdf'])
+  })
+
+  it('takes "no such document" as done: it was deleted in another tab', async () => {
+    let wasDeletedElsewhere = false
+    fakeApi((sent) => {
+      if (isDelete(sent)) {
+        wasDeletedElsewhere = true
+        return apiError(404, 'document_not_found', 'Document not found')
+      }
+      if (sent.path === FIRST_PAGE)
+        return json(200, onePage(wasDeletedElsewhere ? [] : [aDocument()]))
+      return workingBackend(sent)
+    })
+    const user = openApp('/documents')
+    await user.click(await deleteButton('report.pdf'))
+    await user.click(within(await dialog()).getByRole('button', { name: 'Delete' }))
+
+    expect(await screen.findByText('You have no documents yet')).toBeVisible()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('sends one request, however often the button is clicked, and waits for the answer', async () => {
+    const answer = deferred<Response>()
+    const requests = backendThatDeletes([aDocument()], () => answer.promise)
+    const user = openApp('/documents')
+    await user.click(await deleteButton('report.pdf'))
+    const confirm = within(await dialog()).getByRole('button', { name: 'Delete' })
+
+    await user.click(confirm)
+    await user.click(await within(await dialog()).findByRole('button', { name: 'Deleting…' }))
+    await user.keyboard('{Escape}') // the request is on its way: the dialog stays
+
+    expect(await dialog()).toBeVisible()
+    expect(requests.filter(isDelete)).toHaveLength(1)
+    expect(namesBehindDialog()).toEqual(['report.pdf']) // not gone before the server said so
+
+    await act(async () => answer.resolve(new Response(null, { status: 204 })))
+    expect(await screen.findByText('You have no documents yet')).toBeVisible()
+  })
+
+  it('offers no delete button in the sidebar', async () => {
+    backendThatDeletes([aDocument()])
+    openApp('/documents')
+    await deleteButton('report.pdf')
+
+    const sidebar = screen.getByRole('list', { name: 'My documents' })
+    expect(within(sidebar).queryByRole('button', { name: /Delete/ })).not.toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: /^Delete / })).toHaveLength(1)
+  })
 })

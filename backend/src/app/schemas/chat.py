@@ -212,6 +212,9 @@ class MessageResponse(BaseModel):
     report: bool = False
     # true: text without a source was removed from the end of this answer when it was written
     text_removed: bool = False
+    # Cited documents that the user has deleted since. The answer and its sources stay as
+    # they were written, but nothing of these documents can be opened any more.
+    deleted_documents: list[UUID] = []
     created_at: datetime
 
 

@@ -65,9 +65,13 @@ class FakeQueue(JobQueue):
 
     def __init__(self) -> None:
         self.queued: list[UUID] = []
+        self.cleaned: list[UUID] = []
 
     async def ingest(self, owner_id: UUID, document_id: UUID) -> None:
         self.queued.append(document_id)
+
+    async def clean(self, document_id: UUID) -> None:
+        self.cleaned.append(document_id)
 
 
 @pytest.fixture
@@ -545,12 +549,18 @@ async def test_storage_failure_saves_no_row(
 
 
 def break_commit(monkeypatch: pytest.MonkeyPatch, *, after_saving: bool) -> None:
+    """Break the commit that saves the document. The commit before it works: it announces
+    the file, and without it the upload would end before anything is stored."""
     commit = AsyncSession.commit
+    commits = 0
 
     async def broken(session: AsyncSession) -> None:
-        if after_saving:
+        nonlocal commits
+        commits += 1
+        if commits == 1 or after_saving:
             await commit(session)
-        raise ConnectionError("connection lost")
+        if commits > 1:
+            raise ConnectionError("connection lost")
 
     monkeypatch.setattr(AsyncSession, "commit", broken)
 

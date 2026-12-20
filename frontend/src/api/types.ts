@@ -175,6 +175,8 @@ export interface SavedMessage {
   report?: boolean
   /** True if text without a source was removed from the end of this answer. */
   text_removed?: boolean
+  /** The IDs of cited documents that were deleted since. Missing from older servers. */
+  deleted_documents?: string[]
   created_at: string
 }
 
@@ -240,6 +242,27 @@ export interface AdminDocument {
   size_bytes: number
   status: UserDocument['status']
   created_at: string
+}
+
+/** What is left to do after a document was deleted. No file name and no place of a file. */
+export interface AdminCleanup {
+  document_id: string
+  owner_id: string
+  status: 'pending' | 'confirming' | 'failed'
+  /** Tries since the last progress. */
+  attempts: number
+  /** A short code, for example "vectors_unavailable". */
+  last_error: string | null
+  created_at: string
+  updated_at: string
+  next_attempt_at: string
+}
+
+export interface AdminCleanups {
+  /** `verified`: removed, and found empty at a later look. Those are only counted. */
+  counts: { pending: number; confirming: number; verified: number; failed: number }
+  /** Those that are not verified. The failed ones first, then the oldest. */
+  items: AdminCleanup[]
 }
 
 export interface AdminUserPage extends Page {

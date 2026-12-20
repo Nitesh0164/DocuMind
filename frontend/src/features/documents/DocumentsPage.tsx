@@ -39,16 +39,7 @@ function Documents() {
       {error && !isFetchNextPageError && (
         <Alert kind="error">This list may be out of date. {error.message}</Alert>
       )}
-      {documents.length > 0 ? (
-        <DocumentList documents={documents} />
-      ) : (
-        <div className="py-6 text-center">
-          <h2 className="font-semibold">You have no documents yet</h2>
-          <p className="text-muted-foreground mt-1 text-sm">
-            Upload your first file. Its status changes to “Ready” when it has been read.
-          </p>
-        </div>
-      )}
+      <DocumentList documents={documents} />
       {isFetchNextPageError && <Alert kind="error">More documents could not be loaded.</Alert>}
       {query.hasNextPage && (
         <Button

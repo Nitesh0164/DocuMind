@@ -15,6 +15,7 @@ from app.api.rate_limits import GENERAL
 from app.api.v1.auth import RATE_LIMITED, errors
 from app.core.logging import get_logger
 from app.schemas.admin import (
+    AdminCleanupListResponse,
     AdminDailyCostsResponse,
     AdminDocumentListResponse,
     AdminSummaryResponse,
@@ -77,3 +78,18 @@ async def list_documents(
     """
     logger.info("admin_read", what="documents", admin_id=str(admin.id))
     return await service.list_documents(limit, cursor)
+
+
+@router.get("/cleanups", dependencies=[Depends(GENERAL)], responses=_BAD_PAGE)
+async def list_cleanups(
+    admin: AdminUser, service: AdminServiceDep, limit: Limit = 50
+) -> AdminCleanupListResponse:
+    """How far the clean-up after deleted documents is.
+
+    A deleted document is gone from the app at once. Its file and its vectors are erased
+    by a worker afterwards. `counts` says how many are in each state. `items` lists those
+    that are not verified yet, the failed ones first: IDs, attempts and a short reason,
+    but no storage key, no file name and no content.
+    """
+    logger.info("admin_read", what="cleanups", admin_id=str(admin.id))
+    return await service.list_cleanups(limit)

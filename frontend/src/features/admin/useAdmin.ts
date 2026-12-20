@@ -1,5 +1,6 @@
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import {
+  getAdminCleanups,
   getAdminDailyCosts,
   getAdminSummary,
   listAdminDocuments,
@@ -45,5 +46,13 @@ export function useAdminDocuments() {
     queryFn: ({ pageParam, signal }) => listAdminDocuments(pageParam, signal),
     staleTime: STALE_AFTER_MS,
     ...CURSORS,
+  })
+}
+
+export function useAdminCleanups() {
+  return useQuery({
+    queryKey: ['admin', 'cleanups'],
+    queryFn: ({ signal }) => getAdminCleanups(signal),
+    staleTime: STALE_AFTER_MS,
   })
 }

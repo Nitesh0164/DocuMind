@@ -10,6 +10,8 @@ import { formatTimeRange, getSourceName, getWebLink } from './sources.ts'
 
 interface SourceListProps {
   sources: AnySource[]
+  /** The IDs of the documents that the user has deleted since the answer was written. */
+  deleted: ReadonlySet<string>
   /** The number of the citation that was clicked. */
   highlighted: number | null
   /** The question whose answer has these sources, if the chat has several. */
@@ -21,6 +23,7 @@ interface SourcesPanelProps extends SourceListProps {
 }
 
 const PLACE = 'text-muted-foreground mt-0.5 text-[13px]'
+export const DELETED_NOTE = 'This document was deleted.'
 
 /**
  * Where a web source leads. The only link on the page that goes to another website.
@@ -51,7 +54,14 @@ function WebPlace({ source }: { source: WebSource }) {
   )
 }
 
-function SourceCard({ source, isHighlighted }: { source: AnySource; isHighlighted: boolean }) {
+interface SourceCardProps {
+  source: AnySource
+  isHighlighted: boolean
+  /** True if the document is gone. The source stays, as a record of what the answer used. */
+  isDeleted: boolean
+}
+
+function SourceCard({ source, isHighlighted, isDeleted }: SourceCardProps) {
   const card = useRef<HTMLLIElement>(null)
   useEffect(() => {
     if (isHighlighted) card.current?.scrollIntoView({ block: 'nearest' })
@@ -79,15 +89,19 @@ function SourceCard({ source, isHighlighted }: { source: AnySource; isHighlighte
         ) : source.kind === 'summary' ? (
           <p className={PLACE}>Summary of this document</p>
         ) : (
-          <PassagePlace source={source} />
+          <PassagePlace source={source} isDeleted={isDeleted} />
         )}
+        {isDeleted && <p className="mt-1.5 text-[13px] font-semibold">{DELETED_NOTE}</p>}
       </div>
     </li>
   )
 }
 
-/** The page or the moment of a passage, with the video or the image if there is one. */
-function PassagePlace({ source }: { source: ChatSource }) {
+/**
+ * The page or the moment of a passage, with the video or the image if there is one.
+ * Of a deleted document, the server gives neither. So they are not even asked for.
+ */
+function PassagePlace({ source, isDeleted }: { source: ChatSource; isDeleted: boolean }) {
   return (
     <>
       {source.page !== null && (
@@ -98,14 +112,16 @@ function PassagePlace({ source }: { source: ChatSource }) {
           <p className="text-muted-foreground mt-0.5 mb-2.5 text-[13px]">
             {formatTimeRange(source)}
           </p>
-          <VideoPlayer
-            documentId={source.document_id}
-            filename={source.filename}
-            start={source.start_seconds}
-          />
+          {!isDeleted && (
+            <VideoPlayer
+              documentId={source.document_id}
+              filename={source.filename}
+              start={source.start_seconds}
+            />
+          )}
         </>
       )}
-      {source.type === 'image' && (
+      {source.type === 'image' && !isDeleted && (
         <div className="mt-2.5">
           <Thumbnail documentId={source.document_id} filename={source.filename} />
         </div>
@@ -114,7 +130,7 @@ function PassagePlace({ source }: { source: ChatSource }) {
   )
 }
 
-function SourceList({ sources, highlighted, question }: SourceListProps) {
+function SourceList({ sources, deleted, highlighted, question }: SourceListProps) {
   return (
     <>
       <p className="bg-secondary flex h-11 shrink-0 items-center justify-center rounded-xl text-[15px] font-semibold">
@@ -131,6 +147,7 @@ function SourceList({ sources, highlighted, question }: SourceListProps) {
             key={source.number}
             source={source}
             isHighlighted={source.number === highlighted}
+            isDeleted={source.kind !== 'web' && deleted.has(source.document_id)}
           />
         ))}
       </ol>

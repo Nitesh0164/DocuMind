@@ -4,12 +4,14 @@ A cursor says where the next page starts. Page numbers would not work here: a ne
 moves its conversation to the top, so others would appear twice or be skipped.
 """
 
+from collections.abc import Collection
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import Message, MessageRole
 from app.repositories.chat import ChatRepository
+from app.repositories.document import DocumentRepository
 from app.schemas.chat import (
     ChatHistoryResponse,
     ChatSessionListResponse,
@@ -31,7 +33,20 @@ def is_report(message: Message) -> bool:
     )
 
 
-def to_response(message: Message) -> MessageResponse:
+def cited_documents(message: Message) -> list[UUID]:
+    """The documents that the sources of a message name, each once, in their order.
+    A source from the web names none."""
+    cited: dict[UUID, None] = {}
+    for source in message.sources:
+        try:
+            cited[UUID(str(source.get("document_id")))] = None
+        except ValueError:
+            continue
+    return list(cited)
+
+
+def to_response(message: Message, existing: Collection[UUID]) -> MessageResponse:
+    """`existing`: the cited documents that the user still has."""
     return MessageResponse(
         id=message.id,
         role=message.role,
@@ -43,6 +58,7 @@ def to_response(message: Message) -> MessageResponse:
         steps=message.steps,
         report=is_report(message),
         text_removed=message.text_removed,
+        deleted_documents=[one for one in cited_documents(message) if one not in existing],
         created_at=message.created_at,
     )
 
@@ -85,9 +101,13 @@ class ChatHistoryService:
                 if before is None:
                     raise InvalidCursorError
             found = await repository.list_messages(user_id, session_id, limit + 1, before=before)
-        page = found[:limit]
+            page = found[:limit]
+            # One question for the whole page. Filtered by the owner, like every question
+            # about documents: a document of somebody else counts as deleted here.
+            cited = {one for message in page for one in cited_documents(message)}
+            existing = await DocumentRepository(session).list_existing(user_id, cited)
         return ChatHistoryResponse(
             **ChatSessionResponse.model_validate(chat).model_dump(),
-            messages=[to_response(message) for message in reversed(page)],
+            messages=[to_response(message, existing) for message in reversed(page)],
             next_cursor=str(page[-1].id) if len(found) > limit else None,
         )

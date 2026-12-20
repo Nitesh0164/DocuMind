@@ -19,6 +19,7 @@ import { mergeExchanges, toExchanges } from './saved-chat.ts'
 import { SourcesColumn, SourcesDialog } from './SourcesPanel.tsx'
 import { describeStep } from './steps.ts'
 import { useSavedChat } from './useChats.ts'
+import { useDeletedDocuments } from '@/features/documents/useDocuments'
 import { useFollowBottom } from './useFollowBottom.ts'
 
 function Welcome() {
@@ -94,6 +95,7 @@ export function Conversation({ chatId, isCurrent }: ConversationProps) {
   const auth = useAuth()
   const { current } = useChat()
   const { isDraggingFiles } = useUploads()
+  const deletedHere = useDeletedDocuments()
   const [selection, setSelection] = useState<Selection | null>(null)
   const [isColumnClosed, setIsColumnClosed] = useState(false)
   const isWide = useMediaQuery('(min-width: 1204px)') // three columns, as in the design
@@ -132,8 +134,15 @@ export function Conversation({ chatId, isCurrent }: ConversationProps) {
       : undefined
   const answered = exchanges.filter(({ result }) => result && !result.refused)
   const shown = selected ?? answered.at(-1)
+  // What the server said when the chat was loaded, and what was deleted in this tab since.
+  const deletedBefore = shown?.result?.deletedDocuments
+  const deleted = useMemo(
+    () => new Set([...(deletedBefore ?? []), ...deletedHere]),
+    [deletedBefore, deletedHere],
+  )
   const panel = {
     sources: shown?.result?.sources ?? [],
+    deleted,
     highlighted: selected ? (selection?.number ?? null) : null,
     // With a single answer, it is clear where the sources belong.
     question: answered.length > 1 ? shown?.question : undefined,

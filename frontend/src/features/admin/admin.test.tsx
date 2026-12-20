@@ -1,7 +1,14 @@
 import { screen, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { startSession } from '@/api/session'
-import type { AdminDailyCosts, AdminDocument, AdminSummary, AdminUser } from '@/api/types'
+import type {
+  AdminCleanup,
+  AdminCleanups,
+  AdminDailyCosts,
+  AdminDocument,
+  AdminSummary,
+  AdminUser,
+} from '@/api/types'
 import { formatAmount, formatDay, formatStorage } from '@/lib/format'
 import { openApp, tokensFor, userNamed, workingBackend } from '@/test/app'
 import { apiError, fakeApi, json, type FakeRequest } from '@/test/fakeApi'
@@ -88,8 +95,28 @@ function aDocument(id: string, changes: Partial<AdminDocument> = {}): AdminDocum
   }
 }
 
+const NO_CLEANUPS: AdminCleanups = {
+  counts: { pending: 0, confirming: 0, verified: 0, failed: 0 },
+  items: [],
+}
+
+function aCleanup(id: string, changes: Partial<AdminCleanup> = {}): AdminCleanup {
+  return {
+    document_id: id,
+    owner_id: 'owner-1',
+    status: 'pending',
+    attempts: 0,
+    last_error: null,
+    created_at: '2026-12-17T10:00:00Z',
+    updated_at: '2026-12-17T10:00:00Z',
+    next_attempt_at: '2026-12-17T10:05:00Z',
+    ...changes,
+  }
+}
+
 interface Data {
   summary?: AdminSummary
+  cleanups?: AdminCleanups
   days?: AdminDailyCosts[]
   users?: AdminUser[]
   documents?: AdminDocument[]
@@ -109,7 +136,14 @@ function inPages(rows: unknown[], path: string): Response {
 }
 
 /** A backend for which the token "admin" belongs to an admin, and every other to a user. */
-function backend({ summary = SUMMARY, days = DAYS, users = [], documents = [], first }: Data = {}) {
+function backend({
+  summary = SUMMARY,
+  days = DAYS,
+  users = [],
+  documents = [],
+  cleanups = NO_CLEANUPS,
+  first,
+}: Data = {}) {
   return fakeApi((sent) => {
     const { path, token } = sent
     const own = first?.(sent)
@@ -123,6 +157,7 @@ function backend({ summary = SUMMARY, days = DAYS, users = [], documents = [], f
     if (path.startsWith('/admin/costs/daily')) return json(200, { days })
     if (path.startsWith('/admin/users?')) return inPages(users, path)
     if (path.startsWith('/admin/documents?')) return inPages(documents, path)
+    if (path === '/admin/cleanups') return json(200, cleanups)
     return apiError(404, 'not_found', 'Not found')
   })
 }
@@ -187,6 +222,7 @@ describe('who sees the admin page', () => {
 
     const sent = requests.filter(({ path }) => path.startsWith('/admin'))
     expect(sent.map(({ path }) => path).sort()).toEqual([
+      '/admin/cleanups',
       '/admin/costs/daily?days=30',
       '/admin/documents?limit=10',
       '/admin/summary',
@@ -401,6 +437,88 @@ describe('the list of users', () => {
     await user.click(within(list).getByRole('button', { name: 'Load more users' }))
     expect(await within(list).findByText('cleo@example.com')).toBeVisible()
     expect(within(list).queryByRole('alert')).not.toBeInTheDocument()
+  })
+})
+
+describe('clean-up after deleted documents', () => {
+  const NAME = 'Clean-up after deleted documents'
+
+  it('counts each state, and lists what is open with IDs and reasons only', async () => {
+    startSession(tokensFor('admin'))
+    backend({
+      cleanups: {
+        counts: { pending: 1, confirming: 1, verified: 7, failed: 1 },
+        items: [
+          aCleanup('doc-failed', {
+            status: 'failed',
+            attempts: 10,
+            last_error: 'vectors_unavailable',
+          }),
+          aCleanup('doc-waiting', { attempts: 2, last_error: 'a_new_code' }),
+          aCleanup('doc-checking', { status: 'confirming' }),
+        ],
+      },
+    })
+    openApp('/admin')
+
+    const part = await section(NAME)
+    const table = await within(part).findByRole('table', { name: 'Open clean-ups' })
+    expect(
+      within(part)
+        .getAllByRole('term')
+        .map((label) => [label.textContent, label.nextElementSibling?.textContent]),
+    ).toEqual([
+      ['Waiting', '1'],
+      ['Removed, not checked', '1'],
+      ['Failed', '1'],
+      ['Removed and checked', '7'],
+    ])
+    expect(
+      within(table)
+        .getAllByRole('columnheader')
+        .map((heading) => heading.textContent),
+    ).toEqual(['Document ID', 'Status', 'Tries', 'Last problem', 'Recorded', 'Next try'])
+    expect(cellsOf(table).map((cells) => [...cells.slice(0, 4), cells[5]])).toEqual([
+      ['doc-failed', 'Failed', '10', 'ChromaDB did not answer', 'Never'],
+      ['doc-waiting', 'Waiting', '2', 'a_new_code', expect.stringMatching(/2026/)],
+      ['doc-checking', 'Removed, not checked yet', '0', '–', expect.stringMatching(/2026/)],
+    ])
+    // A failed clean-up means that something of a deleted document may still be stored.
+    expect(within(part).getByRole('alert')).toHaveTextContent('1 clean-up has failed.')
+    expect(
+      within(part).getByText('3 of 3 shown. Failed ones first, then those that wait longest.'),
+    ).toBeVisible()
+    expect(part).not.toHaveTextContent('owner-1/') // nothing that looks like a place of a file
+    expect(within(part).queryByRole('button')).not.toBeInTheDocument() // read only
+  })
+
+  it('says so if nothing is waiting, and raises no alarm', async () => {
+    startSession(tokensFor('admin'))
+    backend({ cleanups: { ...NO_CLEANUPS, counts: { ...NO_CLEANUPS.counts, verified: 2 } } })
+    openApp('/admin')
+
+    const part = await section(NAME)
+    expect(await within(part).findByText('Nothing is waiting to be removed.')).toBeVisible()
+    expect(within(part).queryByRole('table')).not.toBeInTheDocument()
+    expect(within(part).queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('offers another try if they cannot be loaded, and keeps the rest of the page', async () => {
+    startSession(tokensFor('admin'))
+    let isBroken = true
+    backend({
+      first: ({ path }) =>
+        isBroken && path === '/admin/cleanups' ? apiError(400, 'odd', 'Odd') : undefined,
+    })
+    const user = openApp('/admin')
+
+    const part = await section(NAME)
+    expect(await within(part).findByRole('alert')).toHaveTextContent('Odd')
+    expect(await section('Users')).toBeVisible()
+
+    isBroken = false
+    await user.click(within(part).getByRole('button', { name: 'Try again' }))
+    expect(await within(part).findByText('Nothing is waiting to be removed.')).toBeVisible()
   })
 })
 

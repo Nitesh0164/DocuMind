@@ -8,14 +8,14 @@ from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.main import create_app
-from app.models import ChatSession, Message, MessageRole
+from app.models import ChatSession, Document, Message, MessageRole
 from app.schemas.chat import ChatSource
 from tests.integration.conftest import Sessions
-from tests.integration.test_documents import Headers, login
+from tests.integration.test_documents import Headers, login, make_row
 
 pytestmark = pytest.mark.integration
 
@@ -123,6 +123,7 @@ async def test_conversations_and_messages(
         "steps",
         "report",
         "text_removed",
+        "deleted_documents",
         "created_at",
     }
     assert (question["text_removed"], answer["text_removed"]) == (False, False)
@@ -131,8 +132,11 @@ async def test_conversations_and_messages(
     assert (question["model"], answer["model"]) == (None, "gpt-6-luna")  # who wrote the answer
     assert (question["role"], question["content"], question["refused"]) == ("user", "user 0", False)
     assert (answer["role"], answer["content"]) == ("assistant", "assistant 0")
-    # There is no such document. A source stays readable after its document is gone.
+    # There is no such document. A source stays readable after its document is gone,
+    # and the answer says which of its documents are gone.
     assert (answer["sources"], answer["refused"]) == ([SOURCE.model_dump(mode="json")], False)
+    assert answer["deleted_documents"] == [str(SOURCE.document_id)]
+    assert question["deleted_documents"] == []
     assert await chats.everything() == before
 
 
@@ -421,3 +425,56 @@ async def test_message_keeps_the_note_that_text_was_removed(
 
     question, answer = page.json()["messages"]
     assert (question["text_removed"], answer["text_removed"]) == (False, True)
+
+
+async def test_answer_names_the_cited_documents_that_were_deleted_since(
+    client: AsyncClient, alice: Headers, bob: Headers, chats: Chats, sessions: Sessions
+) -> None:
+    async def add_document(owner: Headers) -> str:
+        me = await client.get("/api/v1/auth/me", headers=owner)
+        document = make_row(UUID(me.json()["id"]), file_hash=uuid4().hex * 2)
+        async with sessions() as session:
+            session.add(document)
+            await session.commit()
+        return str(document.id)
+
+    kept, gone, of_bob = [await add_document(owner) for owner in (alice, alice, bob)]
+    chat = await chats.add(alice, "About three files")
+    sources = [
+        {**SOURCE.model_dump(mode="json"), "number": 1, "document_id": kept},
+        {**SOURCE.model_dump(mode="json"), "number": 2, "document_id": gone},
+        {
+            "kind": "summary",
+            "number": 3,
+            "document_id": gone,
+            "filename": "gone.pdf",
+            "type": "pdf",
+        },
+        {"kind": "web", "number": 4, "url": "https://example.com/", "title": "Example"},
+        # Nobody can write this through the app. If it were there, it is not her document.
+        {**SOURCE.model_dump(mode="json"), "number": 5, "document_id": of_bob},
+    ]
+    async with sessions() as session:
+        await session.execute(
+            update(Message).where(Message.role == "assistant").values(sources=sources)
+        )
+        await session.commit()
+
+    async def deleted() -> list[str]:
+        page = await client.get(f"{URL}/{chat.id}", headers=alice)
+        answer = page.json()["messages"][1]
+        assert [source["number"] for source in answer["sources"]] == [1, 2, 3, 4, 5]  # all stay
+        found: list[str] = answer["deleted_documents"]
+        return found
+
+    assert await deleted() == [of_bob]
+
+    async with sessions() as session:
+        await session.execute(delete(Document).where(Document.id == UUID(gone)))
+        await session.commit()
+
+    assert await deleted() == [gone, of_bob]  # each once, in the order of the sources
+    # What is saved was not touched.
+    async with sessions() as session:
+        saved = await session.scalars(select(Message.sources).where(Message.role == "assistant"))
+        assert saved.one() == sources

@@ -9,9 +9,12 @@ from decimal import Decimal
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.models import ContentType, DocumentStatus
+from app.models import ContentType, DeletionStatus, DocumentStatus
 from app.repositories.admin import AdminRepository, Costs, DocumentGroup
 from app.schemas.admin import (
+    AdminCleanupCounts,
+    AdminCleanupListResponse,
+    AdminCleanupResponse,
     AdminCosts,
     AdminDailyCosts,
     AdminDailyCostsResponse,
@@ -99,6 +102,22 @@ class AdminService:
                 encode_cursor(page[-1].created_at, page[-1].id) if len(found) > limit else None
             ),
             total=total,
+        )
+
+    async def list_cleanups(self, limit: int) -> AdminCleanupListResponse:
+        """How far the clean-up after deleted documents is, and those that are not done."""
+        async with self._session_factory() as session:
+            repository = AdminRepository(session)
+            counts = await repository.cleanups_by_status()
+            found = await repository.list_open_cleanups(limit)
+        return AdminCleanupListResponse(
+            counts=AdminCleanupCounts(
+                pending=counts.get(DeletionStatus.PENDING, 0),
+                confirming=counts.get(DeletionStatus.CONFIRMING, 0),
+                verified=counts.get(DeletionStatus.VERIFIED, 0),
+                failed=counts.get(DeletionStatus.FAILED, 0),
+            ),
+            items=[AdminCleanupResponse.model_validate(row) for row in found],
         )
 
     async def list_documents(self, limit: int, cursor: str | None) -> AdminDocumentListResponse:

@@ -1,13 +1,20 @@
-"""Uploading documents and looking them up.
+"""Uploading documents, looking them up and deleting them.
 
 A document is a file in the storage and a row in the database. No transaction covers both,
-so the file is saved first. If something fails in between, a file without a row can remain,
-which nobody sees. A row without its file would be a broken document.
+so the file is saved first: a row without its file would be a broken document. Before the
+file is saved, a row in `document_deletions` announces it. The transaction that saves the
+document takes that row back. If the upload dies in between, the row stays, and a worker
+removes the file. So no file is ever without one of the two rows.
+
+Deleting works the other way round: one transaction removes the document and writes the
+row in `document_deletions`. From that moment nothing in the app can reach the document.
+A worker removes the file and the vectors afterwards (app/services/document_cleanup.py).
 """
 
 import asyncio
 import hashlib
 from dataclasses import dataclass
+from datetime import timedelta
 from http import HTTPStatus
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,15 +29,19 @@ from app.core.logging import get_logger
 from app.core.threads import run_in_thread
 from app.models import ContentType, Document, DocumentStatus
 from app.repositories.document import DocumentRepository, DuplicateDocumentError
+from app.repositories.document_deletion import DocumentDeletionRepository
 from app.schemas.document import DocumentListResponse, DocumentResponse
 from app.services.cursors import decode_cursor, encode_cursor
 from app.services.file_validation import HEAD_BYTES, check_format, check_video, clean_filename
 from app.services.job_queue import JobQueue
-from app.storage.base import Storage, StorageError, StoredFileMissingError, thumbnail_key
+from app.storage.base import Storage, StoredFileMissingError, thumbnail_key
 
 logger = get_logger(__name__)
 
 _COPY_BYTES = 1024 * 1024
+# How long an upload has to save its file and its row. After that, a worker removes the
+# file, and the upload is refused if it is still not done. Saving takes seconds.
+UPLOAD_GRACE = timedelta(minutes=15)
 
 
 class DocumentNotFoundError(AppError):
@@ -72,6 +83,16 @@ class FileTooLargeError(AppError):
 class EmptyFileError(AppError):
     status_code = HTTPStatus.UNPROCESSABLE_ENTITY
     code = "empty_file"
+
+
+class UploadTooSlowError(AppError):
+    """Saving took longer than UPLOAD_GRACE, so the file may be removed already."""
+
+    status_code = HTTPStatus.SERVICE_UNAVAILABLE
+    code = "upload_too_slow"
+
+    def __init__(self) -> None:
+        super().__init__("The upload took too long. Please try again.")
 
 
 @dataclass(frozen=True)
@@ -189,7 +210,10 @@ class DocumentService:
 
             existing = await self._find_by_hash(owner_id, file.sha256)
             if existing is not None:
-                return await self._restart_if_failed(existing, file.path), False
+                current = await self._restart_if_failed(existing, file.path)
+                if current is not None:
+                    return current, False
+                # It was deleted in this very moment. Go on as with a new file.
             # A first look without a lock. It saves writing a file that would be deleted
             # again. The count that decides is in _save_row().
             await self._check_room(owner_id)
@@ -206,27 +230,94 @@ class DocumentService:
                 storage_key=f"{owner_id}/{document_id}",
                 status=DocumentStatus.QUEUED,
             )
+            await self._announce_file(document)
             await self._save_file(document, file.path)
         saved, is_new = await self._save_row(document)
         if is_new:
             await self._queue.ingest(saved.owner_id, saved.id)
         return saved, is_new
 
-    async def _restart_if_failed(self, document: Document, path: Path) -> Document:
+    async def delete(self, owner_id: UUID, document_id: UUID) -> None:
+        """Remove a document of this owner from the app, at once and for good.
+
+        Its chunks and saved texts go with it, in the same transaction. The file and the
+        vectors are removed by a worker afterwards. Chats keep their answers and the
+        sources named there. Raises DocumentNotFoundError, also for a document of somebody
+        else and for one that is deleted already.
+        """
+        async with self._session_factory() as session:
+            repository = DocumentRepository(session)
+            # Locks the row. A worker that is finishing this document, or an upload that
+            # is restarting it, is done before we go on, or waits for us and finds nothing.
+            found = await repository.lock(owner_id, document_id)
+            if found is None:
+                raise DocumentNotFoundError("Document not found")
+            document = found[0]
+            await DocumentDeletionRepository(session).add(
+                owner_id, document.id, document.storage_key
+            )
+            await repository.delete(owner_id, document.id)
+            await session.commit()
+        logger.info(
+            "document_deleted",
+            document_id=str(document_id),
+            user_id=str(owner_id),
+            type=document.type,
+            status=document.status,
+        )
+        # If this fails, the worker finds the row by itself within a minute.
+        await self._queue.clean(document_id)
+
+    async def _restart_if_failed(self, document: Document, path: Path) -> Document | None:
+        """The document as it is now. None: it was deleted in this very moment."""
         if document.status is not DocumentStatus.FAILED:
             return document
-        # Without this, a document whose file got lost could never be repaired.
-        if not await self._storage.exists(document.storage_key):
-            await self._storage.save(document.storage_key, path)
-        async with self._session_factory() as session:
-            restarted = await DocumentRepository(session).restart_failed(
-                document.owner_id, document.id
-            )
-            await session.commit()
+        wrote = False
+        try:
+            async with self._session_factory() as session:
+                repository = DocumentRepository(session)
+                # Locks the row until the commit. A deletion waits for that, so it cannot
+                # happen between our look at the storage and the end of the save.
+                found = await repository.lock(document.owner_id, document.id)
+                if found is None:
+                    return None
+                current = found[0]
+                # Without this, a document whose file got lost could never be repaired.
+                if not await self._storage.exists(document.storage_key):
+                    wrote = True
+                    await self._storage.save(document.storage_key, path)
+                restarted = await repository.restart_failed(document.owner_id, document.id)
+                await session.refresh(current)
+                await session.commit()
+        except BaseException:
+            # If the connection broke, the row was not locked any more. Then the document
+            # can be deleted by now, and nobody else would remove what we have saved.
+            if wrote:
+                await asyncio.shield(self._remove_if_deleted(document))
+            raise
         if restarted:
             logger.info("document_restarted", document_id=str(document.id))
             await self._queue.ingest(document.owner_id, document.id)
-        return await self.get(document.owner_id, document.id)
+        # As it was when we let go of the row. A deletion right after this is not our business.
+        return current
+
+    async def _remove_if_deleted(self, document: Document) -> None:
+        """Never raises. What stays here is found by the clean-up, which keeps looking."""
+        try:
+            async with self._session_factory() as session:
+                if await DocumentRepository(session).exists(document.owner_id, document.id):
+                    return
+            await self._storage.delete(document.storage_key)
+        except Exception as error:
+            logger.error("unused_file_remains", error_type=type(error).__name__)
+
+    async def _announce_file(self, document: Document) -> None:
+        """Before the file is saved: see the top of this file."""
+        async with self._session_factory() as session:
+            await DocumentDeletionRepository(session).announce(
+                document.owner_id, document.id, document.storage_key, UPLOAD_GRACE
+            )
+            await session.commit()
 
     async def _check_room(self, owner_id: UUID) -> None:
         async with self._session_factory() as session:
@@ -246,8 +337,9 @@ class DocumentService:
         try:
             await self._storage.save(document.storage_key, path)
         except asyncio.CancelledError:
-            # The storage may have finished just before it noticed.
-            await self._remove_file(document)
+            # The storage may have finished just before it noticed. Or its thread is still
+            # copying: then the announcement must stay, and the worker removes the rest.
+            await self._remove_file(document, copy_has_ended=False)
             raise
 
     async def _save_row(self, document: Document) -> tuple[Document, bool]:
@@ -259,6 +351,9 @@ class DocumentService:
                 if await repository.count_alone(document.owner_id) >= self._max_documents:
                     self._refuse(document.owner_id)
                 await repository.add(document)
+                # Together with the row, or not at all: see the top of this file.
+                if not await DocumentDeletionRepository(session).take_back(document.id):
+                    raise UploadTooSlowError
                 await session.commit()
         except (DuplicateDocumentError, DocumentLimitError):
             # Another upload at the same moment was faster. It was the same file, or it took
@@ -295,9 +390,27 @@ class DocumentService:
             )
             return True
 
-    async def _remove_file(self, document: Document) -> None:
-        """Never raises, so that the original error is the one that gets reported."""
+    async def _remove_file(self, document: Document, *, copy_has_ended: bool = True) -> None:
+        """Never raises, so that the original error is the one that gets reported.
+
+        What cannot be removed here is removed by the worker: the announcement of the
+        file is still there. It is only taken back if surely nothing is left.
+        """
         try:
             await self._storage.delete(document.storage_key)
-        except StorageError:
-            logger.error("unused_file_remains", storage_key=document.storage_key)
+        except Exception as error:
+            logger.error(
+                "unused_file_remains",
+                storage_key=document.storage_key,
+                error_type=type(error).__name__,
+            )
+            return
+        if not copy_has_ended:
+            return
+        try:
+            async with self._session_factory() as session:
+                await DocumentDeletionRepository(session).take_back(document.id)
+                await session.commit()
+        except Exception as error:
+            # Harmless: the worker will look, and find nothing.
+            logger.warning("upload_announcement_remains", error_type=type(error).__name__)

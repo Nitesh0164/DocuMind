@@ -15,7 +15,9 @@ from app.main import create_app
 from app.models import (
     ChatSession,
     ContentType,
+    DeletionStatus,
     Document,
+    DocumentDeletion,
     DocumentStatus,
     Message,
     MessageRole,
@@ -29,7 +31,7 @@ from tests.integration.test_documents import PASSWORD, Headers, login
 pytestmark = pytest.mark.integration
 
 URL = "/api/v1/admin"
-PATHS = ("/summary", "/costs/daily", "/users", "/documents")
+PATHS = ("/summary", "/costs/daily", "/users", "/documents", "/cleanups")
 ZERO = {
     "recorded_usd": "0",
     "estimated_usd": "0",
@@ -460,3 +462,62 @@ async def test_reading_the_admin_pages_changes_nothing(world: World) -> None:
         await world.get(path, admin)
 
     assert await state() == before  # not even a usage row for the admin's own visit
+
+
+# --- Clean-up after deleted documents ---
+
+
+async def test_cleanups_are_counted_and_the_open_ones_are_listed_without_private_data(
+    world: World,
+) -> None:
+    admin, _ = await world.admin()
+    _, owner = await world.user("anna@example.com")
+    rows = {
+        "pending": DocumentDeletion(status=DeletionStatus.PENDING, created_at=noon(1)),
+        "older": DocumentDeletion(status=DeletionStatus.PENDING, created_at=noon(3), attempts=2),
+        "confirming": DocumentDeletion(status=DeletionStatus.CONFIRMING, created_at=noon(2)),
+        "verified": DocumentDeletion(status=DeletionStatus.VERIFIED, created_at=noon(9), checks=4),
+        "failed": DocumentDeletion(
+            status=DeletionStatus.FAILED,
+            created_at=noon(0),
+            attempts=10,
+            last_error="vectors_unavailable",
+        ),
+    }
+    for row in rows.values():
+        row.document_id = uuid4()
+        row.owner_id = owner
+        row.storage_key = f"{owner}/{row.document_id}"
+    async with world.sessions() as session:
+        session.add_all(rows.values())
+        await session.commit()
+
+    body = await world.get("/cleanups", admin)
+
+    assert body["counts"] == {"pending": 2, "confirming": 1, "verified": 1, "failed": 1}
+    # What needs somebody first, then what waits longest. Verified ones are only counted.
+    assert [item["document_id"] for item in body["items"]] == [
+        str(rows[name].document_id) for name in ("failed", "older", "confirming", "pending")
+    ]
+    failed = body["items"][0]
+    assert (failed["status"], failed["attempts"], failed["last_error"]) == (
+        "failed",
+        10,
+        "vectors_unavailable",
+    )
+    assert failed["owner_id"] == str(owner)
+    # The storage key is made of two IDs with a slash. It is in no answer.
+    assert f"{owner}/" not in str(body)
+    assert "storage_key" not in str(body)
+    assert len((await world.get("/cleanups", admin, limit=2))["items"]) == 2
+
+
+async def test_no_cleanups_are_shown_as_zeros(world: World) -> None:
+    admin, _ = await world.admin()
+
+    body = await world.get("/cleanups", admin)
+
+    assert body == {
+        "counts": {"pending": 0, "confirming": 0, "verified": 0, "failed": 0},
+        "items": [],
+    }

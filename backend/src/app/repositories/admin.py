@@ -16,7 +16,16 @@ from sqlalchemy import ColumnElement, ScalarSelect, func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
 
-from app.models import ContentType, Document, DocumentStatus, UsageLog, User, UserRole
+from app.models import (
+    ContentType,
+    DeletionStatus,
+    Document,
+    DocumentDeletion,
+    DocumentStatus,
+    UsageLog,
+    User,
+    UserRole,
+)
 from app.models.usage import CACHE_PROVIDER
 
 After = tuple[datetime, UUID]  # created_at and ID of the last row of the page before
@@ -69,6 +78,21 @@ class DocumentRow:
     created_at: datetime
 
 
+@dataclass(frozen=True)
+class CleanupRow:
+    """A deleted document whose vectors and files are not surely gone yet. IDs, numbers
+    and a short code: not its storage key, and nothing that a user wrote."""
+
+    document_id: UUID
+    owner_id: UUID
+    status: DeletionStatus
+    attempts: int
+    last_error: str | None
+    created_at: datetime
+    updated_at: datetime
+    next_attempt_at: datetime
+
+
 _IS_CACHE_HIT = UsageLog.provider == CACHE_PROVIDER
 _IS_ESTIMATE = UsageLog.is_estimate.is_(True)
 # A cache hit costs 0 and is never an estimate, so it changes neither of the two sums.
@@ -110,6 +134,35 @@ class AdminRepository:
 
     async def count_documents(self) -> int:
         return await self._session.scalar(select(func.count()).select_from(Document)) or 0
+
+    async def cleanups_by_status(self) -> dict[DeletionStatus, int]:
+        rows = await self._session.execute(
+            select(DocumentDeletion.status, func.count()).group_by(DocumentDeletion.status)
+        )
+        return {status: count for status, count in rows}
+
+    async def list_open_cleanups(self, limit: int) -> list[CleanupRow]:
+        """Those that are not verified yet: the failed ones first, then the oldest."""
+        rows = await self._session.execute(
+            select(
+                DocumentDeletion.document_id,
+                DocumentDeletion.owner_id,
+                DocumentDeletion.status,
+                DocumentDeletion.attempts,
+                DocumentDeletion.last_error,
+                DocumentDeletion.created_at,
+                DocumentDeletion.updated_at,
+                DocumentDeletion.next_attempt_at,
+            )
+            .where(DocumentDeletion.status != DeletionStatus.VERIFIED)
+            .order_by(
+                (DocumentDeletion.status != DeletionStatus.FAILED),  # false sorts first
+                DocumentDeletion.created_at,
+                DocumentDeletion.id,
+            )
+            .limit(limit)
+        )
+        return [CleanupRow(*row) for row in rows]
 
     async def documents_by_status(self) -> dict[DocumentStatus, DocumentGroup]:
         rows = await self._session.execute(

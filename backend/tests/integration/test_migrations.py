@@ -501,3 +501,129 @@ async def test_way_back_is_closed_while_accounts_without_a_password_exist(
             async with connection.begin_nested():
                 await connection.execute(text("UPDATE users SET password_hash = NULL"))
         await transaction.rollback()
+
+
+BEFORE_DELETIONS = "5d9c2e7a41b8"
+OWNER = "aaaaaaaa-0000-4000-8000-000000000001"
+DELETED = "bbbbbbbb-0000-4000-8000-000000000002"
+ANOTHER = "cccccccc-0000-4000-8000-000000000003"
+CLEANUP = """
+    INSERT INTO document_deletions (id, document_id, owner_id, storage_key, status, attempts)
+    VALUES (gen_random_uuid(), CAST(:document_id AS uuid), CAST(:owner_id AS uuid),
+            :storage_key, :status, :attempts)"""
+
+
+def cleanup(**changes: Any) -> dict[str, Any]:  # noqa: ANN401
+    """A row that the database accepts, with the given changes."""
+    row = {
+        "document_id": DELETED,
+        "owner_id": OWNER,
+        "storage_key": f"{OWNER}/{DELETED}",
+        "status": "pending",
+        "attempts": 0,
+    }
+    return row | changes
+
+
+@pytest.mark.parametrize(
+    ("row", "rule"),
+    [
+        # The key of another document of the same owner, of another owner, and no key of ours.
+        (
+            cleanup(storage_key=f"{OWNER}/{ANOTHER}"),
+            "ck_document_deletions_storage_key_of_document",
+        ),
+        (
+            cleanup(storage_key=f"{ANOTHER}/{DELETED}"),
+            "ck_document_deletions_storage_key_of_document",
+        ),
+        (cleanup(storage_key=f"../{DELETED}"), "ck_document_deletions_storage_key_of_document"),
+        (cleanup(storage_key=f"{OWNER}/{DELETED}-thumbnail"), "storage_key_of_document"),
+        (cleanup(attempts=-1), "ck_document_deletions_attempts_not_negative"),
+        (cleanup(status="done"), "ck_document_deletions_status"),
+    ],
+)
+async def test_database_refuses_cleanups_that_break_the_rules(
+    db_engine: AsyncEngine, row: dict[str, Any], rule: str
+) -> None:
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+
+        with pytest.raises(IntegrityError, match=rule):
+            await connection.execute(text(CLEANUP), row)
+        await transaction.rollback()
+
+
+async def test_database_keeps_one_cleanup_for_each_document(db_engine: AsyncEngine) -> None:
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        await connection.execute(text(CLEANUP), cleanup())
+
+        with pytest.raises(IntegrityError, match="uq_document_deletions_document_id"):
+            await connection.execute(text(CLEANUP), cleanup(status="confirming"))
+        await transaction.rollback()
+
+
+async def test_way_back_is_closed_while_cleanups_wait(db_engine: AsyncEngine) -> None:
+    """Such a row is the only record of vectors and files that still have to be removed."""
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        await connection.execute(text(CLEANUP), cleanup(status="failed", attempts=10))
+
+        with pytest.raises(RuntimeError, match="1 deleted documents are not cleaned up yet"):
+            await connection.run_sync(migrate, BEFORE_DELETIONS)
+
+        # Nothing was changed by the attempt.
+        assert "document_deletions" in await connection.run_sync(table_names)
+        assert (await connection.scalar(text("SELECT count(*) FROM document_deletions"))) == 1
+
+        # After the clean-up is done, the way back is open, and so is the way forward again.
+        await connection.execute(text("DELETE FROM document_deletions"))
+        await connection.run_sync(migrate, BEFORE_DELETIONS)
+        assert "document_deletions" not in await connection.run_sync(table_names)
+        await connection.run_sync(migrate, "head")
+        assert await connection.run_sync(table_names) == MODEL_TABLES
+        await transaction.rollback()
+
+
+BEFORE_VERIFIED = "7c1f5a92e3b4"
+
+
+async def test_database_accepts_cleanups_that_are_looked_at_again(db_engine: AsyncEngine) -> None:
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        await connection.execute(text(CLEANUP), cleanup(status="verified"))
+        await connection.execute(
+            text("UPDATE document_deletions SET checks = 3 WHERE document_id = :id"),
+            {"id": DELETED},
+        )
+
+        with pytest.raises(IntegrityError, match="ck_document_deletions_checks_not_negative"):
+            await connection.execute(text("UPDATE document_deletions SET checks = -1"))
+        await transaction.rollback()
+
+
+async def test_way_back_keeps_the_cleanups_that_are_not_done(db_engine: AsyncEngine) -> None:
+    """The version before removed a row where it becomes "verified" now. So only those go."""
+    statuses = "SELECT status FROM document_deletions ORDER BY status"
+    columns = (
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'document_deletions'"
+    )
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        await connection.execute(text(CLEANUP), cleanup(status="verified"))
+        waiting = cleanup(document_id=ANOTHER, storage_key=f"{OWNER}/{ANOTHER}", attempts=2)
+        await connection.execute(text(CLEANUP), waiting)
+
+        await connection.run_sync(migrate, BEFORE_VERIFIED)
+
+        assert (await connection.scalars(text(statuses))).all() == ["pending"]
+        assert "checks" not in (await connection.scalars(text(columns))).all()
+        with pytest.raises(IntegrityError, match="ck_document_deletions_status"):
+            async with connection.begin_nested():
+                await connection.execute(text(CLEANUP), cleanup(status="verified"))
+
+        await connection.run_sync(migrate, "head")
+        assert await connection.run_sync(table_names) == MODEL_TABLES
+        assert "checks" in (await connection.scalars(text(columns))).all()
+        await transaction.rollback()

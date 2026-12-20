@@ -1,5 +1,11 @@
 import type { ReactNode } from 'react'
-import type { AdminDocument, AdminSummary, AdminUser } from '@/api/types'
+import type {
+  AdminCleanup,
+  AdminCleanups,
+  AdminDocument,
+  AdminSummary,
+  AdminUser,
+} from '@/api/types'
 import { ChartIcon } from '@/components/icons'
 import { Alert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -16,6 +22,7 @@ import { usePageTitle } from '@/lib/usePageTitle'
 import { cn } from '@/lib/utils'
 import { DailyCosts } from './DailyCosts.tsx'
 import {
+  useAdminCleanups,
   useAdminDailyCosts,
   useAdminDocuments,
   useAdminSummary,
@@ -397,6 +404,142 @@ function Documents() {
   )
 }
 
+const CLEANUP_STATUS: Record<AdminCleanup['status'], string> = {
+  pending: 'Waiting',
+  confirming: 'Removed, not checked yet',
+  failed: 'Failed',
+}
+
+/** A code of the server in plain words. An unknown one is shown as it is. */
+const CLEANUP_PROBLEMS: Record<string, string> = {
+  vectors_unavailable: 'ChromaDB did not answer',
+  storage_unavailable: 'The file storage did not answer',
+  document_busy: 'A worker is still processing the document',
+  not_empty: 'Something was still there after removing',
+  found_again: 'Something arrived after it was removed',
+  document_exists: 'The document still exists: nothing was touched',
+  too_slow: 'It took too long',
+  unexpected: 'An unexpected error. See the log of the worker',
+  worker_crashed: 'A worker died during the clean-up, more than once',
+}
+
+function CleanupTable({ items }: { items: AdminCleanup[] }) {
+  return (
+    <div className="overflow-x-auto rounded-2xl border">
+      <table aria-label="Open clean-ups" className="w-full text-left text-[15px]">
+        <thead>
+          <tr className={HEAD_ROW}>
+            <th scope="col" className={CELL}>
+              Document ID
+            </th>
+            <th scope="col" className={CELL}>
+              Status
+            </th>
+            <th scope="col" className={NUMBER}>
+              Tries
+            </th>
+            <th scope="col" className={CELL}>
+              Last problem
+            </th>
+            <th scope="col" className={CELL}>
+              Recorded
+            </th>
+            <th scope="col" className={CELL}>
+              Next try
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          {items.map((item) => (
+            <tr key={item.document_id} className={ROW}>
+              <th
+                scope="row"
+                className={cn(CELL, 'font-mono text-[13px] font-normal whitespace-nowrap')}
+              >
+                {item.document_id}
+              </th>
+              <td
+                className={cn(
+                  CELL,
+                  'whitespace-nowrap',
+                  item.status === 'failed' && 'text-destructive font-semibold',
+                )}
+              >
+                {CLEANUP_STATUS[item.status]}
+              </td>
+              <td className={NUMBER}>{item.attempts}</td>
+              <td className={CELL}>
+                {item.last_error ? (CLEANUP_PROBLEMS[item.last_error] ?? item.last_error) : '–'}
+              </td>
+              <td className={cn(CELL, 'whitespace-nowrap')}>{formatDateTime(item.created_at)}</td>
+              <td className={cn(CELL, 'whitespace-nowrap')}>
+                {/* A failed one is not tried again by itself. */}
+                {item.status === 'failed' ? 'Never' : formatDateTime(item.next_attempt_at)}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+/** What the worker still has to remove after deletions, and what it has given up. */
+function CleanupList({ counts, items }: AdminCleanups) {
+  const open = counts.pending + counts.confirming + counts.failed
+  return (
+    <>
+      <dl className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <Tile
+          label="Waiting"
+          value={String(counts.pending)}
+          note="Files or vectors not removed yet"
+        />
+        <Tile
+          label="Removed, not checked"
+          value={String(counts.confirming)}
+          note="A later look has to find nothing"
+        />
+        <Tile
+          label="Failed"
+          value={String(counts.failed)}
+          note="Given up. Somebody has to look at these"
+        />
+        <Tile
+          label="Removed and checked"
+          value={String(counts.verified)}
+          note="Found empty. Still looked at from time to time"
+        />
+      </dl>
+      {counts.failed > 0 && (
+        <Alert kind="error">
+          {formatCount(counts.failed, 'clean-up has', 'clean-ups have')} failed. Files or vectors of
+          deleted documents may still be stored. See docs/data-lifecycle.md for what to do.
+        </Alert>
+      )}
+      {items.length === 0 ? (
+        <p className="text-muted-foreground text-sm">Nothing is waiting to be removed.</p>
+      ) : (
+        <>
+          <p className="text-muted-foreground text-sm">
+            {items.length} of {open} shown. Failed ones first, then those that wait longest.
+          </p>
+          <CleanupTable items={items} />
+        </>
+      )}
+    </>
+  )
+}
+
+function Cleanups() {
+  const query = useAdminCleanups()
+  return (
+    <Loaded query={query} loading="Loading the clean-ups…">
+      {(data) => <CleanupList {...data} />}
+    </Loaded>
+  )
+}
+
 function Costs() {
   const query = useAdminDailyCosts()
   return (
@@ -446,6 +589,12 @@ export function AdminPage() {
                 note="Owner, type, size and status only. File names are not shown."
               >
                 <Documents />
+              </Section>
+              <Section
+                title="Clean-up after deleted documents"
+                note="A deleted document is gone from the app at once. A worker removes its file and vectors afterwards. IDs only: no file names and no storage paths. A running upload also counts as waiting until it is saved."
+              >
+                <Cleanups />
               </Section>
             </>
           )}
