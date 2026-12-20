@@ -7579,3 +7579,117 @@ make prod-smoke url=http://127.0.0.1:8088     # with another port
 - **Checked locally:** the smoke script against a throwaway stack (10 of 10, and it
   fails on a dead address), the gate script, the rules tests. **Not checked:** the
   workflow itself, the layer cache, the browser tests on Linux. They need GitHub.
+
+## 2026-12-20 — Phase 10.2c: first run on GitHub, and what Linux found
+
+**Built:** Read the first run of the workflow with `gh run view`. One job passed (the
+production images), four failed, and the gate `ci-ok` was red as it must be. Each of the
+four had a different cause. All four are fixed in the tests, and none by making a check
+weaker. The unit tests alone now reach 81.50% (before: 79.90%), so the unit step asks for
+80% again.
+
+**Files:**
+- `backend/tests/files.py`: the check for Windows that mypy understands
+- `backend/tests/test_pdf.py`: the time limit is tested without a race
+- `backend/tests/test_convert_image.py` (new, 20 tests), `backend/tests/test_convert_video.py` (new, 17 tests)
+- `frontend/src/App.test.tsx`, `frontend/src/features/admin/admin.test.tsx`, `frontend/src/features/chat/history.test.tsx`: wait for the page title
+- `frontend/e2e/documents.spec.ts`: listen for the file picker before the first step
+- `.github/workflows/ci.yml`, `backend/tests/test_ci_workflow.py` (now 55 tests)
+- `docs/deployment.md`: blocker 13
+
+**How it works:** the four failures, each with its cause.
+- **mypy** (`backend-quality`): `tests/files.py` used `_winapi.CreateJunction` behind
+  `if os.name == "nt"`. mypy does not understand that check, so on Linux it looked into the
+  branch and did not find the function. With `sys.platform == "win32"` mypy skips the
+  branch on Linux and still checks it on Windows.
+- **A PDF test** (`backend-tests`): a page of 200 MB is stopped by two limits, 4 seconds
+  and 1 GB of memory. Windows has no memory limit, so the time always won. On Linux the
+  first one that is reached wins, and that depends on the speed of the machine. In my
+  Linux container the time won, on the faster runner the memory won, and the test wanted
+  the words "took too long". Now one test proves the time limit with a program that never
+  ends and needs no memory, and one proves that the real 200 MB page is stopped soon, by
+  either limit.
+- **A Vitest test** (`frontend`): the test read `document.title` right after the heading
+  appeared. The title is set in `useEffect`, and React may run an effect after the page is
+  on the screen. The three tests that read the title now wait for it.
+- **A Playwright test** (`frontend-e2e`): the test focused a button, started to listen for
+  the file picker and pressed Enter. Listening sends Chrome the message "report file
+  pickers to me", and nothing waits for Chrome to have heard it. A key press reaches the
+  page on another, faster way. On a busy machine it overtakes the message, the real picker
+  opens unseen, and the report never comes. Now the test listens first and focuses after.
+  `focus()` travels the same way as the message, so its answer means the message is there.
+- **Coverage:** `convert_image.py` was at 0% and `convert_video.py` at 54%. Both are well
+  tested, but as programs of their own, and coverage sees only the process of the tests.
+  The new tests call their functions directly. For the video program, ffmpeg and ffprobe
+  are played by a small class that answers what a test wants.
+
+**Key concepts:**
+- **Race condition in a test:** two things happen in an order that nobody fixed. On one
+  machine the order is always the same, so the test looks stable for months.
+- **Platform checks and mypy:** mypy checks for one platform, by default the one it runs
+  on. It skips a branch only behind checks that it knows, such as `sys.platform`.
+  `mypy --platform linux` checks for Linux on a Windows machine.
+- **`RLIMIT_AS` and a timeout:** the first is a limit of the kernel for memory, the second
+  a clock in the parent process. They are independent, so either can stop a program.
+- **Effect timing in React:** `useEffect` runs after the commit, often after the browser
+  has painted. A test must wait for its result, as for anything asynchronous.
+- **Coverage measures one process:** code that runs in a child process counts as not run,
+  unless the child is told to measure too.
+- **Reproduce before you fix:** a fix for a failure that was never seen again is a guess.
+
+**Decisions:**
+- Find each cause, and fix it. Rejected: `retries` in Playwright or a rerun of the job. A
+  test that fails one time in sixteen has a reason, and a retry hides it. A test now
+  fails if somebody adds retries.
+- Close the coverage gap with direct tests of the two programs. Rejected: keeping
+  `--cov-fail-under=0` on the unit step, which only moved the limit away. Rejected also:
+  measuring the child processes. The programs start with `-I` and an empty environment so
+  that nothing from outside reaches them, and coverage would need a way in.
+- The PDF time test uses a program that never ends. Rejected: more memory for the 200 MB
+  page, so that the time wins again. It would need gigabytes on the runner, and the CPU
+  limit of the kernel would still race with the clock.
+- The integration tests now also run after failed unit tests. Rejected: a job of their
+  own. It would install everything twice, and the two coverage files would have to be
+  carried from one job to the other.
+- A failed browser test uploads Playwright's report. Rejected: reading the log only. This
+  time the log said "waiting for the file chooser" and nothing about why.
+
+**Commands:**
+```
+gh run view 50634168417                              # the jobs and their steps
+gh run view 50634168417 --job <id> --log-failed      # the log of the failed steps
+uv --directory backend run mypy --platform linux     # check for Linux on Windows
+npx playwright test e2e/documents.spec.ts --repeat-each 20   # look for a flaky test
+```
+
+**Interview Q&A:**
+1. *A test passes on your machine and fails in CI. What do you do?* Read the log for the
+   exact assertion, then reproduce it in the same kind of system, here a Linux container.
+   Run it many times, because it may fail only sometimes. Fix it only when the failure
+   can be switched on and off.
+2. *How did you find a failure that happens one time in sixteen?* I ran the old and the
+   new order of the test side by side under load: 6 of 96 failures against 0 of 96. A
+   copy of the test with listeners on the page showed that the key, the click and the
+   click on the file input all happened. So the page was right and the report got lost.
+3. *Your coverage was below the limit. Why not lower the limit a little?* The limit is a
+   promise. The gap was real: two programs were tested only from outside. Direct tests
+   closed it, and they also check new things, such as that the options against network
+   access come before `-i` in every ffmpeg command.
+
+**Gotchas:**
+- **The failed unit step hid the integration tests.** They did not run on GitHub at all,
+  so the first green run will be their first run on Linux. That is why they now run after
+  failed unit tests too.
+- **The run was not all red.** The production job passed on a real Linux runner: three
+  builds, 33 nginx checks, stack start, 10 smoke checks. Sizes there: backend 1.15 GB,
+  ChromaDB 640 MB, frontend 19.5 MB.
+- **My own load made tests fail.** While a container installed Chrome, a normal PDF test
+  "took too long" (60 seconds) and Vitest could not start its workers. Both passed once
+  the machine was calm. A failure under load is not yet a finding.
+- **Two slips in the test container.** A cleanup command ended the main process of the
+  container, and `pkill -f vite` ended the shell that ran it, because its own command
+  line contained the word. Both cost one more start. Commands now come from a script file.
+- **The new tests were checked by breaking the code.** Eight changes, such as moving the
+  network options behind `-i` or removing the limit of pixels. All eight were noticed.
+- **Not verified:** a green run on GitHub. The runner has Chrome 158, my container 159.
+  The limit of 80% for unit and integration tests together was not measured here.

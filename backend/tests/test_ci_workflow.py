@@ -123,6 +123,35 @@ def test_job_cannot_hide_a_failure(name: str) -> None:
         assert "continue-on-error" not in step, step.get("name")
 
 
+AFTER_FAILED_UNIT_TESTS = "${{ success() || steps.unit.conclusion == 'failure' }}"
+
+
+def test_steps_are_skipped_for_known_reasons_only() -> None:
+    """A step with a condition can be skipped without anybody noticing. Three are known:
+    logs after a failure, cleaning up in any case, and going on after failed unit tests."""
+    conditions = {
+        (name, step.get("name"), step["if"])
+        for name in ALL
+        for step in steps_of(name)
+        if "if" in step
+    }
+
+    assert {condition for _, _, condition in conditions} == {
+        "failure()",
+        "always()",
+        AFTER_FAILED_UNIT_TESTS,
+    }
+    assert {(name, step) for name, step, condition in conditions if "unit" in condition} == {
+        ("backend-tests", "Start PostgreSQL, Redis and ChromaDB"),
+        ("backend-tests", "Integration tests"),
+    }
+    # Whatever checks something must not be one of them, except those two.
+    for name, step, condition in conditions:
+        if condition in ("failure()", "always()"):
+            assert step is not None
+            assert re.search(r"^Logs|^State|^Remove|^Stop|^Test report", step), (name, step)
+
+
 @pytest.mark.parametrize("name", CHECKS)
 def test_job_is_never_skipped_on_purpose(name: str) -> None:
     assert "if" not in JOBS[name]
@@ -241,7 +270,7 @@ def test_backend_quality_runs_the_commands_of_make_lint() -> None:
 
 def test_backend_tests_ask_for_80_percent_of_both_kinds_of_tests_together() -> None:
     runs = [step["run"] for step in steps_of("backend-tests") if "run" in step]
-    unit = runs.index("uv run pytest --cov --cov-fail-under=0")
+    unit = runs.index("uv run pytest --cov")
     infra = runs.index("make infra")
     integration = runs.index("uv run pytest --cov --cov-append -m integration")
     services = runs.index("uv run python tools/service_coverage.py --min 80")
@@ -251,7 +280,28 @@ def test_backend_tests_ask_for_80_percent_of_both_kinds_of_tests_together() -> N
     # The limit for the total is the one of pyproject.toml. Nothing here lowers it for
     # the step that has the data of all tests.
     assert "fail_under = 80" in (ROOT / "backend/pyproject.toml").read_text(encoding="utf-8")
-    assert "fail-under" not in runs[integration]
+    assert not any("fail-under" in run or "fail_under" in run for run in runs)
+
+
+def test_report_of_failed_browser_tests_is_kept_for_a_week() -> None:
+    upload = steps_of("frontend-e2e")[-1]
+    config = (ROOT / "frontend/playwright.config.ts").read_text(encoding="utf-8")
+
+    assert upload["if"] == "failure()"
+    assert "actions/upload-artifact@" in upload["uses"]
+    # The folder where Playwright writes, as playwright.config.ts names it.
+    assert upload["with"]["path"] == "frontend/node_modules/.tmp/e2e"
+    assert "outputDir: 'node_modules/.tmp/e2e'" in config
+    assert upload["with"]["include-hidden-files"] is True
+    assert upload["with"]["retention-days"] == 7
+
+
+def test_browser_tests_are_never_repeated_until_they_pass() -> None:
+    """A test that fails one time in ten has a reason. Trying again would hide it."""
+    config = (ROOT / "frontend/playwright.config.ts").read_text(encoding="utf-8")
+
+    assert "retries" not in config
+    assert "--retries" not in commands_of("frontend-e2e")
 
 
 def test_frontend_jobs_run_lint_tests_build_and_the_browser_tests() -> None:

@@ -85,15 +85,19 @@ jobs:
       - name: Install the packages
         run: uv sync --locked
       # First the fast tests: a mistake shows after two minutes, before Docker starts.
-      # They also start the coverage data that the next step adds to. The limit of 80%
-      # is not asked here: many service files are tested with a real database, so it is
-      # asked once, for both kinds of tests together, in the step after the next.
+      # They also start the coverage data that the next step adds to. Alone they must
+      # reach the limit of 80% (fail_under in pyproject.toml), exactly as `make test`
+      # asks on a developer's machine.
       - name: Unit tests
-        run: uv run pytest --cov --cov-fail-under=0
+        id: unit
+        run: uv run pytest --cov
       # The integration tests accept only this PostgreSQL: the one of docker-compose.yml,
       # on 127.0.0.1:5433. Compose reads the whole file and wants these two values even
       # though the API is not started. They are made up and open nothing.
+      # The next two steps also run after failed unit tests. One run then shows the
+      # failures of both kinds. The job stays failed.
       - name: Start PostgreSQL, Redis and ChromaDB
+        if: ${{ success() || steps.unit.conclusion == 'failure' }}
         working-directory: .
         env:
           JWT_SECRET: ci-only-not-a-secret-ci-only-not-a-secret
@@ -102,6 +106,7 @@ jobs:
       # -m integration replaces "not integration" in pyproject.toml. --cov-append adds to
       # the data of the unit tests, so the limit of 80% is checked for both together.
       - name: Integration tests
+        if: ${{ success() || steps.unit.conclusion == 'failure' }}
         run: uv run pytest --cov --cov-append -m integration
       # The total can hide a badly tested file behind well tested ones.
       - name: Every service file is tested at least 80%
@@ -165,6 +170,19 @@ jobs:
         run: google-chrome --version
       - name: Playwright
         run: npm run test:e2e -- --reporter=list
+      # For a failed test, Playwright writes down what the page looked like. The log
+      # alone says only which line waited too long. Kept for 7 days. The backend in these
+      # tests is made up, so the report holds no real data.
+      - name: Test report of the failed browser tests
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-test-report
+          path: frontend/node_modules/.tmp/e2e
+          # The folder .tmp counts as hidden, and hidden files are left out by default.
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
 
   production-images:
     name: Production images, nginx, stack start

@@ -1,6 +1,6 @@
 """Small files for upload tests."""
 
-import os
+import sys
 from collections.abc import Sequence
 from importlib import import_module
 from io import BytesIO
@@ -18,7 +18,9 @@ MP4 = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + b"\x00" * 20
 def link_folder(link: Path, target: Path) -> None:
     """Create a link to a folder. Windows allows normal links only to administrators, but
     a "junction", which does the same for folders, to everybody."""
-    if os.name == "nt":
+    # sys.platform, not os.name: mypy knows this check, and skips on Linux the branch
+    # that uses a module which only Windows has.
+    if sys.platform == "win32":
         import _winapi
 
         _winapi.CreateJunction(str(target), str(link))

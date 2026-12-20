@@ -75,8 +75,13 @@ for (const width of [320, 390, 767, 768, 1204, 1440]) {
 
 test('opens the file picker and the user menu with the keyboard', async ({ page }) => {
   await openLoggedIn(page, '/documents')
-  await page.getByRole('button', { name: 'Upload Documents' }).focus()
+  // Listening comes first, and one more step before the key. Listening tells Chrome to
+  // report a file picker instead of opening one, but nobody waits until Chrome has heard
+  // it. A key press reaches the page on a faster way, and can overtake that message on a
+  // busy machine. Then the real picker opens, unseen, and no report ever comes. focus()
+  // travels the same way as the message, so its answer means that the message is there.
   const picker = page.waitForEvent('filechooser')
+  await page.getByRole('button', { name: 'Upload Documents' }).focus()
   await page.keyboard.press('Enter')
   expect((await picker).isMultiple()).toBe(true)
 
