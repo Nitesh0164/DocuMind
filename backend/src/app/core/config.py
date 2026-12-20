@@ -36,6 +36,9 @@ _EXAMPLE_JWT_SECRET = "change-me-to-a-long-random-string"  # noqa: S105
 
 _EXAMPLE_OPENAI_KEY = "sk-..."
 _EXAMPLE_TAVILY_KEY = "tvly-..."
+_EXAMPLE_GOOGLE_CLIENT_ID = "your-client-id.apps.googleusercontent.com"
+# Every client ID of Google for a web page ends like this.
+_GOOGLE_CLIENT_ID_END = ".apps.googleusercontent.com"
 
 # The models we may use. Each one needs a price in app/llm/pricing.py, because the budget
 # is small and an unknown price would hide what we spend. Others are refused at startup.
@@ -159,6 +162,17 @@ class Settings(BaseSettings):
     web_searches_per_user_per_day: Annotated[int, Field(ge=0, le=100)] = 5
     web_searches_per_month: Annotated[int, Field(ge=0, le=1000)] = 300
 
+    # "Continue with Google" on the login and registration pages. Off: only email and
+    # password, as before. It costs nothing and needs no secret: the client ID is public.
+    google_auth_enabled: bool = False
+    # From the Google Cloud Console. A token of Google is only accepted if it was made for
+    # this ID, so a token for another web site cannot be used here.
+    google_client_id: str | None = None
+    # Where Google publishes the public keys that check the signature of its tokens.
+    google_certs_url: HttpUrl = HttpUrl("https://www.googleapis.com/oauth2/v3/certs")
+    # How long we wait for these keys. They are fetched rarely and then remembered.
+    google_timeout_seconds: Annotated[float, Field(gt=0, le=30)] = 5
+
     log_level: LogLevel = "INFO"
 
     # Web pages of these origins may call the API from a browser (CORS). Several are
@@ -224,7 +238,13 @@ class Settings(BaseSettings):
             raise ValueError("OPENAI_API_KEY is still the example value. See .env.example.")
         return value
 
-    @field_validator("langfuse_public_key", "langfuse_secret_key", "tavily_api_key", mode="before")
+    @field_validator(
+        "langfuse_public_key",
+        "langfuse_secret_key",
+        "tavily_api_key",
+        "google_client_id",
+        mode="before",
+    )
     @classmethod
     def treat_empty_as_missing(cls, value: object) -> object:
         """Docker passes a variable that is not set as an empty one."""
@@ -237,6 +257,31 @@ class Settings(BaseSettings):
         if value is not None and value.get_secret_value() == _EXAMPLE_TAVILY_KEY:
             return None
         return value
+
+    @field_validator("google_client_id")
+    @classmethod
+    def check_google_client_id(cls, value: str | None) -> str | None:
+        """The ID is optional, so a copy of .env.example must still start."""
+        if value is None or value == _EXAMPLE_GOOGLE_CLIENT_ID:
+            return None
+        if value != value.strip() or not value.endswith(_GOOGLE_CLIENT_ID_END):
+            raise ValueError(f"GOOGLE_CLIENT_ID must end with {_GOOGLE_CLIENT_ID_END}")
+        return value
+
+    @field_validator("google_certs_url")
+    @classmethod
+    def require_https_for_google_keys(cls, value: HttpUrl) -> HttpUrl:
+        # Over plain HTTP, anybody on the way could give us their own keys, and then sign
+        # a token for any account.
+        if value.scheme != "https":
+            raise ValueError("GOOGLE_CERTS_URL must start with https://")
+        return value
+
+    @model_validator(mode="after")
+    def require_client_id_for_google(self) -> Self:
+        if self.google_auth_enabled and self.google_client_id is None:
+            raise ValueError("GOOGLE_AUTH_ENABLED needs a real GOOGLE_CLIENT_ID.")
+        return self
 
     @model_validator(mode="after")
     def require_key_for_web_search(self) -> Self:

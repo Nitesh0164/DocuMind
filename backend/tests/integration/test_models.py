@@ -108,6 +108,57 @@ async def test_email_is_unique_and_lowercase(db_session: AsyncSession) -> None:
     await assert_refused(db_session, make_user("A@example.com"), "ck_users_email_lowercase")
 
 
+def google_user(email: str, google_sub: str | None, password_hash: str | None = None) -> User:
+    return User(email=email, google_sub=google_sub, password_hash=password_hash)
+
+
+async def test_account_may_have_a_password_or_a_google_account_or_both(
+    db_session: AsyncSession,
+) -> None:
+    with_password = await save(db_session, make_user("password@example.com"))
+    with_google = await save(db_session, google_user("google@example.com", "111"))
+    with_both = await save(db_session, google_user("both@example.com", "222", "hash"))
+
+    assert (with_password.password_hash, with_password.google_sub) == ("not-a-real-hash", None)
+    assert (with_google.password_hash, with_google.google_sub) == (None, "111")
+    assert (with_both.password_hash, with_both.google_sub) == ("hash", "222")
+    # An account that is made with Google is a normal, active user like any other.
+    assert (with_google.role, with_google.is_active) == (UserRole.USER, True)
+
+
+async def test_account_without_any_way_to_log_in_is_refused(db_session: AsyncSession) -> None:
+    nobody = google_user("nobody@example.com", None)
+
+    await assert_refused(db_session, nobody, "ck_users_has_login_method")
+    await assert_refused(
+        db_session, google_user("empty@example.com", ""), "ck_users_google_sub_not_empty"
+    )
+
+
+async def test_one_google_account_is_one_account_here(db_session: AsyncSession) -> None:
+    await save(db_session, google_user("first@example.com", "111"))
+
+    # The same Google account under another email: Google lets people change their email.
+    await assert_refused(
+        db_session, google_user("second@example.com", "111"), "uq_users_google_sub"
+    )
+    # The same email under another Google account: an email is still one account.
+    await assert_refused(db_session, google_user("first@example.com", "999"), "uq_users_email")
+    # Many accounts have no Google account at all. That is no conflict.
+    await save(db_session, make_user("a@example.com"))
+    await save(db_session, make_user("b@example.com"))
+    assert await count(db_session, User) == 3
+
+
+async def test_removing_the_last_way_to_log_in_is_refused(db_session: AsyncSession) -> None:
+    user = await save(db_session, google_user("google@example.com", "111"))
+
+    with pytest.raises(IntegrityError, match="ck_users_has_login_method"):
+        async with db_session.begin_nested():
+            user.google_sub = None
+            await db_session.flush()
+
+
 async def test_same_file_is_refused_for_one_user_but_allowed_for_another(
     db_session: AsyncSession,
 ) -> None:

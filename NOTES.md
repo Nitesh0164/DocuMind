@@ -6064,3 +6064,135 @@ there are 244 px.
   `min-h-`. The pattern only looks for `max-h-` and a class that starts with `h-`.
 - **The complaint could not be seen at 1440 × 900**, where I had checked before. The check
   now starts with the real size of this laptop.
+
+## 2026-12-20 — Before Phase 10: Google sign-in, step G1 (database, settings, token check)
+
+**Built:** The ground for "Continue with Google", with nothing switched on yet. An account
+can now belong to a Google account and can exist without a password. New settings switch
+Google sign-in on and off (off by default). A new module checks a token of Google and says
+which Google account it is about. There is no route and no button yet: those are G2 and G3.
+
+**Files:**
+- `backend/migrations/versions/20261220_1200_add_google_identity.py` (new)
+- `backend/src/app/models/user.py` — `google_sub`, `password_hash` may be empty, three rules
+- `backend/src/app/services/google_identity.py` (new) — `GoogleKeys`, `GoogleTokenVerifier`
+- `backend/src/app/services/auth.py` — password login for an account without a password
+- `backend/src/app/core/config.py` — four `GOOGLE_*` settings and their checks
+- `.env.example`, `docker-compose.yml` — the new settings, off
+- `backend/pyproject.toml`, `backend/uv.lock` — `pyjwt[crypto]` (adds `cryptography`)
+- Tests: `tests/google_fakes.py` (new), `tests/test_google_identity.py` (new),
+  `tests/test_config.py`, `tests/test_auth_service.py`, `tests/conftest.py`,
+  `tests/integration/test_migrations.py`, `tests/integration/test_models.py`,
+  `tests/integration/test_admin.py`
+
+**How it works:**
+1. *The table.* `users` gets a column `google_sub`. It holds the number that Google gives
+   to an account ("sub", the subject). Most rows have nothing there (NULL). `password_hash`
+   may now be NULL too, for an account that is made with Google. Three rules live in the
+   database itself: one Google account is at most one row (`uq_users_google_sub`), the
+   number is never an empty text, and a row has a password or a Google account or both
+   (`ck_users_has_login_method`). The migration changes no existing row.
+2. *The settings.* `GOOGLE_AUTH_ENABLED=false` is the default. `true` is refused at startup
+   unless `GOOGLE_CLIENT_ID` is a real ID. The address of Google's keys must be `https`.
+3. *The token check.* After the click, Google gives the browser an ID token: a signed text
+   with three parts (header, claims, signature). `GoogleTokenVerifier.verify` refuses it
+   unless all of this is true:
+   - it is signed with RS256 by a key that Google publishes (the signature)
+   - `aud` is exactly our client ID (made for us, not for another web site)
+   - `iss` is `accounts.google.com` or `https://accounts.google.com`
+   - `exp` is not over and `iat` is not in the future (30 seconds of tolerance)
+   - `sub` is there (the stable number of the account)
+   - `email_verified` is exactly `true`
+   - `nonce` is there. It is returned to the caller, which must check it and use it up (G2).
+4. *The keys.* `GoogleKeys` reads the public keys from Google over HTTPS with `httpx` and
+   keeps them in memory as long as Google's `Cache-Control: max-age` says (never under 5
+   minutes, never over 1 day). If a token names a key we do not have, the keys are read
+   again, but at most once per minute. If Google cannot be reached, nobody is let in (503).
+5. *Password login.* An account without a password answers exactly like an unknown email:
+   one Argon2 check against a hash that belongs to nobody, then "Email or password is
+   incorrect".
+
+**Key concepts:**
+- **ID token (OpenID Connect):** a JWT that says who logged in. It is for the web site that
+  asked (the audience). It is not an access token: it opens nothing at Google.
+- **`sub` (subject):** Google's number for an account. It never changes and is never given
+  to another account. An email can change and can get a new owner, so it is no identity.
+- **Asymmetric signature (RS256):** Google signs with a private key that only Google has.
+  Everybody can check the signature with the public key. Our own tokens use HS256: one
+  secret that signs and checks, which is fine because we are both sides.
+- **JWKS:** the list of public keys at a fixed address. Each key has a name (`kid`), and
+  the header of a token names the key that signed it. Google changes the keys regularly.
+- **Algorithm confusion:** the header of a token also names an algorithm. A server that
+  believes it can be told "none" (no signature), or "HS256 with the public key as the
+  secret". So the algorithm is fixed in our code and the header is only compared with it.
+- **Audience check:** without it, a token that a user gave to any other site with Google
+  login would log in here. The signature would be perfectly valid.
+- **Nullable unique column:** in PostgreSQL two NULLs are never equal, so a unique rule
+  allows many rows without a value and still forbids the same value twice.
+- **Check constraint:** a rule that the database tests on every INSERT and UPDATE, so it
+  holds even if the application has a bug.
+- **Fail closed:** if a check cannot be done (no keys), the answer is "no", not "yes".
+
+**Decisions:**
+- *PyJWT with `cryptography` and our own async key fetch.* Rejected: `google-auth`, the
+  library of Google. It fetches the keys with `requests`, which blocks the event loop (the
+  same problem as slowapi in Phase 9.1a), and it brings several more packages. Also
+  rejected: `jwt.PyJWKClient`, which is part of PyJWT but uses blocking `urllib`.
+- *One column on `users`.* Rejected: a table `user_identities` (user, provider, subject).
+  It is the right shape for several providers, but we have one, and it would add a join to
+  every login. It can be added later by moving this column.
+- *The downgrade refuses* while accounts without a password exist. Rejected: deleting them
+  (their documents and chats would be lost) or inventing a password (a login that nobody
+  knows). A person must decide.
+- *The verifier returns the nonce and does not check it.* It has no Redis and no browser
+  secret. Checking it is the job of G2, with an atomic compare-and-delete.
+- *Old keys are not used when Google is away.* Rejected: "use what we had". Google may
+  have taken a key back because it was stolen.
+- *One answer for every refused token*, with the reason only in our log. Rejected: telling
+  the caller what was wrong, which helps somebody who is building a false token.
+
+**Commands:**
+```bash
+cd backend
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+uv run pytest --cov                                   # 1,832 passed, 2 skipped, 82.85%
+uv run pytest tests/test_google_identity.py           # 91 tests, no network
+uv run pytest -m integration tests/integration/test_migrations.py \
+  tests/integration/test_models.py tests/integration/test_auth.py \
+  tests/integration/test_admin.py                     # 72 passed (needs `make up`)
+uv run alembic upgrade head                           # applies 5d9c2e7a41b8
+uv run alembic downgrade 2b8d4f6a9c15                 # the way back
+```
+Backup before the migration: `D:\AI Project\documind-backups\db-before-google-auth-20261220.dump`
+(36 KB, outside the repository). To restore it:
+`docker exec -i documind-postgres-1 pg_restore -U documind -d documind --clean --if-exists < that file`.
+The full suite (`make test-all`) was not run for this step.
+
+**Interview Q&A:**
+1. *How do you verify a Google ID token on the backend?* Read the key name from the header,
+   take that public key from Google's JWKS, and check the RS256 signature. Then check that
+   `aud` is my client ID, `iss` is Google, the token is not expired, and the email is
+   verified. I identify the user by `sub`. The algorithm is fixed in my code.
+2. *Why not find the account by email?* An email can change, and a provider can give an
+   address to a new person. If I connect accounts by email, whoever gets that address gets
+   the account with all its documents. `sub` never changes. An existing password account
+   with the same email is not connected: the sign-in is refused.
+3. *What happens when Google changes its signing keys?* A token arrives with a `kid` that
+   is not in my cache. I fetch the list again and find it. I do that at most once per
+   minute, so that invented key names cannot make my server send a flood of requests.
+
+**Gotchas:**
+- **A token with half a character crashed the check.** JSON can carry `"\ud800"`, which
+  cannot be turned into bytes, so the library raised `UnicodeEncodeError` instead of "invalid
+  token". That would have been a 500. A real token is plain ASCII, so anything else is
+  refused first. Found by a test with odd inputs.
+- **One broken key spoiled the whole list.** `RSAAlgorithm.from_jwk` raises `InvalidKeyError`,
+  `ValueError` or `TypeError`, depending on what is wrong. Only the first was caught. Found
+  because coverage showed that the `continue` under it never ran.
+- **Three older migration tests failed.** They go on to "head" and compare the rows with
+  what they were. "head" now has `google_sub`. Each of them leaves that one column out, as
+  one of them already did for `text_removed`. All old columns are still compared.
+- **`password_hash` is now `str | None`**, so mypy found every place that used it as a
+  text: the login, and two tests. The login treats "no password" like "no such user".
+- **The `api` and `worker` containers were not rebuilt.** They run older code, which works
+  with the new table: it never names `google_sub` and always saves a password.

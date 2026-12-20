@@ -296,3 +296,77 @@ def test_answers_are_cached_for_one_hour_unless_the_environment_says_so(
     monkeypatch.setenv("ANSWER_CACHE_TTL_SECONDS", "600")
     settings = Settings(_env_file=None)
     assert (settings.answer_cache_enabled, settings.answer_cache_ttl_seconds) == (False, 600)
+
+
+def test_google_login_is_off_by_default_and_the_example_id_is_no_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("GOOGLE_AUTH_ENABLED", "GOOGLE_CLIENT_ID", "GOOGLE_CERTS_URL"):
+        monkeypatch.delenv(name, raising=False)
+
+    for settings in (Settings(_env_file=None), Settings(_env_file=ENV_EXAMPLE)):
+        assert settings.google_auth_enabled is False
+        # A copy of .env.example must still start, and must not have Google login.
+        assert settings.google_client_id is None
+        assert str(settings.google_certs_url) == "https://www.googleapis.com/oauth2/v3/certs"
+        assert settings.google_timeout_seconds == 5
+
+
+@pytest.mark.parametrize(
+    "client_id",
+    ["", "your-client-id.apps.googleusercontent.com"],  # nothing, and the example value
+)
+def test_google_login_cannot_be_switched_on_without_a_real_client_id(
+    monkeypatch: pytest.MonkeyPatch, client_id: str
+) -> None:
+    monkeypatch.setenv("GOOGLE_AUTH_ENABLED", "true")
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", client_id)
+
+    with pytest.raises(ValidationError, match="GOOGLE_AUTH_ENABLED needs a real GOOGLE_CLIENT_ID"):
+        Settings(_env_file=None)
+
+
+def test_google_login_can_be_switched_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GOOGLE_AUTH_ENABLED", "true")
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "1234-abc.apps.googleusercontent.com")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.google_auth_enabled
+    assert settings.google_client_id == "1234-abc.apps.googleusercontent.com"
+
+
+def test_client_id_alone_does_not_switch_google_login_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GOOGLE_AUTH_ENABLED", "false")
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "1234-abc.apps.googleusercontent.com")
+
+    assert Settings(_env_file=None).google_auth_enabled is False
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("GOOGLE_CLIENT_ID", "1234-abc"),  # not an ID of Google
+        ("GOOGLE_CLIENT_ID", " 1234-abc.apps.googleusercontent.com"),  # copied with a space
+        ("GOOGLE_CLIENT_ID", "1234-abc.apps.googleusercontent.com.example.com"),
+        ("GOOGLE_CERTS_URL", "http://www.googleapis.com/oauth2/v3/certs"),  # keys over HTTP
+        ("GOOGLE_CERTS_URL", "www.googleapis.com"),
+        ("GOOGLE_TIMEOUT_SECONDS", "0"),
+        ("GOOGLE_TIMEOUT_SECONDS", "31"),
+        ("GOOGLE_AUTH_ENABLED", "maybe"),
+    ],
+)
+def test_google_settings_are_checked(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValidationError, match=name.lower()):
+        Settings(_env_file=None)
+
+
+def test_docker_passes_the_google_settings_on_and_keeps_them_off() -> None:
+    compose = (ENV_EXAMPLE.parent / "docker-compose.yml").read_text(encoding="utf-8")
+
+    assert "GOOGLE_AUTH_ENABLED: ${GOOGLE_AUTH_ENABLED:-false}" in compose
+    assert "GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}" in compose

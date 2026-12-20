@@ -56,6 +56,10 @@ x-backend: &backend
     TAVILY_API_KEY: ${TAVILY_API_KEY:-}
     WEB_SEARCHES_PER_USER_PER_DAY: ${WEB_SEARCHES_PER_USER_PER_DAY:-5}
     WEB_SEARCHES_PER_MONTH: ${WEB_SEARCHES_PER_MONTH:-300}
+    # "Continue with Google". Off unless .env switches it on and has a client ID. An empty
+    # ID means "no ID". The address of Google's keys is not passed on: only tests change it.
+    GOOGLE_AUTH_ENABLED: ${GOOGLE_AUTH_ENABLED:-false}
+    GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
   volumes:
     # Shared: the API saves uploaded files here, and the worker will read them.
     - uploads_data:/app/uploads

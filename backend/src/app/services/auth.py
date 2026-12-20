@@ -81,10 +81,11 @@ class AuthService:
         user = await self._users.get_by_email(email)
         # Always check a hash, and give one answer for every kind of failure. Otherwise
         # the time or the message would reveal which emails have an account.
-        password_ok = await verify_password(
-            password, user.password_hash if user else UNKNOWN_USER_HASH
-        )
-        if user is None or not password_ok or not user.is_active:
+        # An account that was made with Google has no password. It is treated like an
+        # unknown email: the same check, the same time and the same answer.
+        known_hash = user.password_hash if user else None
+        password_ok = await verify_password(password, known_hash or UNKNOWN_USER_HASH)
+        if user is None or known_hash is None or not password_ok or not user.is_active:
             logger.warning("login_failed", user_id=str(user.id) if user else None)
             raise InvalidCredentialsError("Email or password is incorrect")
 
