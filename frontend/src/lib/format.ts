@@ -51,3 +51,38 @@ export function formatCost(dollars: string): string {
     maximumSignificantDigits: 2,
   }).format(Number(dollars))
 }
+
+/**
+ * A sum of money with every digit that we recorded, for example "$0.100312". The admin page
+ * adds many small costs, so two digits would hide most of them.
+ */
+export function formatAmount(dollars: string): string {
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 8,
+  }).format(Number(dollars))
+}
+
+/** What many files take together, for example "0 KB", "820 KB", "1.4 MB" or "2.3 GB". */
+export function formatStorage(bytes: number): string {
+  if (bytes === 0) return '0 KB'
+  if (bytes < 1024 ** 3) return formatFileSize(bytes)
+  const value = bytes / 1024 ** 3
+  return `${value.toFixed(value < 10 ? 1 : 0)} GB`
+}
+
+/** A day in UTC like "2026-12-19", shown for example as "Dec 19". */
+export function formatDay(day: string): string {
+  return new Intl.DateTimeFormat(undefined, {
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC',
+  }).format(new Date(`${day}T00:00:00Z`))
+}
+
+/** For example "1 call" and "3 calls". */
+export function formatCount(amount: number, one: string, many: string): string {
+  return `${amount} ${amount === 1 ? one : many}`
+}

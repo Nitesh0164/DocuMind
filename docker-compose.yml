@@ -10,6 +10,15 @@ x-backend: &backend
     DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-documind}:${POSTGRES_PASSWORD:-documind}@postgres:5432/${POSTGRES_DB:-documind}
     REDIS_URL: redis://redis:6379/0
     LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    # Browser security. The defaults are for local development: see .env.example.
+    CORS_ORIGINS: ${CORS_ORIGINS:-}
+    HSTS_ENABLED: ${HSTS_ENABLED:-false}
+    API_DOCS_ENABLED: ${API_DOCS_ENABLED:-true}
+    # How often one client may call the API. The single limits are in .env.example.
+    RATE_LIMIT_ENABLED: ${RATE_LIMIT_ENABLED:-true}
+    # Give a saved answer again for the same question about the same documents.
+    ANSWER_CACHE_ENABLED: ${ANSWER_CACHE_ENABLED:-true}
+    ANSWER_CACHE_TTL_SECONDS: ${ANSWER_CACHE_TTL_SECONDS:-3600}
     # No default on purpose. Compose stops with this message if it is missing.
     JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env. See .env.example}
     ACCESS_TOKEN_MINUTES: ${ACCESS_TOKEN_MINUTES:-15}
@@ -25,6 +34,7 @@ x-backend: &backend
     UPLOAD_DIR: /app/uploads
     MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-20}
     MAX_VIDEO_SECONDS: ${MAX_VIDEO_SECONDS:-180}
+    MAX_DOCUMENTS_PER_USER: ${MAX_DOCUMENTS_PER_USER:-50}
     MAX_PDF_PAGES: ${MAX_PDF_PAGES:-500}
     CHROMA_URL: http://chroma:8000
     # The fine-tuned model in the service "llama". Off unless .env switches it on, and then

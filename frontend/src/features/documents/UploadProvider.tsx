@@ -2,10 +2,9 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ApiError } from '@/api/client'
 import { uploadDocument } from '@/api/documents'
-import type { UserDocument } from '@/api/types'
 import { ACCEPTED_FILES, checkFile } from './file-check.ts'
 import { UploadContext, type Upload } from './upload-context.ts'
-import { DOCUMENTS_KEY } from './useDocuments.ts'
+import { DOCUMENTS_KEY, withNewDocument, type DocumentPages } from './useDocuments.ts'
 import { useFileDrop } from './useFileDrop.ts'
 
 interface Job {
@@ -54,7 +53,10 @@ export function UploadProvider({ children }: { children: ReactNode }) {
       if (signal.aborted) return
       if (isNew) {
         // Show it at once, and do not wait until the list is loaded again.
-        queryClient.setQueryData<UserDocument[]>(DOCUMENTS_KEY, (all) => all && [document, ...all])
+        queryClient.setQueryData<DocumentPages>(
+          DOCUMENTS_KEY,
+          (all) => all && withNewDocument(all, document),
+        )
         dismiss(id)
         setAnnouncement(`${file.name} was uploaded.`)
       } else {

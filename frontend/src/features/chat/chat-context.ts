@@ -29,7 +29,13 @@ export interface Exchange {
     /** The model that wrote it, if the server says so. */
     model?: string | null
     /** Missing for saved answers, because the server does not tell us. */
-    metrics?: { latencyMs: number; costUsd: string | null; isEstimate: boolean }
+    metrics?: {
+      latencyMs: number
+      costUsd: string | null
+      isEstimate: boolean
+      /** True if the server gave a saved answer again and asked no model. */
+      cached?: boolean
+    }
   }
 }
 

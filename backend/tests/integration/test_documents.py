@@ -5,6 +5,7 @@ import hashlib
 import tempfile
 import time
 from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -119,7 +120,8 @@ async def bob(client: AsyncClient) -> Headers:
 @pytest.fixture
 async def user_id(alice: Headers, sessions: Sessions) -> UUID:
     async with sessions() as session:
-        user_id: UUID = (await session.scalars(select(User.id))).one()
+        alice_id = select(User.id).where(User.email == "alice@example.com")
+        user_id: UUID = (await session.scalars(alice_id)).one()
     return user_id
 
 
@@ -127,6 +129,76 @@ async def upload(
     client: AsyncClient, headers: Headers, content: bytes = PDF, name: str = "a.pdf"
 ) -> Response:
     return await client.post(URL, files={"file": (name, content)}, headers=headers)
+
+
+NOON = datetime(2026, 12, 19, 12, tzinfo=UTC)
+
+
+async def add_rows(
+    sessions: Sessions,
+    owner_id: UUID,
+    count: int,
+    *,
+    status: DocumentStatus = DocumentStatus.READY,
+    minutes_apart: int = 1,
+) -> list[UUID]:
+    """Save documents without files, each one older than the one before. Returns their IDs."""
+    documents = [
+        Document(
+            id=uuid4(),
+            owner_id=owner_id,
+            filename=f"{number}.pdf",
+            type=ContentType.PDF,
+            size_bytes=1,
+            file_hash=uuid4().hex * 2,
+            storage_key=f"{owner_id}/{uuid4()}",
+            status=status,
+            # What the table demands of a document that a worker has taken or finished.
+            claim_id=None if status in (DocumentStatus.QUEUED, DocumentStatus.FAILED) else uuid4(),
+            claimed_until=NOON if status is DocumentStatus.PROCESSING else None,
+            created_at=NOON - timedelta(minutes=number * minutes_apart),
+        )
+        for number in range(count)
+    ]
+    ids = [document.id for document in documents]
+    async with sessions() as session:
+        session.add_all(documents)
+        await session.commit()
+    return ids
+
+
+async def read_pages(client: AsyncClient, headers: Headers, limit: int) -> list[list[str]]:
+    """Follow the cursors to the end. Returns the IDs of each page."""
+    pages: list[list[str]] = []
+    cursor: str | None = None
+    for _ in range(50):
+        query: dict[str, str | int] = {"limit": limit}
+        if cursor is not None:
+            query["cursor"] = cursor
+        response = await client.get(URL, params=query, headers=headers)
+        assert response.status_code == 200
+        page = response.json()
+        pages.append([document["id"] for document in page["items"]])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            return pages
+    raise AssertionError("the pages never end")
+
+
+@pytest.fixture
+def limit_to(
+    api: FastAPI, sessions: Sessions, storage: LocalStorage, queue: JobQueue
+) -> Callable[[int], None]:
+    """Let the API allow only so many documents for each user."""
+
+    def limit_to(count: int) -> None:
+        changes = {"max_upload_mb": 1, "max_documents_per_user": count}
+        limited = DocumentService(
+            sessions, storage, queue, get_settings().model_copy(update=changes)
+        )
+        api.dependency_overrides[get_document_service] = lambda: limited
+
+    return limit_to
 
 
 async def read_rows(sessions: Sessions) -> list[Document]:
@@ -159,7 +231,8 @@ async def test_upload_is_stored_and_can_be_followed(
     assert (created["filename"], created["type"]) == ("My report.pdf", "pdf")
     assert (created["size_bytes"], created["status"]) == (len(PDF), "queued")
     assert (await client.get(f"{URL}/{created['id']}", headers=alice)).json() == created
-    assert (await client.get(URL, headers=alice)).json() == {"items": [created]}
+    listed = (await client.get(URL, headers=alice)).json()
+    assert listed == {"items": [created], "next_cursor": None, "total": 1}
 
     (row,) = await read_rows(sessions)
     assert row.file_hash == hashlib.sha256(PDF).hexdigest()
@@ -706,3 +779,280 @@ async def test_cancelled_upload_leaves_nothing_behind(
     await cancel_when(started, asyncio.create_task(service.upload(user_id, name, BytesIO(content))))
 
     await assert_nothing_remains(sessions, upload_dir, temp_dir)
+
+
+# --- The list, page by page ---
+
+
+async def test_list_comes_in_pages_newest_first_and_only_with_own_documents(
+    client: AsyncClient, alice: Headers, bob: Headers, user_id: UUID, sessions: Sessions
+) -> None:
+    mine = [str(one) for one in await add_rows(sessions, user_id, 7)]
+    theirs = (await upload(client, bob)).json()["id"]
+
+    pages = await read_pages(client, alice, limit=3)
+    first = (await client.get(URL, params={"limit": 3}, headers=alice)).json()
+
+    assert pages == [mine[0:3], mine[3:6], mine[6:7]]
+    assert first["total"] == 7  # all of them, not only this page
+    assert first["next_cursor"] is not None
+    assert await read_pages(client, bob, limit=3) == [[theirs]]
+
+
+async def test_documents_of_the_same_moment_appear_once_each(
+    client: AsyncClient, alice: Headers, user_id: UUID, sessions: Sessions
+) -> None:
+    ids = await add_rows(sessions, user_id, 5, minutes_apart=0)
+
+    pages = await read_pages(client, alice, limit=2)
+
+    listed = [one for page in pages for one in page]
+    assert [len(page) for page in pages] == [2, 2, 1]
+    # With equal times, the ID decides. The larger one comes first.
+    assert listed == [str(one) for one in sorted(ids, reverse=True)]
+
+
+async def test_page_that_ends_exactly_at_the_last_document_has_no_cursor(
+    client: AsyncClient, alice: Headers, user_id: UUID, sessions: Sessions
+) -> None:
+    await add_rows(sessions, user_id, 4)
+
+    assert [len(page) for page in await read_pages(client, alice, limit=2)] == [2, 2]
+    assert [len(page) for page in await read_pages(client, alice, limit=4)] == [4]
+
+
+async def test_upload_or_new_status_between_two_pages_moves_no_document(
+    client: AsyncClient, alice: Headers, user_id: UUID, sessions: Sessions
+) -> None:
+    old = [str(one) for one in await add_rows(sessions, user_id, 5)]
+    first = (await client.get(URL, params={"limit": 2}, headers=alice)).json()
+
+    new = (await upload(client, alice)).json()["id"]  # goes to the top
+    async with sessions() as session:  # as a worker does. It changes updated_at
+        await session.execute(
+            update(Document)
+            .where(Document.id == UUID(old[3]))
+            .values(status=DocumentStatus.FAILED, error_message="It has a password.")
+        )
+        await session.commit()
+    rest: list[str] = []
+    cursor = first["next_cursor"]
+    while cursor is not None:
+        page = (await client.get(URL, params={"limit": 2, "cursor": cursor}, headers=alice)).json()
+        rest += [document["id"] for document in page["items"]]
+        cursor = page["next_cursor"]
+
+    # Nothing twice and nothing skipped, although the list has grown in between.
+    assert [document["id"] for document in first["items"]] + rest == old
+    assert page["total"] == 6
+    assert (await read_pages(client, alice, limit=2))[0] == [new, old[0]]
+
+
+async def test_cursor_of_another_user_shows_only_own_documents(
+    client: AsyncClient, alice: Headers, bob: Headers, user_id: UUID, sessions: Sessions
+) -> None:
+    await add_rows(sessions, user_id, 4)
+    cursor = (await client.get(URL, params={"limit": 2}, headers=alice)).json()["next_cursor"]
+    theirs = (await upload(client, bob)).json()["id"]  # newer than all of Alice's
+
+    page = (await client.get(URL, params={"cursor": cursor}, headers=bob)).json()
+
+    # The cursor is only a place in time. Whose documents are read, the login decides.
+    assert (page["items"], page["total"]) == ([], 1)
+    assert await read_pages(client, bob, limit=2) == [[theirs]]
+
+
+async def test_list_has_twenty_per_page_unless_asked_and_refuses_bad_questions(
+    client: AsyncClient, alice: Headers, user_id: UUID, sessions: Sessions
+) -> None:
+    await add_rows(sessions, user_id, 21)
+
+    page = (await client.get(URL, headers=alice)).json()
+    assert (len(page["items"]), page["total"]) == (20, 21)
+    assert len((await client.get(URL, params={"limit": 100}, headers=alice)).json()["items"]) == 21
+
+    bad: list[tuple[dict[str, str | int], str]] = [
+        ({"limit": 0}, "validation_error"),
+        ({"limit": 101}, "validation_error"),
+        ({"cursor": "x"}, "invalid_cursor"),
+        ({"cursor": ""}, "invalid_cursor"),
+        ({"cursor": "a" * 201}, "validation_error"),
+    ]
+    for query, code in bad:
+        response = await client.get(URL, params=query, headers=alice)
+        assert (response.status_code, response.json()["code"]) == (422, code), query
+
+
+# --- The limit of documents for one user ---
+
+
+async def test_upload_is_refused_at_the_limit_and_leaves_nothing_behind(
+    client: AsyncClient,
+    alice: Headers,
+    bob: Headers,
+    user_id: UUID,
+    sessions: Sessions,
+    queue: FakeQueue,
+    upload_dir: Path,
+    temp_dir: Path,
+    limit_to: Callable[[int], None],
+) -> None:
+    limit_to(3)
+    # Every status counts: such a document has a row, and it has, or will have, a file.
+    for status in (DocumentStatus.QUEUED, DocumentStatus.PROCESSING, DocumentStatus.FAILED):
+        await add_rows(sessions, user_id, 1, status=status)
+
+    response = await upload(client, alice)
+
+    assert response.status_code == 409
+    assert response.json()["code"] == "document_limit_reached"
+    assert response.json()["message"] == "You have reached the limit of 3 documents."
+    assert len(await read_rows(sessions)) == 3
+    assert all_files(upload_dir) == []  # no file without a document
+    assert all_files(temp_dir) == []
+    assert queue.queued == []  # and no work for a document that does not exist
+
+    assert (await upload(client, bob)).status_code == 201  # the limit is for each user alone
+
+
+async def test_last_free_place_can_be_used(
+    client: AsyncClient,
+    alice: Headers,
+    user_id: UUID,
+    sessions: Sessions,
+    limit_to: Callable[[int], None],
+) -> None:
+    limit_to(3)
+    await add_rows(sessions, user_id, 2)
+
+    statuses = [
+        (await upload(client, alice, PDF + b"%1", "1.pdf")).status_code,
+        (await upload(client, alice, PDF + b"%2", "2.pdf")).status_code,
+    ]
+
+    assert statuses == [201, 409]
+
+
+async def test_file_that_the_user_already_has_is_answered_at_the_limit(
+    client: AsyncClient,
+    alice: Headers,
+    sessions: Sessions,
+    queue: FakeQueue,
+    limit_to: Callable[[int], None],
+) -> None:
+    limit_to(2)
+    first = (await upload(client, alice, PDF + b"%1", "1.pdf")).json()
+    await upload(client, alice, PDF + b"%2", "2.pdf")
+    async with sessions() as session:
+        await session.execute(
+            update(Document)
+            .where(Document.id == UUID(first["id"]))
+            .values(status=DocumentStatus.FAILED)
+        )
+        await session.commit()
+    queue.queued.clear()
+
+    again = await upload(client, alice, PDF + b"%1", "1.pdf")
+
+    # It adds no document, so the limit does not stand in its way. And it is repaired.
+    assert (again.status_code, again.json()["id"]) == (200, first["id"])
+    assert again.json()["status"] == "queued"
+    assert queue.queued == [UUID(first["id"])]
+
+
+async def test_user_with_more_documents_than_the_limit_keeps_them_all(
+    client: AsyncClient,
+    alice: Headers,
+    user_id: UUID,
+    sessions: Sessions,
+    limit_to: Callable[[int], None],
+) -> None:
+    limit_to(2)
+    ids = [str(one) for one in await add_rows(sessions, user_id, 5)]  # from an older time
+
+    refused = await upload(client, alice)
+
+    assert refused.status_code == 409
+    assert await read_pages(client, alice, limit=100) == [ids]  # nothing was deleted
+    assert (await client.get(f"{URL}/{ids[4]}", headers=alice)).status_code == 200
+
+
+async def test_ten_uploads_at_once_never_pass_the_limit(
+    client: AsyncClient,
+    alice: Headers,
+    user_id: UUID,
+    sessions: Sessions,
+    storage: LocalStorage,
+    queue: FakeQueue,
+    upload_dir: Path,
+    temp_dir: Path,
+    limit_to: Callable[[int], None],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limit_to(5)
+    await add_rows(sessions, user_id, 3)  # two places are free
+    save = storage.save
+    all_here = asyncio.Barrier(10)
+
+    async def save_together(key: str, source: Path) -> None:
+        """Nobody continues until all ten have seen "there is room" in the first look."""
+        async with asyncio.timeout(20):
+            await all_here.wait()
+        await save(key, source)
+
+    monkeypatch.setattr(storage, "save", save_together)
+
+    responses = await asyncio.gather(
+        *[upload(client, alice, PDF + b"%%%d" % number, f"{number}.pdf") for number in range(10)]
+    )
+
+    assert sorted(response.status_code for response in responses) == [201] * 2 + [409] * 8
+    refused = [response.json()["code"] for response in responses if response.status_code == 409]
+    assert refused == ["document_limit_reached"] * 8
+    created = {UUID(r.json()["id"]) for r in responses if r.status_code == 201}
+    rows = await read_rows(sessions)
+    assert len(rows) == 5  # never six
+    # Each of the eight had stored its file already. All eight files are gone again.
+    assert sorted(all_files(upload_dir)) == sorted(
+        upload_dir / row.storage_key for row in rows if row.id in created
+    )
+    assert all_files(temp_dir) == []
+    assert set(queue.queued) == created and len(queue.queued) == 2
+
+
+async def test_uploads_of_different_users_at_once_do_not_wait_for_each_other(
+    client: AsyncClient,
+    alice: Headers,
+    bob: Headers,
+    sessions: Sessions,
+    limit_to: Callable[[int], None],
+) -> None:
+    limit_to(1)
+
+    responses = await asyncio.gather(
+        *[
+            upload(client, headers, PDF + b"%%%d" % number, f"{number}.pdf")
+            for number, headers in enumerate([alice, bob, alice, bob])
+        ]
+    )
+
+    # One for each of them, although four came at the same moment.
+    assert sorted(response.status_code for response in responses) == [201, 201, 409, 409]
+    owners = [row.owner_id for row in await read_rows(sessions)]
+    assert len(owners) == len(set(owners)) == 2
+
+
+async def test_ready_video_whose_file_is_gone_is_not_found_and_not_a_server_error(
+    client: AsyncClient, alice: Headers, user_id: UUID, sessions: Sessions, read_logs: ReadLogs
+) -> None:
+    """For example after a disk was restored from an older backup than the database."""
+    [video] = await add_rows(sessions, user_id, 1)  # a row without a file
+    async with sessions() as session:
+        await session.execute(update(Document).values(type=ContentType.VIDEO))
+        await session.commit()
+
+    answer = await client.get(f"{URL}/{video}/video", headers=alice)
+
+    assert (answer.status_code, answer.json()["code"]) == (404, "video_not_found")
+    [line] = [line for line in read_logs() if line["event"] == "stored_file_missing"]
+    assert (line["level"], line["document_id"]) == ("error", str(video))  # somebody must look

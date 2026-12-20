@@ -182,3 +182,10 @@ export function requestAnswer<T>(path: string, options: RequestOptions = {}): Pr
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   return (await requestAnswer<T>(path, options)).data
 }
+
+/** The question for one page of a list. `cursor` is the `next_cursor` of the page before. */
+export function pageQuery(limit: number, cursor: string | null): string {
+  const query = new URLSearchParams({ limit: String(limit) })
+  if (cursor) query.set('cursor', cursor)
+  return query.toString()
+}

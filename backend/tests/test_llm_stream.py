@@ -13,7 +13,7 @@ from app.llm.pricing import PRICES, charge_for, highest_usage
 from app.llm.prompts import Prompt
 from app.llm.tracing import LLMTracer
 from app.services.cost_guard import DailyLimitError
-from app.services.llm import LLMService
+from app.services.llm import LLMService, StreamOutcome
 from tests.conftest import ReadLogs
 from tests.llm_fakes import PROMPT, FakeOpenAI, Reply, StreamedAnswer, error
 from tests.test_llm_service import NO_TRACING, FakeGuard, FakeLangfuse, make_service
@@ -190,3 +190,37 @@ async def test_trace_has_the_cost_but_no_text(guard: FakeGuard) -> None:
     assert str(float(REAL.cost)) in span
     assert "Hello" not in span
     assert PROMPT not in span
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "is_complete"),
+    [("stop", True), ("length", False), ("content_filter", False)],
+)
+async def test_caller_can_learn_how_the_stream_ended(
+    guard: FakeGuard, finish_reason: str, is_complete: bool
+) -> None:
+    openai = FakeOpenAI(StreamedAnswer("Hello", finish_reason=finish_reason).response())
+    outcome = StreamOutcome()
+    assert (outcome.finish_reason, outcome.is_complete) == (None, False)  # nothing has ended
+
+    stream = make_service(openai, guard).stream(
+        MESSAGES, operation="chat", user_id=uuid4(), prompt=TEST_PROMPT, outcome=outcome
+    )
+    async with aclosing(stream):
+        pieces = [piece async for piece in stream]
+
+    assert pieces == ["Hello"]
+    assert (outcome.finish_reason, outcome.is_complete) == (finish_reason, is_complete)
+
+
+async def test_stream_that_the_caller_leaves_early_has_no_outcome(guard: FakeGuard) -> None:
+    openai = FakeOpenAI(StreamedAnswer("Hello", " there").response())
+    outcome = StreamOutcome()
+
+    stream = make_service(openai, guard).stream(
+        MESSAGES, operation="chat", user_id=uuid4(), prompt=TEST_PROMPT, outcome=outcome
+    )
+    async with aclosing(stream):
+        assert await anext(stream) == "Hello"
+
+    assert not outcome.is_complete

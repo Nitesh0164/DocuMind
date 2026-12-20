@@ -17,6 +17,8 @@
   --panel: #ececee;
   --success: #15803d;
   --highlight: #fff1a8;
+  /* The one colour of bars in a chart. The design has none: black bars would read as text. */
+  --chart: #257de0;
 
   /* Two differences from the design. Its edge of form fields is hard to see (contrast 1.4:1,
      but 3:1 is needed), and it shows no errors. Red text needs a contrast of 4.5:1. */
@@ -40,6 +42,7 @@
   --color-panel: var(--panel);
   --color-success: var(--success);
   --color-highlight: var(--highlight);
+  --color-chart: var(--chart);
   --color-input: var(--input);
   --color-destructive: var(--destructive);
 }

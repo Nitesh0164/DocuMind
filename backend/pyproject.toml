@@ -67,6 +67,7 @@ plugins = ["pydantic.mypy"] # teaches mypy how Settings() is filled in
 files = [
     "src",
     "tests",
+    "tools",
     "migrations",
     "../evals/run_evals.py",
     "../evals/compare_models.py",
@@ -78,7 +79,8 @@ files = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["../evals", "../finetune"] # for test_run_evals.py and the tests of finetune
+# For test_run_evals.py, the tests of finetune and test_service_coverage.py.
+pythonpath = ["../evals", "../finetune", "tools"]
 # Integration tests are skipped unless asked for with `-m integration`.
 addopts = ["--strict-markers", "--strict-config", "-m", "not integration"]
 markers = ["integration: needs the running Docker stack"]

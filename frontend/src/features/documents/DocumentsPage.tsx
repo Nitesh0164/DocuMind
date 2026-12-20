@@ -5,10 +5,11 @@ import { PageCard, PageTitle } from '@/layout/PageCard'
 import { usePageTitle } from '@/lib/usePageTitle'
 import { DocumentList } from './DocumentList.tsx'
 import { UploadArea } from './UploadArea.tsx'
-import { MAX_LISTED, useDocuments } from './useDocuments.ts'
+import { useDocuments } from './useDocuments.ts'
 
 function Documents() {
-  const { data: documents, error, isFetching, refetch } = useDocuments()
+  const { documents, query } = useDocuments()
+  const { error, isFetching, isFetchingNextPage, isFetchNextPageError } = query
 
   if (!documents) {
     if (!error) {
@@ -25,7 +26,7 @@ function Documents() {
           variant="outline"
           size="medium"
           aria-disabled={isFetching}
-          onClick={() => void refetch()}
+          onClick={() => void query.refetch()}
         >
           Try again
         </Button>
@@ -35,7 +36,9 @@ function Documents() {
 
   return (
     <div className="flex flex-col gap-3">
-      {error && <Alert kind="error">This list may be out of date. {error.message}</Alert>}
+      {error && !isFetchNextPageError && (
+        <Alert kind="error">This list may be out of date. {error.message}</Alert>
+      )}
       {documents.length > 0 ? (
         <DocumentList documents={documents} />
       ) : (
@@ -46,8 +49,19 @@ function Documents() {
           </p>
         </div>
       )}
-      {documents.length >= MAX_LISTED && (
-        <p className="text-muted-foreground text-sm">Only your newest {MAX_LISTED} are shown.</p>
+      {isFetchNextPageError && <Alert kind="error">More documents could not be loaded.</Alert>}
+      {query.hasNextPage && (
+        <Button
+          variant="outline"
+          size="medium"
+          aria-disabled={isFetchingNextPage}
+          onClick={() => {
+            if (!isFetchingNextPage) void query.fetchNextPage()
+          }}
+          className="self-center"
+        >
+          {isFetchingNextPage ? 'Loading…' : 'Load more'}
+        </Button>
       )}
     </div>
   )

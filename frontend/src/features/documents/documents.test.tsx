@@ -23,17 +23,46 @@ function aFile(name: string, content = '%PDF-1.7'): File {
   return new File([content], name)
 }
 
+const FIRST_PAGE = '/documents?limit=20'
+const isUpload = ({ method, path }: FakeRequest) => method === 'POST' && path === '/documents'
+/** A list that fits on one page. */
+const onePage = (items: UserDocument[]) => ({ items, next_cursor: null, total: items.length })
+
 /** Answers uploads with `onUpload`, and the list with what `documents` holds at that moment. */
 function backendWith(
   documents: UserDocument[],
   onUpload?: (request: FakeRequest) => Response | Promise<Response>,
 ) {
   return fakeApi((sent) => {
-    if (sent.path !== '/documents') return workingBackend(sent)
-    if (sent.method === 'POST' && onUpload) return onUpload(sent)
-    return json(200, { items: documents })
+    if (isUpload(sent) && onUpload) return onUpload(sent)
+    if (sent.path === FIRST_PAGE) return json(200, onePage(documents))
+    return workingBackend(sent)
   })
 }
+
+/** Answers the list in pages of two. The cursor is the number of documents before the page. */
+function inPages(documents: UserDocument[], sent: FakeRequest, isBroken = () => false): Response {
+  if (!sent.path.startsWith('/documents?')) return workingBackend(sent)
+  const start = Number(new URLSearchParams(sent.path.split('?')[1]).get('cursor') ?? 0)
+  if (start > 0 && isBroken()) return apiError(400, 'odd', 'Odd') // a 500 would be tried again
+  const end = start + 2
+  return json(200, {
+    items: documents.slice(start, end),
+    next_cursor: end < documents.length ? String(end) : null,
+    total: documents.length,
+  })
+}
+
+function backendWithPages(documents: UserDocument[], isBroken = () => false) {
+  return fakeApi((sent) => inPages(documents, sent, isBroken))
+}
+
+/** In the list of the page. The sidebar shows the newest documents as well. */
+const inMainList = async (text: string) => within(await mainList()).findByText(text)
+const namesIn = async () =>
+  within(await mainList())
+    .getAllByRole('listitem')
+    .map((row) => row.querySelector('p')?.textContent)
 
 const nameOf = (sent: FakeRequest) => ((sent.body as FormData).get('file') as File).name
 const mainList = () => screen.findByRole('list', { name: 'Your documents' })
@@ -73,7 +102,7 @@ describe('the list of documents', () => {
   it('offers another try if the list cannot be loaded', async () => {
     let isBroken = true
     fakeApi((sent) =>
-      isBroken && sent.path === '/documents' ? apiError(400, 'odd', 'Odd') : workingBackend(sent),
+      isBroken && sent.path === FIRST_PAGE ? apiError(400, 'odd', 'Odd') : workingBackend(sent),
     )
     const user = openApp('/documents')
     expect(await screen.findByRole('alert')).toHaveTextContent('Odd')
@@ -95,12 +124,85 @@ describe('the list of documents', () => {
   })
 })
 
+describe('more documents than one page', () => {
+  const five = ['e', 'd', 'c', 'b', 'a'].map((name) => aDocument({ filename: `${name}.pdf` }))
+
+  it('loads the next page on request, until there is none', async () => {
+    const requests = backendWithPages(five)
+    const user = openApp('/documents')
+    expect(await namesIn()).toEqual(['e.pdf', 'd.pdf'])
+    // The number of all documents, not of those that are loaded.
+    expect(screen.getByRole('button', { name: 'My Documents (5)' })).toBeVisible()
+
+    await user.click(screen.getByRole('button', { name: 'Load more' }))
+    expect(await inMainList('b.pdf')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Load more' }))
+    expect(await inMainList('a.pdf')).toBeVisible()
+
+    expect(await namesIn()).toEqual(['e.pdf', 'd.pdf', 'c.pdf', 'b.pdf', 'a.pdf'])
+    expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument()
+    expect(
+      requests.map(({ path }) => path).filter((path) => path.startsWith('/documents')),
+    ).toEqual([
+      '/documents?limit=20',
+      '/documents?limit=20&cursor=2',
+      '/documents?limit=20&cursor=4',
+    ])
+  })
+
+  it('offers no button if everything fits on one page', async () => {
+    backendWith(five)
+    openApp('/documents')
+    expect(await namesIn()).toHaveLength(5)
+    expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument()
+  })
+
+  it('keeps the list and the button if the next page cannot be loaded', async () => {
+    let isBroken = true
+    backendWithPages(five, () => isBroken)
+    const user = openApp('/documents')
+    await mainList()
+
+    await user.click(screen.getByRole('button', { name: 'Load more' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'More documents could not be loaded.',
+    )
+    expect(await namesIn()).toEqual(['e.pdf', 'd.pdf'])
+
+    isBroken = false
+    await user.click(screen.getByRole('button', { name: 'Load more' }))
+    expect(await inMainList('c.pdf')).toBeVisible()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('shows a new upload once, at the top, and counts it', async () => {
+    const documents = [...five]
+    const requests = fakeApi((sent) => {
+      if (!isUpload(sent)) return inPages(documents, sent)
+      const document = aDocument({ filename: nameOf(sent) })
+      documents.unshift(document)
+      return json(201, document)
+    })
+    const user = openApp('/documents')
+    await user.click(await screen.findByRole('button', { name: 'Load more' }))
+    expect(await inMainList('b.pdf')).toBeVisible()
+
+    await user.upload(picker(), [aFile('new.pdf')])
+    expect(await screen.findByText('new.pdf was uploaded.')).toBeInTheDocument()
+
+    expect(await screen.findByRole('button', { name: 'My Documents (6)' })).toBeVisible()
+    // Both loaded pages were asked for again. Each document is still there exactly once.
+    expect(await namesIn()).toEqual(['new.pdf', 'e.pdf', 'd.pdf', 'c.pdf'])
+    expect(requests.filter(isUpload)).toHaveLength(1)
+  })
+})
+
 describe('live status', () => {
   beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }))
   afterEach(() => vi.useRealTimers())
   const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
   const countLists = (requests: FakeRequest[]) =>
-    requests.filter(({ path, method }) => path === '/documents' && method === 'GET').length
+    requests.filter(({ path }) => path.startsWith('/documents?')).length
 
   it.each(['pdf', 'image', 'video'] as const)(
     'asks for news until the %s is ready',
@@ -119,6 +221,68 @@ describe('live status', () => {
       expect(countLists(requests)).toBe(before)
     },
   )
+
+  it.each([
+    [503, 'rate_limit_unavailable'],
+    [429, 'rate_limited'],
+  ])(
+    'asks less often after a refusal (%i), and at the old pace when it works again',
+    async (...refusal) => {
+      let isRefusing = false
+      const processing = [aDocument({ status: 'processing' })]
+      const requests = fakeApi((sent) => {
+        if (sent.path !== FIRST_PAGE) return workingBackend(sent)
+        return isRefusing ? apiError(...refusal) : json(200, onePage(processing))
+      })
+      openApp('/documents')
+      expect(await mainList()).toHaveTextContent('Processing…')
+
+      isRefusing = true
+      await wait(2_100) // the next question is refused
+      const refused = countLists(requests)
+      await wait(12_000) // six questions at the usual pace
+      expect(countLists(requests)).toBe(refused)
+      expect(await mainList()).toHaveTextContent('Processing…') // the list stays on the screen
+
+      isRefusing = false
+      await wait(3_500) // 15 seconds after the refusal
+      expect(countLists(requests)).toBe(refused + 1)
+      await wait(2_100)
+      expect(countLists(requests)).toBe(refused + 2)
+    },
+  )
+})
+
+describe('live status on more than one page', () => {
+  beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }))
+  afterEach(() => vi.useRealTimers())
+  const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
+  const countLists = (requests: FakeRequest[]) =>
+    requests.filter(({ path }) => path.startsWith('/documents?')).length
+
+  it('follows a document on a later page, with as many requests per minute as for one page', async () => {
+    const documents = ['d', 'c', 'b', 'a'].map((name) => aDocument({ filename: `${name}.pdf` }))
+    documents[3] = aDocument({ filename: 'a.pdf', status: 'processing' })
+    const requests = backendWithPages(documents)
+    const user = openApp('/documents')
+    await mainList()
+    expect(countLists(requests)).toBe(1) // nothing on the first page is in progress
+
+    await user.click(screen.getByRole('button', { name: 'Load more' }))
+    expect(await mainList()).toHaveTextContent('Processing…')
+    const loaded = countLists(requests)
+
+    await wait(2_100) // with one page, this would be the time for news
+    expect(countLists(requests)).toBe(loaded)
+    documents[3] = aDocument({ filename: 'a.pdf' })
+    await wait(2_000) // two pages: every four seconds, one request for each
+    expect(countLists(requests)).toBe(loaded + 2)
+    expect(await mainList()).toHaveTextContent('Ready')
+    expect(await mainList()).not.toHaveTextContent('Processing…')
+
+    await wait(20_000) // nothing is in progress any more
+    expect(countLists(requests)).toBe(loaded + 2)
+  })
 })
 
 describe('upload', () => {
@@ -187,6 +351,22 @@ describe('upload', () => {
     )
     expect(await uploadList()).toHaveTextContent('This is not a real PDF, PNG, JPG or MP4 file.')
     expect(within(await mainList()).getAllByRole('listitem')).toHaveLength(1)
+  })
+
+  it('says why if the user has as many documents as one user may have', async () => {
+    const requests = backendWith([aDocument()], () =>
+      apiError(409, 'document_limit_reached', 'You have reached the limit of 50 documents.'),
+    )
+    const user = openApp('/documents')
+    await mainList()
+
+    await user.upload(picker(), [aFile('one-too-many.pdf')])
+
+    expect(await uploadList()).toHaveTextContent(
+      'one-too-many.pdfYou have reached the limit of 50 documents.',
+    )
+    expect(within(await mainList()).getAllByRole('listitem')).toHaveLength(1)
+    expect(requests.filter(isUpload)).toHaveLength(1) // it is not tried again by itself
   })
 
   it('takes files that are dropped anywhere, but no other things', async () => {

@@ -1,13 +1,15 @@
 """Uploading documents and following their status: /api/v1/documents/..."""
 
 from http import HTTPStatus
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 
 from app.api.dependencies import CurrentUser, DocumentServiceDep, UploadingUser
+from app.api.rate_limits import GENERAL, UPLOAD
 from app.api.uploads import UPLOAD_BODY, receive_file
-from app.api.v1.auth import errors
+from app.api.v1.auth import RATE_LIMITED, errors
 from app.models import Document
 from app.schemas.document import DocumentListResponse, DocumentResponse
 
@@ -19,12 +21,13 @@ _PRIVATE_FILE = {
     "X-Content-Type-Options": "nosniff",
 }
 
-router = APIRouter(prefix="/documents", tags=["documents"])
+router = APIRouter(prefix="/documents", tags=["documents"], responses=RATE_LIMITED)
 
 
 @router.post(
     "",
     status_code=HTTPStatus.CREATED,
+    dependencies=[Depends(UPLOAD)],  # before the file is received
     response_model=DocumentResponse,
     openapi_extra=UPLOAD_BODY,
     responses={
@@ -32,6 +35,7 @@ router = APIRouter(prefix="/documents", tags=["documents"])
         **errors(
             HTTPStatus.UNAUTHORIZED,
             HTTPStatus.REQUEST_TIMEOUT,
+            HTTPStatus.CONFLICT,
             HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
             HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
             HTTPStatus.UNPROCESSABLE_ENTITY,
@@ -42,7 +46,11 @@ router = APIRouter(prefix="/documents", tags=["documents"])
 async def upload_document(
     user: UploadingUser, request: Request, response: Response, service: DocumentServiceDep
 ) -> Document:
-    """Upload a PDF, PNG, JPG or MP4 in the form field "file"."""
+    """Upload a PDF, PNG, JPG or MP4 in the form field "file".
+
+    You get a 409 with the code `document_limit_reached` if you have as many documents as
+    one user may have. A file that you have uploaded before is still answered with 200.
+    """
     async with receive_file(request) as file:
         document, is_new = await service.upload(user.id, file.filename or "", file.file)
     if not is_new:
@@ -50,17 +58,28 @@ async def upload_document(
     return document
 
 
-@router.get("", responses=errors(HTTPStatus.UNAUTHORIZED))
-async def list_documents(user: CurrentUser, service: DocumentServiceDep) -> DocumentListResponse:
-    """Return your documents, newest first, at most 100."""
-    documents = await service.list_newest(user.id)
-    return DocumentListResponse(
-        items=[DocumentResponse.model_validate(document) for document in documents]
-    )
+@router.get(
+    "",
+    dependencies=[Depends(GENERAL)],
+    responses=errors(HTTPStatus.UNAUTHORIZED, HTTPStatus.UNPROCESSABLE_ENTITY),
+)
+async def list_documents(
+    user: CurrentUser,
+    service: DocumentServiceDep,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    cursor: Annotated[str | None, Query(max_length=200)] = None,
+) -> DocumentListResponse:
+    """Return your documents, newest first, one page at a time.
+
+    Send `next_cursor` as `cursor` to get the next page. It is null on the last one.
+    `total` counts all your documents.
+    """
+    return await service.list_newest(user.id, limit, cursor)
 
 
 @router.get(
     "/{document_id}",
+    dependencies=[Depends(GENERAL)],
     response_model=DocumentResponse,
     responses=errors(
         HTTPStatus.UNAUTHORIZED, HTTPStatus.NOT_FOUND, HTTPStatus.UNPROCESSABLE_ENTITY
@@ -74,6 +93,7 @@ async def get_document(
 
 @router.get(
     "/{document_id}/thumbnail",
+    dependencies=[Depends(GENERAL)],
     response_class=Response,
     responses={
         200: {"content": {"image/jpeg": {}}, "description": "A small copy of your image"},
@@ -93,6 +113,7 @@ async def get_thumbnail(
 
 @router.get(
     "/{document_id}/video",
+    dependencies=[Depends(GENERAL)],
     response_class=Response,
     responses={
         200: {"content": {"video/mp4": {}}, "description": "Your video"},

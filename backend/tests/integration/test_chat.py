@@ -5,7 +5,7 @@ Most tests also replace the search, to choose the passages themselves.
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
 from decimal import Decimal
 from uuid import UUID, uuid4
@@ -13,7 +13,7 @@ from uuid import UUID, uuid4
 import httpx2
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.contextvars import bound_contextvars, get_contextvars
 
@@ -55,7 +55,9 @@ class FakeRetrieval(RetrievalService):
         self.passages = passages
         self.searches = 0
 
-    async def search(self, owner_id: UUID, question: str) -> list[Passage]:
+    async def search(
+        self, owner_id: UUID, question: str, *, indexes: Sequence[UUID] | None = None
+    ) -> list[Passage]:
         self.searches += 1
         return self.passages
 
@@ -574,3 +576,46 @@ async def test_answer_that_lost_its_end_says_so_and_stays_cut(setup: Setup, user
         (MessageRole.ASSISTANT, False),
     ]
     assert "Dogs" not in saved[1].content
+
+
+class VanishingChat(FakeRetrieval):
+    """While the search runs, the chat is deleted, as another request of the user could do."""
+
+    def __init__(self, sessions: Sessions) -> None:
+        super().__init__(PASSAGES)
+        self._sessions = sessions
+        self.chat_id: UUID | None = None
+
+    async def search(
+        self, owner_id: UUID, question: str, *, indexes: Sequence[UUID] | None = None
+    ) -> list[Passage]:
+        found = await super().search(owner_id, question)
+        if self.chat_id is not None:
+            async with self._sessions() as session:
+                await session.execute(delete(ChatSession).where(ChatSession.id == self.chat_id))
+                await session.commit()
+        return found
+
+
+async def test_chat_that_disappears_while_its_answer_is_written_gets_no_orphan_messages(
+    setup: Setup, user: UUID
+) -> None:
+    """The chat is checked before the model is paid, and again, locked, when the answer is
+    saved. Only the second check can see this."""
+    setup.retrieval = VanishingChat(setup.sessions)
+    openai = FakeOpenAI(
+        StreamedAnswer("Cats [1].").response(), StreamedAnswer("Cats [1].").response()
+    )
+    service = setup.service(openai)
+    _, done = await ask(service, user)
+    setup.retrieval.chat_id = done.session_id
+
+    with pytest.raises(ChatNotFoundError):
+        await ask(service, user, session_id=done.session_id)
+
+    assert await setup.chats() == []  # and no new chat was made in its place
+    assert await setup.messages() == []
+    # The second answer was written and paid. Its cost is recorded, although it has no home.
+    assert len(openai.requests) == 2
+    assert [row.operation for row in await setup.usage()] == ["chat", "chat"]
+    assert all(not row.is_estimate for row in await setup.usage())

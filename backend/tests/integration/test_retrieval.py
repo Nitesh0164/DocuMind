@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from pydantic import HttpUrl
+from redis.asyncio import Redis
 from sqlalchemy import delete, select, update
 
 from app.ingestion.limits import PdfLimits
@@ -21,6 +22,7 @@ from app.llm.tracing import LLMTracer
 from app.models import Chunk, Document, DocumentStatus, UsageLog
 from app.schemas.chat import ChatDone, ChatText
 from app.services import ingestion as ingestion_module
+from app.services.answer_cache import AnswerCache
 from app.services.chat import ChatService
 from app.services.cost_guard import CostGuard, DailyLimitError
 from app.services.embeddings import EmbeddingService
@@ -29,7 +31,7 @@ from app.services.retrieval import RetrievalService, SearchUnavailableError
 from app.storage.local import LocalStorage
 from app.vectorstore.chroma import ChunkText, Index
 from tests.conftest import ReadLogs
-from tests.integration.conftest import Sessions
+from tests.integration.conftest import REDIS_URL, Sessions
 from tests.integration.ingestion_world import World
 from tests.llm_fakes import FakeEmbeddings, FakeOpenAI, StreamedAnswer, fake_vector
 
@@ -303,3 +305,134 @@ async def test_question_competes_with_a_document(world: World, owner: UUID) -> N
     await upload
     assert await world.spent(owner) == spent + Decimal("0.00001")
     assert len(await service(world).search(owner, QUESTION)) == 2
+
+
+# --- What the answer cache reads of the documents ---
+
+
+async def test_ready_indexes_change_with_every_change_that_matters_and_with_no_other(
+    world: World, owner: UUID
+) -> None:
+    retrieval = service(world)
+    stranger = await world.add_user("b@example.com")
+    assert await retrieval.ready_indexes(owner) == []
+
+    first = await add_ready(world, owner, "Cats sleep.")
+    assert await retrieval.ready_indexes(owner) == [first.claim_id]
+
+    await world.add_document(owner)  # waiting: it cannot be searched yet
+    await add_ready(world, stranger, "Their text")  # of somebody else
+    assert await retrieval.ready_indexes(owner) == [first.claim_id]
+
+    second = await add_ready(world, owner, "Dogs walk.")
+    assert set(await retrieval.ready_indexes(owner)) == {first.claim_id, second.claim_id}
+
+    async with world.sessions() as session:  # it failed, and is waiting for a new attempt
+        await session.execute(
+            update(Document)
+            .where(Document.id == first.id)
+            .values(status=DocumentStatus.QUEUED, attempts=0)
+        )
+        await session.commit()
+    assert await retrieval.ready_indexes(owner) == [second.claim_id]
+
+    world.pdf = chunks("Cats sleep.")
+    await world.run(first)  # indexed again, with the same text
+    again = await world.read(first)
+    assert again.status is DocumentStatus.READY
+    assert again.claim_id not in (None, first.claim_id)  # a new index, so a new cache key
+    assert set(await retrieval.ready_indexes(owner)) == {again.claim_id, second.claim_id}
+
+
+async def test_search_can_be_held_to_the_indexes_that_a_cache_key_names(
+    world: World, owner: UUID
+) -> None:
+    first = await add_ready(world, owner, QUESTION)
+    assert first.claim_id is not None
+    named = await service(world).ready_indexes(owner)
+    second = await add_ready(world, owner, QUESTION + " And dogs?")  # ready a moment later
+
+    held = await service(world).search(owner, QUESTION, indexes=named)
+    free = await service(world).search(owner, QUESTION)
+
+    assert {passage.document_id for passage in held} == {first.id}
+    assert {passage.document_id for passage in free} == {first.id, second.id}
+    # An index that is not valid any more finds nothing, and so does one of somebody else.
+    stranger = await world.add_user("b@example.com")
+    theirs = await add_ready(world, stranger, QUESTION)
+    assert theirs.claim_id is not None
+    assert await service(world).search(owner, QUESTION, indexes=[uuid4()]) == []
+    assert await service(world).search(owner, QUESTION, indexes=[theirs.claim_id]) == []
+    assert await service(world).search(owner, QUESTION, indexes=[]) == []
+
+
+async def test_cached_answer_buys_no_embedding_and_a_new_document_ends_it(
+    world: World, owner: UUID
+) -> None:
+    """Everything real but OpenAI: PostgreSQL, ChromaDB and Redis."""
+    await add_ready(world, owner, "Dogs need walks.", QUESTION)
+    openai = FakeOpenAI(
+        StreamedAnswer("15 hours [1].").response(), StreamedAnswer("Still 15 [1].").response()
+    )
+    llm = LLMService(
+        openai.provider(),
+        LLMTracer(None, capture_content=False),
+        CostGuard(world.sessions, world.limit),
+    )
+    redis = Redis.from_url(REDIS_URL.removesuffix("/0") + "/1")  # not the database of the app
+    prefix = f"test-answer-{uuid4().hex}"
+    cache = AnswerCache(redis, ttl_seconds=60, timeout=2, prefix=prefix)
+    chat = ChatService(world.sessions, service(world), llm, cache=cache)
+    try:
+        first = [event async for event in chat.answer(owner, QUESTION, None)]
+        bought = len(world.openai.requests)
+        second = [event async for event in chat.answer(owner, QUESTION, None)]
+
+        done = second[-1]
+        assert isinstance(done, ChatDone) and isinstance(first[-1], ChatDone)
+        assert (done.cached, done.cost_usd) == (True, Decimal(0))
+        assert second[:-1] == [ChatText(text="15 hours [1].")]
+        assert done.sources == first[-1].sources
+        assert len(world.openai.requests) == bought  # no embedding of the question
+        assert len(openai.requests) == 1  # and no answer of the model
+        async with world.sessions() as session:
+            usage = (await session.scalars(select(UsageLog).order_by(UsageLog.created_at))).all()
+        assert [row.operation for row in usage] == [
+            "embedding",
+            "question_embedding",
+            "chat",
+            "chat_cached",
+        ]
+
+        await add_ready(world, owner, "Birds fly.")  # the documents are not the same any more
+        third = [event async for event in chat.answer(owner, QUESTION, None)]
+
+        fresh = third[-1]
+        assert isinstance(fresh, ChatDone)
+        assert (fresh.cached, len(openai.requests)) == (False, 2)
+        assert fresh.cost_usd is not None and fresh.cost_usd > 0
+    finally:
+        keys = [key async for key in redis.scan_iter(match=f"{prefix}:*")]
+        if keys:
+            await redis.delete(*keys)
+        await redis.aclose()
+
+
+async def test_highest_cost_of_a_search_covers_what_the_search_really_reserves(
+    world: World, owner: UUID
+) -> None:
+    await add_ready(world, owner, QUESTION)
+    retrieval = service(world)
+    highest = retrieval.highest_cost(QUESTION)
+
+    await retrieval.search(owner, QUESTION)
+
+    async with world.sessions() as session:
+        paid = await session.scalar(
+            select(UsageLog.cost_usd).where(UsageLog.operation == "question_embedding")
+        )
+    assert paid is not None
+    assert 0 < paid <= highest
+    # It counts bytes, and a text never has more tokens than bytes. "ä" is two bytes.
+    assert retrieval.highest_cost("ä" * 10) == retrieval.highest_cost("a" * 20)
+    assert retrieval.highest_cost("") == 0

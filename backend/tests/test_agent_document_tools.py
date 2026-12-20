@@ -1,6 +1,7 @@
 """Tests for the tools that read the user's documents. OpenAI is a fake."""
 
 import json
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -81,6 +82,20 @@ async def test_search_returns_numbered_passages_of_this_user() -> None:
         type=first.type,
         page=4,
     )
+
+
+async def test_passage_of_a_video_tells_the_model_where_in_the_video_it_is() -> None:
+    """Without the second, an answer could cite the video but not the moment."""
+    spoken = replace(passage("A cat jumps.", page=None), start_seconds=64.6, end_seconds=94.6)
+    run = make_run()
+
+    outcome = await Toolbox([SearchDocuments(FakeRetrieval(spoken))]).run(
+        search_call(), run, PLENTY_OF_ROOM
+    )
+
+    assert read(outcome) == {
+        "passages": [{"source": 1, "document": "other.pdf", "second": 65, "text": spoken.text}]
+    }
 
 
 async def test_passage_that_is_found_again_keeps_its_number() -> None:

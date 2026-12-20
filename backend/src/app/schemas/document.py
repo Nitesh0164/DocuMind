@@ -25,3 +25,5 @@ class DocumentResponse(BaseModel):
 
 class DocumentListResponse(BaseModel):
     items: list[DocumentResponse]
+    next_cursor: str | None  # for the next, older page. None on the last one
+    total: int  # all your documents, not only those of this page

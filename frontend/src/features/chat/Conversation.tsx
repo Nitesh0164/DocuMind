@@ -22,9 +22,9 @@ import { useSavedChat } from './useChats.ts'
 import { useFollowBottom } from './useFollowBottom.ts'
 
 function Welcome() {
-  const { data: documents } = useDocuments()
+  const { total } = useDocuments()
   const { openFilePicker } = useUploads()
-  const hasNone = documents?.length === 0
+  const hasNone = total === 0
   return (
     <div className="m-auto flex flex-col items-center gap-3 py-8 text-center">
       <h2 className="text-xl font-semibold">

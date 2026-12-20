@@ -45,6 +45,25 @@ describe('login', () => {
     expect(emailField()).toHaveValue('anna@example.com')
   })
 
+  it.each([
+    [429, 'rate_limited', 'Too many requests. Please try again in 42 seconds.'],
+    [503, 'rate_limit_unavailable', 'DocuMind is not available right now. Please try again.'],
+  ])(
+    'shows a refusal of the rate limit (%i) and does not send the login again',
+    async (...answer) => {
+      const sent = fakeApi(() => apiError(...answer))
+      const user = openApp('/login')
+
+      await user.type(emailField(), 'anna@example.com')
+      await user.type(passwordField(), 'correct horse')
+      await user.click(screen.getByRole('button', { name: 'Log in' }))
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(answer[2])
+      expect(sent.filter((request) => request.path === '/auth/login')).toHaveLength(1)
+      expect(screen.getByRole('button', { name: 'Log in' })).toBeEnabled() // for the next try
+    },
+  )
+
   it('finds missing input without asking the server, and moves the focus there', async () => {
     const requests = fakeApi(workingBackend)
     const user = openApp('/login')
@@ -94,7 +113,7 @@ describe('registration', () => {
       '/auth/register',
       '/auth/login',
       '/auth/me',
-      '/documents',
+      '/documents?limit=20',
       '/chat/sessions?limit=20',
       '/chat/models',
       '/chat/agent',
@@ -227,6 +246,47 @@ describe('session', () => {
     openApp('/')
 
     expect(await screen.findByText('Your session has ended. Please log in again.')).toBeVisible()
+  })
+
+  it('keeps the login when a new access token is refused for now, and asks only once', async () => {
+    let isRefusing = true
+    const message = 'DocuMind is not available right now. Please try again in a moment.'
+    const requests = fakeApi((sent) => {
+      if (!isRefusing) return workingBackend(sent)
+      return sent.path === '/auth/refresh'
+        ? apiError(503, 'rate_limit_unavailable', message)
+        : apiError(401, 'not_authenticated') // the access token has expired
+    })
+    startSession(tokensFor('anna'))
+    const user = openApp('/')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(message)
+    // Not sent to the login page, not logged out, and no second try by itself.
+    expect(screen.queryByRole('heading', { name: 'Welcome back' })).not.toBeInTheDocument()
+    expect(sessionStorage).toHaveLength(1)
+    expect(requests.filter((sent) => sent.path === '/auth/refresh')).toHaveLength(1)
+
+    isRefusing = false
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+
+    expect(await loggedIn()).toBeVisible()
+  })
+
+  it('lets the user log out while the server refuses new access tokens', async () => {
+    fakeApi((sent) =>
+      sent.path === '/auth/refresh'
+        ? apiError(503, 'rate_limit_unavailable')
+        : apiError(401, 'not_authenticated'),
+    )
+    startSession(tokensFor('anna'))
+    const user = openApp('/')
+    await screen.findByRole('alert')
+
+    await user.click(screen.getByRole('button', { name: 'Log out' }))
+
+    expect(await screen.findByRole('heading', { name: 'Welcome back' })).toBeVisible()
+    expect(screen.queryByText(/session has ended/)).not.toBeInTheDocument()
+    expect(sessionStorage).toHaveLength(0)
   })
 
   it('offers another try if the server gives no useful answer', async () => {

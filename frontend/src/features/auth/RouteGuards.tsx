@@ -43,6 +43,18 @@ export function ProtectedRoute() {
   return <Navigate to="/login" replace state={state} />
 }
 
+/**
+ * Shows the pages inside only to admins. The others go to the start page.
+ *
+ * This only saves them a page full of errors. What protects the numbers is the server: it
+ * answers every admin request of a normal user with 403.
+ */
+export function AdminRoute() {
+  const auth = useAuth()
+  if (auth.status === 'signed_in' && auth.user.role === 'admin') return <Outlet />
+  return <Navigate to="/" replace />
+}
+
 /** Login and registration: pointless if you are logged in already. */
 export function GuestRoute() {
   const auth = useAuth()

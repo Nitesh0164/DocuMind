@@ -1,4 +1,4 @@
-import { ApiError, request, requestAndRead } from './client.ts'
+import { ApiError, pageQuery, request, requestAndRead } from './client.ts'
 import { readEvents } from './event-stream.ts'
 import type {
   AgentOffer,
@@ -95,12 +95,6 @@ export function getAgentOffer(signal: AbortSignal): Promise<AgentOffer> {
 
 const CHATS_PER_PAGE = 20
 const MESSAGES_PER_PAGE = 20 // ten questions and their answers
-
-function pageQuery(limit: number, cursor: string | null): string {
-  const query = new URLSearchParams({ limit: String(limit) })
-  if (cursor) query.set('cursor', cursor)
-  return query.toString()
-}
 
 /** The last used chats first. `cursor` is the `next_cursor` of the page before. */
 export function listChats(cursor: string | null, signal: AbortSignal): Promise<SavedChatList> {

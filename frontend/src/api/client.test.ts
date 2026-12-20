@@ -58,6 +58,45 @@ describe('request', () => {
     expect(sessionStorage.getItem(STORAGE_KEY)).toBeNull()
   })
 
+  it.each([
+    [503, 'rate_limit_unavailable'],
+    [429, 'rate_limited'],
+    [500, 'internal_error'],
+  ])('keeps the login if the refresh fails only for now (%i)', async (status, code) => {
+    let isRefusing = true
+    const requests = fakeApi(({ path, token }) => {
+      if (path === '/auth/refresh') return isRefusing ? apiError(status, code) : newToken()
+      return token === 'anna-new' ? json(200, { path }) : apiError(401, 'not_authenticated')
+    })
+
+    await expect(request('/a')).rejects.toMatchObject({ status, code })
+
+    // Still logged in, and the refresh was asked for once: no loop.
+    expect(getSessionState().expired).toBe(false)
+    expect(getSessionState().session).not.toBeNull()
+    expect(sessionStorage.getItem(STORAGE_KEY)).toBe('anna-refresh')
+    expect(requests.map((sent) => sent.path)).toEqual(['/a', '/auth/refresh'])
+
+    isRefusing = false
+    await expect(request('/a')).resolves.toEqual({ path: '/a' }) // and it works again later
+  })
+
+  it('can log out while the server refuses every refresh', async () => {
+    const requests = fakeApi(({ path }) =>
+      path === '/auth/refresh'
+        ? apiError(503, 'rate_limit_unavailable')
+        : apiError(401, 'not_authenticated'),
+    )
+    await expect(request('/a')).rejects.toMatchObject({ status: 503 })
+    const sent = requests.length
+
+    logOut()
+
+    expect(getSessionState()).toEqual({ session: null, expired: false })
+    expect(sessionStorage.getItem(STORAGE_KEY)).toBeNull()
+    expect(requests).toHaveLength(sent) // logging out needs no server
+  })
+
   it('stops after one refresh if the new token is refused as well', async () => {
     const requests = fakeApi(({ path }) =>
       path === '/auth/refresh' ? newToken() : apiError(401, 'not_authenticated'),

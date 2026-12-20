@@ -4,11 +4,13 @@ from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal, Self
+from urllib.parse import urlsplit
 
 from pydantic import (
     AnyUrl,
     Field,
     HttpUrl,
+    PlainValidator,
     PositiveInt,
     RedisDsn,
     SecretStr,
@@ -16,7 +18,9 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from app.core.rate_limit import Limit, parse_limit
 
 # backend/src/app/core/config.py -> four folders up from this one is the repo root.
 _REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -40,6 +44,36 @@ OpenAIEmbeddingModel = Literal["text-embedding-3-small"]
 OpenAITranscriptionModel = Literal["gpt-transcribe"]
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def check_origin(origin: str) -> str:
+    """Return the origin as a browser sends it, or raise ValueError.
+
+    An origin is a scheme, a host and maybe a port: "https://app.example.com". The CORS
+    check compares text, so anything else would never match, or match too much.
+    """
+    if "*" in origin:
+        # With "*", every website could call the API from the browser of a visitor.
+        raise ValueError('"*" is not allowed in CORS_ORIGINS: name each origin')
+    try:
+        parts = urlsplit(origin)
+        port = parts.port
+    except ValueError:
+        raise ValueError("An origin in CORS_ORIGINS is not a valid address") from None
+    if parts.scheme not in _DEFAULT_PORTS or not parts.hostname:
+        raise ValueError("An origin in CORS_ORIGINS must start with http:// or https://")
+    if parts.path or parts.query or parts.fragment or parts.username or parts.password:
+        raise ValueError("An origin in CORS_ORIGINS has no path, no login and no slash at the end")
+    if port == _DEFAULT_PORTS[parts.scheme]:
+        raise ValueError("Leave the default port out of an origin: browsers do not send it")
+    return origin.lower()
+
+
+# In the environment: "5/60". In the code: Limit(5, 60).
+# NoDecode: without it, pydantic-settings reads the value of such a type as JSON first.
+RateLimit = Annotated[Limit, NoDecode, PlainValidator(parse_limit)]
 
 
 class Settings(BaseSettings):
@@ -86,6 +120,9 @@ class Settings(BaseSettings):
     max_upload_mb: PositiveInt = 20
     max_video_seconds: PositiveInt = 180
     max_pdf_pages: PositiveInt = 500
+    # How many documents one user may have, whatever their status. Who has more than this
+    # keeps them all, but cannot add new ones.
+    max_documents_per_user: PositiveInt = 50
 
     # The vector database. It has no login, so it must never be reachable from outside.
     chroma_url: HttpUrl = HttpUrl("http://127.0.0.1:8001")
@@ -124,6 +161,36 @@ class Settings(BaseSettings):
 
     log_level: LogLevel = "INFO"
 
+    # Web pages of these origins may call the API from a browser (CORS). Several are
+    # separated by commas. Empty: only pages of the API's own origin, which is enough
+    # while the frontend reaches the API through its own server. "*" is refused.
+    cors_origins: Annotated[tuple[str, ...], NoDecode] = ()
+    # true: tell browsers to use only HTTPS for this host, for one year. Only for a real
+    # deployment with HTTPS. With plain HTTP, as in development, browsers ignore it.
+    hsts_enabled: bool = False
+    # false: no page of the API docs and no openapi.json. For a public deployment.
+    api_docs_enabled: bool = True
+
+    # Answers of the normal chat are remembered in Redis. The same question of the same
+    # user about the same documents then gets the saved answer, without asking a model.
+    answer_cache_enabled: bool = True
+    # How long an answer is remembered. At most one day.
+    answer_cache_ttl_seconds: Annotated[int, Field(ge=1, le=86_400)] = 3600
+    # How long the cache waits for Redis before it gives up and the model is asked.
+    answer_cache_timeout_seconds: Annotated[float, Field(gt=0, le=5)] = 0.5
+
+    # How often one client may call the API. Written as "times/seconds": "5/60" is 5 times
+    # in 60 seconds. false switches all of these limits off, which is only for tests.
+    rate_limit_enabled: bool = True
+    rate_limit_login_ip: RateLimit = Limit(5, 60)  # logins from one address
+    rate_limit_login_account: RateLimit = Limit(10, 900)  # logins to one account
+    rate_limit_register: RateLimit = Limit(3, 3600)  # new accounts from one address
+    rate_limit_chat: RateLimit = Limit(20, 60)  # questions of one user
+    rate_limit_upload: RateLimit = Limit(10, 3600)  # uploads of one user
+    rate_limit_general: RateLimit = Limit(120, 60)  # everything else of one user
+    # How long a request waits for the counter in Redis, in seconds.
+    rate_limit_timeout_seconds: Annotated[float, Field(gt=0, le=5)] = 0.5
+
     @property
     def max_upload_bytes(self) -> int:
         return self.max_upload_mb * 1024 * 1024
@@ -133,6 +200,15 @@ class Settings(BaseSettings):
     def start_at_repository_root(cls, value: Path) -> Path:
         """Otherwise the folder would depend on where the app was started."""
         return _REPO_ROOT / value  # an absolute path stays as it is
+
+    @field_validator("cors_origins", mode="before")
+    @classmethod
+    def read_origins(cls, value: object) -> tuple[str, ...]:
+        """Read "https://a.example,https://b.example". Each must be exactly an origin."""
+        parts = value.split(",") if isinstance(value, str) else value
+        if not isinstance(parts, list | tuple):
+            raise ValueError("CORS_ORIGINS is a list of origins, separated by commas")
+        return tuple(check_origin(str(part).strip()) for part in parts if str(part).strip())
 
     @field_validator("jwt_secret")
     @classmethod

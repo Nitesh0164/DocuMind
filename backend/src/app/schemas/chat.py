@@ -139,6 +139,9 @@ class ChatDone(BaseModel):
     model: str | None = None
     # true: the end of the answer named no source and was removed. It may be incomplete
     text_removed: bool = False
+    # true: you asked the same question about the same documents within the last hour, and
+    # this is that answer again. No model was asked, so it cost nothing.
+    cached: bool = False
 
 
 class AgentDone(BaseModel):

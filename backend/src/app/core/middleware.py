@@ -140,3 +140,69 @@ class BodySizeLimitMiddleware:
                 raise
         if exceeded and not answer_started:
             await too_large(scope, receive, send)
+
+
+# For every answer of the API. It sends data, never a page, so a browser that is tricked
+# into showing an answer as a page may load nothing, run nothing and be framed by nobody.
+_API_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+# Only for the page of the API docs. It is Swagger UI: its script and its style come from
+# a CDN, it starts with a script in the page itself, and it calls the API from the browser.
+_DOCS_CSP = (
+    "default-src 'none'; "
+    "script-src https://cdn.jsdelivr.net 'unsafe-inline'; "
+    "style-src https://cdn.jsdelivr.net 'unsafe-inline'; "
+    "img-src 'self' data: https://fastapi.tiangolo.com; "
+    "font-src data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+)
+_SECURITY_HEADERS = {
+    # The browser must take the type that we say, and never guess one from the bytes.
+    "X-Content-Type-Options": "nosniff",
+    # For old browsers. New ones read frame-ancestors above.
+    "X-Frame-Options": "DENY",
+    # A link in an answer must not tell another site where the user came from.
+    "Referrer-Policy": "no-referrer",
+    # Another site may not load an answer as its own picture, script or video.
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+}
+# One year. Only sent if HSTS_ENABLED is on: a browser that has seen it refuses plain HTTP
+# for this host from then on, which would lock a developer out of http://localhost.
+_HSTS = "max-age=31536000; includeSubDomains"
+
+
+class SecurityHeadersMiddleware:
+    """Add the security headers to every answer, also to errors and to streams.
+
+    It is the outermost middleware, so it also sees the answers that the other ones write
+    themselves: a 500 after a crash, a 413, and the answer to a CORS preflight.
+    """
+
+    def __init__(self, app: ASGIApp, *, hsts: bool, docs_path: str | None) -> None:
+        """`docs_path` is the page of the API docs, or None if there is none."""
+        self.app = app
+        self._hsts = hsts
+        self._docs_path = docs_path
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        is_docs = self._docs_path is not None and scope["path"] == self._docs_path
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for name, value in _SECURITY_HEADERS.items():
+                    headers[name] = value
+                headers["Content-Security-Policy"] = _DOCS_CSP if is_docs else _API_CSP
+                if self._hsts:
+                    headers["Strict-Transport-Security"] = _HSTS
+                # Answers hold private data. A route that knows better has said so itself.
+                if "Cache-Control" not in headers:
+                    headers["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)

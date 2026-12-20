@@ -168,6 +168,7 @@ async def test_events_arrive(client: AsyncClient, service: FakeService) -> None:
                 "cost_is_estimate": True,
                 "model": "gpt-6-luna",
                 "text_removed": False,
+                "cached": False,
             },
         ),
     ]

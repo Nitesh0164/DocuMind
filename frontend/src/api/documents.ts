@@ -1,13 +1,15 @@
-import { request, requestAndRead, requestAnswer } from './client.ts'
-import type { UserDocument } from './types.ts'
+import { pageQuery, request, requestAndRead, requestAnswer } from './client.ts'
+import type { DocumentPage, UserDocument } from './types.ts'
 
 // The server allows 5 minutes. A little more here, so that its own answer still arrives.
 const UPLOAD_TIMEOUT_MS = 330_000
 const VIDEO_TIMEOUT_MS = 120_000 // for up to 20 MB
 
-/** The newest first, at most 100. */
-export async function listDocuments(signal: AbortSignal): Promise<UserDocument[]> {
-  return (await request<{ items: UserDocument[] }>('/documents', { signal })).items
+const DOCUMENTS_PER_PAGE = 20
+
+/** The newest first. `cursor` is the `next_cursor` of the page before. */
+export function listDocuments(cursor: string | null, signal: AbortSignal): Promise<DocumentPage> {
+  return request(`/documents?${pageQuery(DOCUMENTS_PER_PAGE, cursor)}`, { signal })
 }
 
 /** The small preview of an image. */

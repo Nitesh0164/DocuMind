@@ -8,13 +8,19 @@
 
 No database connection is held while we wait for OpenAI or the user.
 
+Before step 2, the answer cache is asked: has this user asked the same question about the
+same documents within the last hour? Then steps 2 and 3 are skipped, and the saved answer
+is given again. Only the default model's answers are cached: see _cache_slot().
+
 If the user asks for the agent, steps 2 and 3 are done by AgentService instead: see
 answer_with_agent(). Everything else is the same, and answer() does not know the agent.
 """
 
 import json
+import time
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
+from dataclasses import dataclass
 from decimal import Decimal
 from http import HTTPStatus
 from uuid import UUID, uuid4
@@ -24,9 +30,10 @@ from structlog.contextvars import bound_contextvars
 
 from app.core.exceptions import AppError
 from app.core.logging import get_logger
-from app.llm.base import ChatMessage
+from app.llm.base import DEFAULT_MAX_OUTPUT_TOKENS, ChatMessage
 from app.llm.prompts import ANSWER, get_prompt
-from app.models import ChatSession, Message, MessageRole, UserRole
+from app.models import ChatSession, Message, MessageRole, UsageLog, UserRole
+from app.models.usage import CACHE_HIT_OPERATION, CACHE_PROVIDER
 from app.repositories.chat import ChatRepository
 from app.repositories.usage import UsageRepository
 from app.schemas.chat import (
@@ -44,8 +51,9 @@ from app.schemas.chat import (
 )
 from app.services.agent.run import Source
 from app.services.agent.service import AgentAnswer, AgentService, AgentStep
+from app.services.answer_cache import AnswerCache
 from app.services.citations import CitationFilter
-from app.services.llm import LLMService
+from app.services.llm import LLMService, StreamOutcome, milliseconds_since
 from app.services.retrieval import Passage, RetrievalService
 
 logger = get_logger(__name__)
@@ -111,6 +119,23 @@ class WebSearchNotAvailableError(AppError):
 
     def __init__(self) -> None:
         super().__init__("Web search is not available. Ask without it.")
+
+
+@dataclass(frozen=True)
+class CacheSlot:
+    """Where an answer belongs in the cache, and the documents that its key names."""
+
+    key: str
+    indexes: list[UUID]  # the valid index of each ready document, when the key was made
+
+
+@dataclass(frozen=True)
+class CachedAnswer:
+    """A saved answer of the same user that fits the question."""
+
+    content: str
+    sources: list[ChatSource]
+    model: str
 
 
 def to_step(step: AgentStep) -> ChatStep:
@@ -219,8 +244,10 @@ class ChatService:
         local_is_experimental: bool = False,
         agent: AgentService | None = None,
         web_search: bool = False,
+        cache: AnswerCache | None = None,
     ) -> None:
         self._session_factory = session_factory
+        self._cache = cache  # None if ANSWER_CACHE_ENABLED is off
         self._retrieval = retrieval
         self._llm = llm  # the default
         self._local = local  # None if the local model is switched off
@@ -295,16 +322,39 @@ class ChatService:
 
         # Marks the usage rows of this answer. Never from the client, so it is unique.
         execution_id = uuid4().hex
+        started_at = time.perf_counter()
+        slot = await self._cache_slot(user_id, question, llm)
+        cache_key = None if slot is None else slot.key
+        if cache_key is not None:
+            cached = await self._find_cached(user_id, cache_key, llm)
+            if cached is not None:
+                # No search and no model: neither an embedding nor an answer is paid for.
+                # Saved before the text is sent, so the user never sees an unsaved answer.
+                done = await self._answer_again(
+                    user_id, session_id, question, cached, execution_id, started_at
+                )
+                yield ChatText(text=cached.content)
+                yield done
+                return
+
         with bound_contextvars(execution_id=execution_id):
-            passages = limit_size(await self._retrieval.search(user_id, question))
+            if slot is None:
+                found = await self._retrieval.search(user_id, question)
+            else:
+                # Exactly the documents that the key names, and not what is ready a moment
+                # later. So an answer can never be stored under the name of other documents.
+                found = await self._retrieval.search(user_id, question, indexes=slot.indexes)
+            passages = limit_size(found)
         citations = CitationFilter(len(passages))
         pieces: list[str] = []
+        outcome = StreamOutcome()
         if passages:
             stream = llm.stream(
                 build_messages(question, passages),
                 operation=OPERATION,
                 user_id=user_id,
                 prompt=get_prompt(ANSWER),
+                outcome=outcome,
             )
             async with aclosing(mark_costs(stream, execution_id)) as marked:
                 async for piece in marked:
@@ -353,9 +403,147 @@ class ChatService:
             execution_id=execution_id,
             cost_usd=None if cost is None else f"{cost:f}",
         )
+        # Only a whole answer with sources is worth giving again. Never a refusal, never an
+        # answer that the model did not finish, and never one that lost text at its end.
+        if cache_key is not None and not refused and outcome.is_complete and not citations.dropped:
+            await self._remember(user_id, question, llm, cache_key, done.message_id)
         if refused:
             yield ChatText(text=REFUSAL)
         yield done
+
+    async def _cache_slot(self, user_id: UUID, question: str, llm: LLMService) -> CacheSlot | None:
+        """The place of this question in the answer cache, or None if it must not be used.
+
+        Only the default model is cached. The local model costs nothing, and its answers
+        are an experiment that must be seen fresh. The agent never comes here: it has its
+        own method, and its answers depend on tools and on the web.
+        Never raises: the cache may save work, but it may not break an answer.
+        """
+        if self._cache is None or llm is not self._llm:
+            return None
+        try:
+            indexes = await self._retrieval.ready_indexes(user_id)
+            if not indexes:
+                return None  # nothing to search: the answer will be a refusal
+            settings: dict[str, str | int] = {
+                **self._retrieval.describe(),
+                "chat_model": llm.model,
+                "prompt": get_prompt(ANSWER).label,
+                "max_passages_bytes": MAX_PASSAGES_BYTES,
+                "max_output_tokens": DEFAULT_MAX_OUTPUT_TOKENS,
+            }
+            key = self._cache.key(user_id, question, indexes=indexes, settings=settings)
+            return CacheSlot(key, indexes)
+        except Exception:
+            logger.exception("answer_cache_skipped", step="key")
+            return None
+
+    async def _find_cached(self, user_id: UUID, key: str, llm: LLMService) -> CachedAnswer | None:
+        """The saved answer that the cache points to, if it may be given again. Never raises.
+
+        Redis only names an answer. PostgreSQL decides: the answer must be in a conversation
+        of this user, and it must be a whole answer with sources of this model.
+        """
+        if self._cache is None:
+            return None
+        try:
+            message_id = await self._cache.get(key)
+            if message_id is None:
+                return None
+            async with self._session_factory() as session:
+                saved = await ChatRepository(session).get_answer(user_id, message_id)
+            if (
+                saved is None
+                or saved.model != llm.model
+                or saved.steps is not None  # written by the agent
+                or saved.text_removed
+                or not saved.sources
+            ):
+                logger.warning("answer_cache_entry_refused", found=saved is not None)
+                return None
+            sources = [ChatSource.model_validate(source) for source in saved.sources]
+            return CachedAnswer(content=saved.content, sources=sources, model=llm.model)
+        except Exception:
+            logger.exception("answer_cache_skipped", step="read")
+            return None
+
+    async def _answer_again(
+        self,
+        user_id: UUID,
+        session_id: UUID | None,
+        question: str,
+        cached: CachedAnswer,
+        execution_id: str,
+        started_at: float,
+    ) -> ChatDone:
+        """Save the question with the cached answer as a new message, and record its cost: 0."""
+        done = await self._save(
+            user_id,
+            session_id,
+            question,
+            Message(
+                role=MessageRole.ASSISTANT,
+                content=cached.content,
+                sources=[source.model_dump(mode="json") for source in cached.sources],
+                model=cached.model,
+            ),
+            cached.sources,
+        )
+        await self._record_cache_hit(user_id, cached.model, execution_id, started_at)
+        logger.info(
+            "question_answered",
+            cached=True,
+            refused=False,
+            sources=len(cached.sources),
+            model=cached.model,
+            execution_id=execution_id,
+            cost_usd="0",
+        )
+        return done.model_copy(
+            update={"cost_usd": Decimal(0), "cost_is_estimate": False, "cached": True}
+        )
+
+    async def _record_cache_hit(
+        self, user_id: UUID, model: str, execution_id: str, started_at: float
+    ) -> None:
+        """Write a usage row with the cost 0, so cost reports can count what the cache saved.
+
+        Never raises. The answer is saved already, and a missing row changes no budget.
+        """
+        try:
+            async with self._session_factory() as session:
+                await UsageRepository(session).add(
+                    UsageLog(
+                        user_id=user_id,
+                        operation=CACHE_HIT_OPERATION,
+                        provider=CACHE_PROVIDER,
+                        model=model,  # the model that was not asked
+                        input_tokens=0,
+                        output_tokens=0,
+                        cost_usd=Decimal(0),
+                        latency_ms=milliseconds_since(started_at),
+                        request_id=execution_id,
+                    )
+                )
+                await session.commit()
+        except Exception:
+            logger.exception("cache_hit_not_recorded", execution_id=execution_id)
+
+    async def _remember(
+        self, user_id: UUID, question: str, llm: LLMService, key: str, message_id: UUID
+    ) -> None:
+        """Put the answer into the cache, unless the documents changed while it was written.
+
+        The search has read only the indexes that the key names. But PostgreSQL confirms
+        each passage, and drops those of a document that stopped being ready in the
+        meantime. Then the answer was made from fewer documents than the key names. So the
+        key is made again now, and both must be equal.
+        """
+        now = await self._cache_slot(user_id, question, llm)
+        if self._cache is None or now is None or now.key != key:
+            logger.info("answer_not_cached", reason="documents_changed")
+            return
+        await self._cache.put(key, message_id)
 
     async def answer_with_agent(
         self,

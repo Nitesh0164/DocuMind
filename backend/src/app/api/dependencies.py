@@ -13,6 +13,7 @@ from app.core.security import TokenType
 from app.models import User, UserRole
 from app.repositories.health import HealthRepository
 from app.repositories.user import UserRepository
+from app.services.admin import AdminService
 from app.services.auth import AuthService
 from app.services.chat import ChatService
 from app.services.chat_history import ChatHistoryService
@@ -54,7 +55,12 @@ def get_chat_history_service(request: Request) -> ChatHistoryService:
     return ChatHistoryService(request.app.state.session_factory)
 
 
+def get_admin_service(request: Request) -> AdminService:
+    return AdminService(request.app.state.session_factory)
+
+
 HealthServiceDep = Annotated[HealthService, Depends(get_health_service)]
+AdminServiceDep = Annotated[AdminService, Depends(get_admin_service)]
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
 DocumentServiceDep = Annotated[DocumentService, Depends(get_document_service)]
 ChatServiceDep = Annotated[ChatService, Depends(get_chat_service)]

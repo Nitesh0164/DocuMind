@@ -5,12 +5,13 @@ from http import HTTPStatus
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Response
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel
 
 from app.api.dependencies import ChatHistoryServiceDep, ChatServiceDep, ChatUser, CurrentUser
 from app.api.event_stream import EventStream
-from app.api.v1.auth import errors
+from app.api.rate_limits import CHAT, GENERAL
+from app.api.v1.auth import RATE_LIMITED, errors
 from app.schemas.chat import (
     AgentDone,
     ChatAgentResponse,
@@ -23,12 +24,13 @@ from app.schemas.chat import (
     ChatText,
 )
 
-router = APIRouter(prefix="/chat", tags=["chat"])
+router = APIRouter(prefix="/chat", tags=["chat"], responses=RATE_LIMITED)
 
 
 @router.post(
     "",
     status_code=HTTPStatus.OK,
+    dependencies=[Depends(CHAT)],  # before the user is loaded and anything is searched
     response_class=EventStream,
     responses=errors(
         HTTPStatus.UNAUTHORIZED,
@@ -81,7 +83,7 @@ async def ask(request: ChatRequest, user: ChatUser, service: ChatServiceDep) -> 
     )
 
 
-@router.get("/models", responses=errors(HTTPStatus.UNAUTHORIZED))
+@router.get("/models", dependencies=[Depends(GENERAL)], responses=errors(HTTPStatus.UNAUTHORIZED))
 async def list_models(user: CurrentUser, service: ChatServiceDep) -> ChatModelsResponse:
     """Return the models you can choose for an answer, the default first.
 
@@ -90,7 +92,7 @@ async def list_models(user: CurrentUser, service: ChatServiceDep) -> ChatModelsR
     return ChatModelsResponse(items=service.models(user.role))
 
 
-@router.get("/agent", responses=errors(HTTPStatus.UNAUTHORIZED))
+@router.get("/agent", dependencies=[Depends(GENERAL)], responses=errors(HTTPStatus.UNAUTHORIZED))
 async def get_agent(user: CurrentUser, service: ChatServiceDep) -> ChatAgentResponse:
     """Say if a question can ask for the agent, and for the web search.
 
@@ -105,7 +107,11 @@ def keep_private(response: Response) -> None:
     response.headers["Cache-Control"] = "private, no-store"
 
 
-@router.get("/sessions", responses=errors(HTTPStatus.UNAUTHORIZED, HTTPStatus.UNPROCESSABLE_ENTITY))
+@router.get(
+    "/sessions",
+    dependencies=[Depends(GENERAL)],
+    responses=errors(HTTPStatus.UNAUTHORIZED, HTTPStatus.UNPROCESSABLE_ENTITY),
+)
 async def list_sessions(
     user: CurrentUser,
     service: ChatHistoryServiceDep,
@@ -123,6 +129,7 @@ async def list_sessions(
 
 @router.get(
     "/sessions/{session_id}",
+    dependencies=[Depends(GENERAL)],
     responses=errors(
         HTTPStatus.UNAUTHORIZED, HTTPStatus.NOT_FOUND, HTTPStatus.UNPROCESSABLE_ENTITY
     ),
