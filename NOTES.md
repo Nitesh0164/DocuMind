@@ -6483,3 +6483,107 @@ npm run build
   the layout check use a stand-in with the size of the real button. That is step G4, with
   a real client ID. Page headers (CSP, `Cross-Origin-Opener-Policy:
   same-origin-allow-popups`) for Google are a task for Phase 10.
+
+## 2026-12-20 — Before Phase 10: Google sign-in, step G4 (containers, live check, guide)
+
+**Built:** The `api` and the `frontend` container were built again, one after the other, so
+that they run the Google code of G1 to G3. The rebuilt pair was checked live: the three
+routes, the logs, and the real page in Chrome. A guide for Google sign-in was written:
+how to switch it on, how a login works, the account rules, and the manual test.
+**The test with a real Google account is not recorded here yet:** at the time of this
+entry `.env` had no client ID, so the API answered `{"google": null}`.
+
+**Files:**
+- `docs/google-sign-in.md` (new) — setup, flow, account rules, limits, messages, manual
+  test, what to do if the button does not appear, what is left for Phase 10
+- `docs/README.md` — a link to the guide
+- `.env.example` — the comment pointed to a `README.md` that does not exist yet. It now
+  points to `docs/google-sign-in.md`.
+- No code was changed in this step.
+
+**How it works:**
+1. `docker compose build api`, then `docker compose up --detach --wait --no-deps api`.
+   The same two commands for `frontend`. `--wait` returns when the health check passes.
+   `--no-deps` leaves Postgres, Redis and the worker alone.
+2. All six containers were healthy afterwards. `GET /auth/providers` answered
+   `{"google": null}`, and `POST /auth/google/nonce` answered 404: switched off.
+3. Smoke test: the API was started once with a placeholder client ID, given on the command
+   line (`GOOGLE_AUTH_ENABLED=true GOOGLE_CLIENT_ID=smoke-test... docker compose up ...`).
+   - `GET /auth/providers` showed the ID, also through the proxy of the page.
+   - `POST /auth/google/nonce`: 200, a nonce and a secret of 43 characters each,
+     `expires_in` 600, `Cache-Control: no-store`.
+   - `POST /auth/google` with a text that is no token: 401 `google_token_invalid`. With an
+     extra field: 422.
+   - The API logs of these requests held the path and the status only. The nonce, the
+     secret and the credential appeared 0 times.
+4. The real page in Chrome (Vite dev server in the container, so React StrictMode is on),
+   with the real API. Only the script of Google was a stand-in, so nothing went to Google.
+   One request for providers, one nonce request, one `initialize`, no `prompt()`. Still one
+   of each after login -> register -> login. A token with our nonce but without a real
+   signature was refused by the server, the page showed "The sign-in with Google did not
+   work. Try again.", fetched one new nonce and stayed on `/login`. Storage stayed empty.
+5. The API was started again without the placeholder. It is switched off again, as `.env`
+   says. Users before and after: 1 admin, 4 users, 0 with a Google account.
+
+**Key concepts:**
+- **Build and start are two things.** `build` makes a new image from the code. `up` makes a
+  container from the image and gives it the environment. New code needs both. A new value
+  in `.env` needs only `up`: Compose sees the changed value and makes a new container.
+- **`${NAME:-default}` in `docker-compose.yml`:** Compose fills it in when `up` runs. It
+  looks at the shell first, then at `.env`, then takes the default. That is why a value on
+  the command line could switch Google on for one start without touching `.env`.
+- **Health check:** a command that Docker runs inside the container every few seconds.
+  "healthy" means that the last runs succeeded, not only that the process exists.
+- **Authorized JavaScript origin:** the address of a page (scheme, host, port) that may use
+  a client ID. Google compares it exactly. `http://localhost:5173` and
+  `http://127.0.0.1:5173` are two different origins.
+- **Smoke test:** a short check that the main path works at all, right after a deployment.
+  It does not replace the tests. It finds what tests cannot: a wrong image or setting.
+- **`sessionStorage`:** storage of one tab. A reload keeps it, a closed tab loses it. Our
+  refresh token lives there, so F5 keeps the login, and a new tab starts logged out. This
+  is the same for a password login and a Google login.
+
+**Decisions:**
+- The guide is `docs/google-sign-in.md`, next to `docs/data-lifecycle.md`. Rejected: a new
+  `README.md` in the root now. The README is Phase 11.1 and needs numbers from
+  `evals/results/`. A half README would have to be rewritten.
+- A placeholder client ID for the smoke test, given on the command line. Rejected: editing
+  `.env`. That file is never read or changed by the assistant. Also rejected: skipping the
+  live check until the real ID is there. Then a problem of the image and a problem of the
+  Google setup could not be told apart.
+- The script of Google was a stand-in in the browser check. Rejected: loading the real one
+  with the placeholder ID. Google would only answer with an error for an unknown client.
+- The `worker` was not rebuilt. It was not asked for, and it does not serve logins.
+
+**Commands:**
+```bash
+docker compose build api      && docker compose up --detach --wait --no-deps api
+docker compose build frontend && docker compose up --detach --wait --no-deps frontend
+docker compose ps
+curl http://localhost:8000/api/v1/auth/providers
+# after the two Google lines are in .env:
+docker compose up --detach --wait api
+```
+The manual test is in `docs/google-sign-in.md`, section "Check it by hand".
+
+**Interview Q&A:**
+1. *You changed a value in `.env`, but the container still has the old one. Why?* The
+   environment is given to a container when it is created. `docker compose up` compares
+   the settings and creates a new container if they changed. `restart` keeps the old one.
+2. *Why must the page be opened as `localhost` and not `127.0.0.1`?* Google ties a client
+   ID to a list of origins and compares the text exactly. An origin is scheme, host and
+   port. `127.0.0.1` is another host name, so the button would not load.
+3. *How do you check that no token ends up in the logs?* Make a login, keep the nonce, the
+   secret and the credential in the test script, then search the logs of the container
+   for these exact texts. Here each was found 0 times. Only path and status are logged.
+
+**Gotchas:**
+- **Google stayed switched off after the rebuild.** The container had
+  `GOOGLE_AUTH_ENABLED=false` and no client ID. The setup in the Google Cloud Console does
+  not reach the API by itself: the two lines must be in `.env`, and the API needs `up`.
+- **The worker was "unhealthy" for two minutes.** During the build the machine was busy
+  (1.4 GB of free memory), and four health checks ran longer than their 10 seconds. The
+  worker itself kept working, and the state went back to healthy without any action.
+- **`.env.example` named a file that does not exist.** It said "described in README.md".
+- **Not checked yet:** a login with a real Google account, with the real script of Google.
+  The worker still runs the image from before G2.
