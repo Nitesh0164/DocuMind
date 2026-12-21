@@ -32,6 +32,10 @@ class ChatSession(IdMixin, TimestampMixin, Base):
     __table_args__ = (Index(None, "user_id", "updated_at"),)
 
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    # NULL for every normal account. A demo account is shared by many people, so each of
+    # its logins gets a random number, and a chat belongs to the login that started it.
+    # Nobody else can list or open it, although the user is the same.
+    visitor_id: Mapped[UUID | None]
     title: Mapped[str] = mapped_column(String(200))
 
 

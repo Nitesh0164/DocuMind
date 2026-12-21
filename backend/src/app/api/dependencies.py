@@ -14,7 +14,7 @@ from app.models import User, UserRole
 from app.repositories.health import HealthRepository
 from app.repositories.user import UserRepository
 from app.services.admin import AdminService
-from app.services.auth import AuthService
+from app.services.auth import AuthService, Login
 from app.services.chat import ChatService
 from app.services.chat_history import ChatHistoryService
 from app.services.documents import DocumentService
@@ -60,8 +60,15 @@ def get_google_auth_service(
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> GoogleAuthService:
     users = UserRepository(session)
+    settings = get_settings()
     # AuthService makes the tokens, so both ways to log in end in the same ones.
-    return GoogleAuthService(users, session, google, AuthService(users, session, get_settings()))
+    return GoogleAuthService(
+        users,
+        session,
+        google,
+        AuthService(users, session, settings),
+        registration_enabled=settings.registration_enabled,
+    )
 
 
 def get_document_service(request: Request) -> DocumentService:
@@ -98,14 +105,22 @@ ChatHistoryServiceDep = Annotated[ChatHistoryService, Depends(get_chat_history_s
 _bearer = HTTPBearer(auto_error=False)
 
 
-async def get_current_user(
+async def get_current_login(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
     service: AuthServiceDep,
-) -> User:
-    """Return the logged-in user, or stop the request with a 401."""
+) -> Login:
+    """Return who is logged in, or stop the request with a 401."""
     if credentials is None:
         raise AuthenticationError("Not authenticated")
-    return await service.get_user_for_token(credentials.credentials, TokenType.ACCESS)
+    return await service.get_login_for_token(credentials.credentials, TokenType.ACCESS)
+
+
+CurrentLogin = Annotated[Login, Depends(get_current_login)]
+
+
+async def get_current_user(login: CurrentLogin) -> User:
+    """Return the logged-in user, or stop the request with a 401."""
+    return login.user
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
@@ -124,7 +139,55 @@ async def get_uploading_user(
 
 
 UploadingUser = Annotated[User, Depends(get_uploading_user)]
-ChatUser = UploadingUser  # writing an answer also takes a while
+
+
+def get_registration_enabled() -> bool:
+    """False: this server accepts no new accounts."""
+    return get_settings().registration_enabled
+
+
+RegistrationEnabled = Annotated[bool, Depends(get_registration_enabled)]
+
+
+async def get_chat_login(
+    login: CurrentLogin, session: Annotated[AsyncSession, Depends(get_session)]
+) -> Login:
+    """The same for a question: writing an answer also takes a while."""
+    await session.close()
+    return login
+
+
+ChatLogin = Annotated[Login, Depends(get_chat_login)]
+
+
+class DemoAccountError(PermissionDeniedError):
+    """A demo account is shared by many people. What one of them changes, all would see."""
+
+    code = "demo_read_only"
+
+    def __init__(self) -> None:
+        super().__init__("The demo account cannot upload or delete documents.")
+
+
+def refuse_demo(user: User) -> User:
+    if user.role is UserRole.DEMO:
+        raise DemoAccountError
+    return user
+
+
+async def require_full_account(user: CurrentUser) -> User:
+    """Return the logged-in user, or stop the request of a demo account with a 403. For
+    the routes that change documents."""
+    return refuse_demo(user)
+
+
+async def require_full_uploading_account(user: UploadingUser) -> User:
+    """The same for an upload. Like every dependency, it runs before the file is read."""
+    return refuse_demo(user)
+
+
+FullUser = Annotated[User, Depends(require_full_account)]
+FullUploadingUser = Annotated[User, Depends(require_full_uploading_account)]
 
 
 async def require_admin(user: CurrentUser) -> User:

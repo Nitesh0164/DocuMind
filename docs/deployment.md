@@ -1,8 +1,13 @@
 # Deployment: the production stack
 
 Phase 10.1 built a second way to run DocuMind: `docker-compose.prod.yml`. It is for one
-machine with Docker. It is **not deployed anywhere yet**. Phase 10.3 will put the app on
-Render, and [some things here do not carry over](#render-what-does-not-carry-over).
+machine with Docker. It is **not deployed anywhere yet**.
+
+Phase 10.3 changed the plan: not Render, but one free cloud machine that runs exactly this
+stack, closed to the public, as a demo for reviewers. [demo-server.md](demo-server.md) is
+its guide, and [the blockers for it](#phase-103-the-demo-server-and-the-blockers) are at
+the end of this file. The [notes about Render](#render-what-does-not-carry-over) stay as
+the record of why.
 
 Development is untouched: `docker-compose.yml`, `backend/Dockerfile`, `frontend/Dockerfile`
 and `.env` are the same files as before, and the production stack has its own project
@@ -357,7 +362,11 @@ each of its pull requests runs this workflow. It starts to work when the file is
 
 ## Render: what does not carry over
 
-Phase 10.3 deploys on Render. This compose file cannot be used there as it is.
+**Not used.** The first plan for Phase 10.3 was Render. An always-on set-up there costs
+money every month, and this table shows the work it would need. The demo server runs the
+compose file as it is. The table is kept for whoever wants a platform later.
+
+This compose file cannot be used on Render as it is.
 
 | Here | On Render | To do in 10.3 |
 |---|---|---|
@@ -388,6 +397,31 @@ were open after Phase 10.0 are 1, 2, 3, 4, 5 and 7.
 | 10 | Nothing here speaks HTTPS | **Prepared**: HSTS switch, trusted proxies, the port on `127.0.0.1` | The proxy or platform in front |
 | 11 | Google sign-in needs the public address | **Prepared**: the page policy has Google's addresses | Add the address to "Authorized JavaScript origins" of the client |
 | 12 | ChromaDB has no login | **Held here**: no port, a network without a way out | A private service on Render |
-| 13 | No CI | **Done** (Phase 10.2): `.github/workflows/ci.yml` is green on GitHub, run 50647528502. See "What CI checks on every change" above | Mark the check "CI passed" as required for `main`. The command is in that section |
+| 13 | No CI | **Done** (Phase 10.2): `.github/workflows/ci.yml` is green on GitHub, run 50647528502. See "What CI checks on every change" above | Nothing: "CI passed" is a required check for `main` since the merge of Phase 10.2 |
 | 14 | Nobody is told when a container is unhealthy or the disk is full | **Open** | Monitoring of the platform |
 | 15 | Base images are fixed by checksum and do not update themselves | **Prepared** (Phase 10.2): `.github/dependabot.yml` asks monthly for actions and Docker images. It has not run yet, because it works only from `main` | After the merge, its first run must show that it finds `Dockerfile.prod` and the checksums. A regular rebuild is still by hand |
+
+## Phase 10.3: the demo server and the blockers
+
+The demo server is this stack on one machine, with `docker-compose.demo.yml` on top
+([demo-server.md](demo-server.md)). How each blocker stands for it, after the steps 10.3a
+(demo mode in the app) and 10.3b (HTTPS edge and the guide). **Nothing is deployed yet.**
+
+| # | Blocker | For the demo server |
+|---|---|---|
+| 1 | Users cannot be deleted | **Deferred, accepted by the owner** (2026-12-20) for this closed demo. Nobody can register, the owner makes every account, and `set-active` closes one. Must be built before the app is ever open to the public |
+| 2 | One ChromaDB and one storage per database | Held by structure, as here: own project, own volumes, own secrets, empty at the start |
+| 3 | No sweep for files or vectors that no row knows | Avoided, as here. The demo holds only the samples of `sample_data/` |
+| 4 | Backups of the three stores must match | `make demo-backup`. A timer is optional and written down. Not copied off the machine: accepted, the samples can be seeded again |
+| 7 | A failed clean-up needs a person | Open. `make demo-logs` by hand. Only the owner can delete on the demo |
+| 9 | API and worker cannot share a disk on Render | **Gone**: one machine, one shared volume |
+| 10 | Nothing here speaks HTTPS | **Built**: Caddy in front, nginx trusts exactly its address, HSTS on. Checked with a certificate that Caddy signed itself. A real certificate needs the server |
+| 11 | Google sign-in needs the public address | Not needed: `GOOGLE_AUTH_ENABLED=false` on the demo. The code and its tests stay |
+| 12 | ChromaDB has no login | Held, as here: no port, a network without a way out |
+| 13 | No CI | Done, and required for `main` |
+| 14 | Nobody is told when a container is unhealthy or the disk is full | Open, accepted for a demo. Oracle may also take back a machine that looks idle |
+| 15 | Base images do not update themselves | Dependabot runs. Its first pull request (#17) was about the optional local model image, a nightly build that CI never starts. That image is ignored now and updated by hand with a new evaluation of the local model (`finetune/README.md`). `deploy/caddy` is in its list now |
+| 16 | Anybody could make an account and spend money | **Closed** (10.3a): `REGISTRATION_ENABLED=false`, for the form and for a first login with Google |
+| 17 | A shared demo login would show every visitor the chats of the others | **Closed** (10.3a): each login has its own history, and a demo account cannot upload or delete |
+| 18 | The spending limit was per account only | **Closed** (10.3a): `DAILY_COST_LIMIT_TOTAL_USD` for all accounts together, safe for calls at the same moment |
+| 19 | The images were never built or started on ARM | **Open until run**: the workflow "ARM images" does it on GitHub, by hand |

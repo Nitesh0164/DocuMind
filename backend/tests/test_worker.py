@@ -32,6 +32,7 @@ from app.worker import (
     ingest_document,
     ping,
     queue_cleanups,
+    remove_ended_visits,
     requeue_waiting,
     start,
     stop,
@@ -49,8 +50,12 @@ def test_jobs_are_registered() -> None:
     assert jobs["ping"].coroutine is ping
     assert jobs[INGEST_JOB].coroutine is ingest_document
     assert jobs[CLEAN_JOB].coroutine is clean_deleted_document
-    assert [job.coroutine for job in WorkerSettings.cron_jobs] == [requeue_waiting, queue_cleanups]
-    # Both look every minute, also right after a restart.
+    assert [job.coroutine for job in WorkerSettings.cron_jobs] == [
+        requeue_waiting,
+        queue_cleanups,
+        remove_ended_visits,
+    ]
+    # All look right after a restart too. The first two then look every minute.
     assert all(job.run_at_startup for job in WorkerSettings.cron_jobs)
 
 
@@ -177,3 +182,21 @@ async def test_job_id_is_added_to_log_lines(read_logs: ReadLogs) -> None:
 
     [line] = read_logs()
     assert line["job_id"] == "job-1"
+
+
+class FakeVisitorChats:
+    def __init__(self) -> None:
+        self.lifetimes: list[timedelta] = []
+
+    async def remove_ended(self, token_lifetime: timedelta) -> int:
+        self.lifetimes.append(token_lifetime)
+        return 0
+
+
+async def test_worker_removes_demo_chats_once_no_token_of_their_login_can_work() -> None:
+    chats = FakeVisitorChats()
+
+    await remove_ended_visits({"visitor_chats": chats})
+
+    # A refresh token works for 7 days, and the last access token it gave for 15 minutes.
+    assert chats.lifetimes == [timedelta(days=7, minutes=15)]

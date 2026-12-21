@@ -12,7 +12,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, Response
 from starlette.types import Message
 
-from app.api.dependencies import get_chat_service, get_current_user, get_uploading_user
+from app.api.dependencies import get_chat_login, get_chat_service, get_current_user
 from app.api.event_stream import EventStream
 from app.core.exceptions import AppError
 from app.llm.base import LLMError, LLMUnavailableError
@@ -31,6 +31,7 @@ from app.schemas.chat import (
     WebSource,
 )
 from app.services.agent.service import AgentBudgetError, AgentTimeoutError
+from app.services.auth import Login
 from app.services.chat import (
     AgentModelError,
     AgentNotAvailableError,
@@ -68,6 +69,8 @@ class FakeService:
         # What reached answer_with_agent(): the user, the question, the model, the web.
         self.agent_runs: list[tuple[UUID, str, UUID | None, ModelChoice, bool]] = []
         self.agent = ChatAgentResponse(available=False, web_search=False, model=None)
+        # The login of a demo account that reached the service with each question.
+        self.visitors: list[UUID | None] = []
 
     def agent_info(self) -> ChatAgentResponse:
         return self.agent
@@ -80,8 +83,10 @@ class FakeService:
         model: ModelChoice = "default",
         *,
         web_search: bool = False,
+        visitor_id: UUID | None = None,
     ) -> AsyncGenerator[ChatStep | ChatText | AgentDone]:
         self.agent_runs.append((user_id, question, session_id, model, web_search))
+        self.visitors.append(visitor_id)
         async for step in self._play():
             assert not isinstance(step, ChatDone)
             yield step
@@ -97,8 +102,11 @@ class FakeService:
         session_id: UUID | None,
         model: ModelChoice = "default",
         role: UserRole | None = None,
+        *,
+        visitor_id: UUID | None = None,
     ) -> AsyncGenerator[ChatText | ChatDone]:
         self.questions.append((user_id, question, session_id))
+        self.visitors.append(visitor_id)
         self.models_asked.append(model)
         self.roles.append(role)
         async for step in self._play():
@@ -129,7 +137,7 @@ def service() -> FakeService:
 def app(service: FakeService) -> FastAPI:
     app = create_app()
     app.dependency_overrides[get_chat_service] = lambda: service
-    app.dependency_overrides[get_uploading_user] = lambda: User(id=USER_ID)
+    app.dependency_overrides[get_chat_login] = lambda: Login(User(id=USER_ID))
     return app
 
 
@@ -206,7 +214,7 @@ async def test_the_role_of_the_user_reaches_the_service(
     app: FastAPI, client: AsyncClient, service: FakeService, role: UserRole
 ) -> None:
     """The service decides with it who may use an experimental model. The route does not."""
-    app.dependency_overrides[get_uploading_user] = lambda: User(id=USER_ID, role=role)
+    app.dependency_overrides[get_chat_login] = lambda: Login(User(id=USER_ID, role=role))
     app.dependency_overrides[get_current_user] = lambda: User(id=USER_ID, role=role)
 
     await client.post(URL, json={"question": "Why?", "model": "local"})
@@ -294,7 +302,7 @@ async def test_invalid_request(client: AsyncClient, service: FakeService, body: 
 
 
 async def test_login_is_needed(app: FastAPI, client: AsyncClient, service: FakeService) -> None:
-    del app.dependency_overrides[get_uploading_user]
+    del app.dependency_overrides[get_chat_login]
     async with app.router.lifespan_context(app):
         response = await client.post(URL, json={"question": "Why?"})
 
@@ -553,7 +561,7 @@ async def test_agent_that_fails_after_a_step_sends_an_error_event(
 
 
 async def test_agent_needs_a_login(app: FastAPI, client: AsyncClient, service: FakeService) -> None:
-    del app.dependency_overrides[get_uploading_user]
+    del app.dependency_overrides[get_chat_login]
     async with app.router.lifespan_context(app):
         asked = await client.post(URL, json={"question": "Why?", "agent": True})
         info = await client.get(f"{URL}/agent")
@@ -612,3 +620,27 @@ async def test_done_says_if_text_without_a_source_was_removed(
 
     _, done = events(response)
     assert done[1]["text_removed"] is True
+
+
+# --- a demo account ---
+
+
+@pytest.mark.parametrize("agent", [False, True])
+async def test_login_of_a_demo_account_reaches_the_service_with_every_question(
+    app: FastAPI, client: AsyncClient, service: FakeService, agent: bool
+) -> None:
+    """The service saves the conversation under it, apart from other logins."""
+    visitor = uuid4()
+    demo = User(id=USER_ID, role=UserRole.DEMO)
+    app.dependency_overrides[get_chat_login] = lambda: Login(demo, visitor)
+    service.agent = ChatAgentResponse(available=True, web_search=False, model="gpt-6-luna")
+
+    await client.post(URL, json={"question": "Why?", "agent": agent})
+
+    assert service.visitors == [visitor]
+
+
+async def test_normal_account_sends_no_visitor(client: AsyncClient, service: FakeService) -> None:
+    await client.post(URL, json={"question": "Why?"})
+
+    assert service.visitors == [None]

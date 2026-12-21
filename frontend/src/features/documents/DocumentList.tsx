@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import type { UserDocument } from '@/api/types'
 import { FileIcon, TrashIcon } from '@/components/icons'
 import { Button } from '@/components/ui/button'
+import { DEMO_HINT, useIsDemo } from '@/features/auth/auth-context'
 import { formatDateTime, formatFileSize } from '@/lib/format'
 import { DeleteDocumentDialog } from './DeleteDocumentDialog.tsx'
 import { TYPE_LABELS } from './document-types.ts'
@@ -14,6 +15,7 @@ export function DocumentList({ documents }: { documents: UserDocument[] }) {
   const [asked, setAsked] = useState<UserDocument | null>(null)
   const [announcement, setAnnouncement] = useState('')
   const list = useRef<HTMLUListElement>(null)
+  const isDemo = useIsDemo()
 
   return (
     <>
@@ -21,7 +23,9 @@ export function DocumentList({ documents }: { documents: UserDocument[] }) {
         <div className="py-6 text-center">
           <h2 className="font-semibold">You have no documents yet</h2>
           <p className="text-muted-foreground mt-1 text-sm">
-            Upload your first file. Its status changes to “Ready” when it has been read.
+            {isDemo
+              ? 'The owner of this demo has not added any yet.'
+              : 'Upload your first file. Its status changes to “Ready” when it has been read.'}
           </p>
         </div>
       )}
@@ -58,8 +62,12 @@ export function DocumentList({ documents }: { documents: UserDocument[] }) {
               variant="ghost"
               size="icon"
               aria-label={`Delete ${document.filename}`}
-              title="Delete"
-              onClick={() => setAsked(document)}
+              // Greyed out and still reachable by keyboard, so that the reason can be read.
+              aria-disabled={isDemo}
+              title={isDemo ? DEMO_HINT : 'Delete'}
+              onClick={() => {
+                if (!isDemo) setAsked(document)
+              }}
               className="text-muted-foreground hover:text-destructive shrink-0"
             >
               <TrashIcon />

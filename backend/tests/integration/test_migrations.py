@@ -31,7 +31,7 @@ SNAPSHOT_QUERIES = {
 
 # The tests of older migrations go on to "head", and compare the rows with what they were.
 # A column that a later migration adds did not exist then, so each of them leaves it out
-# (- 'google_sub'). All columns that did exist are still compared.
+# (- 'google_sub' - 'visitor_id'). All columns that did exist are still compared.
 
 
 def table_names(connection: Connection) -> set[str]:
@@ -104,7 +104,7 @@ async def test_names_are_added_without_touching_accounts_and_documents(
     db_engine: AsyncEngine,
 ) -> None:
     """Starts with the database as it was before, and an account in it that has a document."""
-    rows = "SELECT to_jsonb(t) - 'full_name' - 'google_sub' FROM {} t"
+    rows = "SELECT to_jsonb(t) - 'full_name' - 'google_sub' - 'visitor_id' FROM {} t"
     async with db_engine.connect() as connection:
         transaction = await connection.begin()
         await connection.run_sync(migrate, "c4e8a15f7b26")
@@ -182,7 +182,10 @@ async def add_conversation(connection: AsyncConnection) -> None:
 async def test_steps_are_added_without_touching_old_conversations(db_engine: AsyncEngine) -> None:
     """Starts with the database as it was before, and a conversation in it."""
     # "head" is later than this step now, so the column of the next one is left out too.
-    rows = "SELECT to_jsonb(t) - 'steps' - 'text_removed' - 'google_sub' FROM {} t ORDER BY 1"
+    rows = (
+        "SELECT to_jsonb(t) - 'steps' - 'text_removed' - 'google_sub' - 'visitor_id' "
+        "FROM {} t ORDER BY 1"
+    )
     steps = "SELECT steps FROM messages ORDER BY sequence"
     async with db_engine.connect() as connection:
         transaction = await connection.begin()
@@ -241,7 +244,7 @@ async def test_note_about_removed_text_is_added_without_touching_old_answers(
     db_engine: AsyncEngine,
 ) -> None:
     """Starts with the database as it was before, and a conversation in it."""
-    rows = "SELECT to_jsonb(t) - 'text_removed' - 'google_sub' FROM {} t ORDER BY 1"
+    rows = "SELECT to_jsonb(t) - 'text_removed' - 'google_sub' - 'visitor_id' FROM {} t ORDER BY 1"
     removed = "SELECT text_removed FROM messages ORDER BY sequence"
     async with db_engine.connect() as connection:
         transaction = await connection.begin()
@@ -361,7 +364,7 @@ async def test_google_identity_is_added_without_touching_accounts_and_their_data
 ) -> None:
     """Starts with the database as it is today: accounts, roles, a document and a chat."""
     tables = ("users", "documents", "chat_sessions", "messages", "usage_logs")
-    rows = "SELECT to_jsonb(t) - 'google_sub' FROM {} t ORDER BY 1"
+    rows = "SELECT to_jsonb(t) - 'google_sub' - 'visitor_id' FROM {} t ORDER BY 1"
     async with db_engine.connect() as connection:
         transaction = await connection.begin()
         await connection.run_sync(migrate, BEFORE_GOOGLE)
@@ -626,4 +629,88 @@ async def test_way_back_keeps_the_cleanups_that_are_not_done(db_engine: AsyncEng
         await connection.run_sync(migrate, "head")
         assert await connection.run_sync(table_names) == MODEL_TABLES
         assert "checks" in (await connection.scalars(text(columns))).all()
+        await transaction.rollback()
+
+
+# --- demo accounts and the chats of their logins ---
+
+BEFORE_DEMO = "9e4a7b3c1d26"
+DEMO_USER = """
+    INSERT INTO users (id, email, password_hash, role)
+    VALUES (:id, 'demo@example.com', 'hash', 'demo')"""
+
+
+async def test_demo_role_and_visitors_arrive_without_changing_what_exists(
+    db_engine: AsyncEngine,
+) -> None:
+    chats = "SELECT id, user_id, title, visitor_id FROM chat_sessions"
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        await connection.run_sync(migrate, BEFORE_DEMO)
+        await connection.execute(
+            text(OLD_USER),
+            {
+                "id": ANNA,
+                "email": "anna@example.com",
+                "password_hash": "hash",
+                "full_name": "Anna Muster",
+                "role": "user",
+                "is_active": True,
+            },
+        )
+        await connection.execute(
+            text("INSERT INTO chat_sessions (id, user_id, title) VALUES (:id, :user, 'Old')"),
+            {"id": GONE, "user": ANNA},
+        )
+        with pytest.raises(IntegrityError, match="ck_users_role"):
+            async with connection.begin_nested():
+                await connection.execute(text(DEMO_USER), {"id": ADMIN})
+
+        await connection.run_sync(migrate, "head")
+
+        # Every chat from before belongs to no login, like every chat of a normal account.
+        (chat,) = (await connection.execute(text(chats))).all()
+        assert (str(chat.id), str(chat.user_id), chat.title) == (GONE, ANNA, "Old")
+        assert chat.visitor_id is None
+        assert (await connection.scalar(text("SELECT role FROM users"))) == "user"
+        await connection.execute(text(DEMO_USER), {"id": ADMIN})
+        with pytest.raises(IntegrityError, match="ck_users_role"):
+            async with connection.begin_nested():
+                await connection.execute(text("UPDATE users SET role = 'owner'"))
+        await transaction.rollback()
+
+
+@pytest.mark.parametrize("what", ["a demo account", "a chat of a login"])
+async def test_way_back_is_closed_while_demo_accounts_or_their_chats_exist(
+    db_engine: AsyncEngine, what: str
+) -> None:
+    """A demo account must not become a normal one that can upload, with one shared history."""
+    async with db_engine.connect() as connection:
+        transaction = await connection.begin()
+        role = "demo" if what == "a demo account" else "user"
+        await connection.execute(
+            text("INSERT INTO users (id, email, password_hash, role) VALUES (:id, :e, 'h', :r)"),
+            {"id": ANNA, "e": "x@example.com", "r": role},
+        )
+        if what == "a chat of a login":
+            await connection.execute(
+                text(
+                    "INSERT INTO chat_sessions (id, user_id, title, visitor_id)"
+                    " VALUES (:id, :user, 'Mine', :visitor)"
+                ),
+                {"id": GONE, "user": ANNA, "visitor": ADMIN},
+            )
+
+        with pytest.raises(RuntimeError, match="cannot be undone while they exist"):
+            await connection.run_sync(migrate, BEFORE_DEMO)
+
+        # After they are removed on purpose, the way back is open.
+        await connection.execute(text("DELETE FROM users"))
+        await connection.run_sync(migrate, BEFORE_DEMO)
+        columns = (
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'chat_sessions'"
+        )
+        assert "visitor_id" not in (await connection.scalars(text(columns))).all()
+        await connection.run_sync(migrate, "head")
+        assert await connection.run_sync(table_names) == MODEL_TABLES
         await transaction.rollback()

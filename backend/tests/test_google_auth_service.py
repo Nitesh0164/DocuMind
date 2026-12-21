@@ -13,7 +13,7 @@ from app.core.security import TokenType
 from app.models import User, UserRole
 from app.repositories.user import DuplicateEmailError, DuplicateGoogleAccountError
 from app.schemas.auth import TokenPairResponse
-from app.services.auth import AuthService
+from app.services.auth import AuthService, RegistrationClosedError
 from app.services.google_auth import GoogleAccountExistsError, GoogleAuthService, GoogleSignIn
 from app.services.google_identity import (
     GoogleEmailNotVerifiedError,
@@ -518,3 +518,52 @@ async def test_logs_name_the_user_by_id_and_hold_nothing_private(
         "Anna",
     ):
         assert private not in written
+
+
+# --- a server that accepts no new accounts ---
+
+
+def closed(world: World) -> World:
+    """The same world, but the service knows that registration is closed."""
+    world.service = GoogleAuthService(
+        world.database,
+        world.database,
+        GoogleSignIn(world.service._verifier, world.service._nonces),
+        world.auth,
+        registration_enabled=False,
+    )
+    return world
+
+
+async def test_closed_server_makes_no_account_for_a_new_google_account(
+    world: World, read_logs: ReadLogs
+) -> None:
+    with pytest.raises(RegistrationClosedError) as error:
+        await closed(world).log_in()
+
+    assert (error.value.status_code, error.value.code) == (403, "registration_closed")
+    assert world.database.users == []
+    assert (world.database.commits, world.new_accounts) == (0, 0)  # not counted either
+    assert read_logs()[-1]["reason"] == "registration_closed"
+
+
+async def test_closed_server_gives_one_answer_whether_the_email_has_an_account_or_not(
+    world: World,
+) -> None:
+    """Otherwise the answer would say which emails are registered here."""
+    world.with_password()
+
+    with pytest.raises(RegistrationClosedError):
+        await closed(world).log_in()
+
+    assert [user.google_sub for user in world.database.users] == [None]  # nothing connected
+
+
+async def test_closed_server_still_logs_in_a_google_account_that_is_known(world: World) -> None:
+    await world.log_in()  # made while the server was open
+    [user] = world.database.users
+
+    tokens = await closed(world).log_in()
+
+    assert await world.user_of(tokens) is user
+    assert len(world.database.users) == 1

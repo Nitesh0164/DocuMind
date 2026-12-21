@@ -13,6 +13,8 @@ export interface Uploads {
   uploads: Upload[]
   /** For screen readers: the last thing that happened. */
   announcement: string
+  /** false for a demo account. Then no file is taken, and the picker does not open. */
+  canUpload: boolean
   isDraggingFiles: boolean
   openFilePicker: () => void
   dismiss: (id: number) => void

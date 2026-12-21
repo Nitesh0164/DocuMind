@@ -5,7 +5,13 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
 
-from app.api.dependencies import AuthServiceDep, CurrentUser, GoogleAuthServiceDep, GoogleClientId
+from app.api.dependencies import (
+    AuthServiceDep,
+    CurrentUser,
+    GoogleAuthServiceDep,
+    GoogleClientId,
+    RegistrationEnabled,
+)
 from app.api.rate_limits import (
     GENERAL,
     GOOGLE_NONCE,
@@ -49,10 +55,15 @@ router = APIRouter(prefix="/auth", tags=["auth"], responses=RATE_LIMITED)
     response_model=UserResponse,
     dependencies=[Depends(REGISTER)],
     responses=errors(
-        HTTPStatus.CONFLICT, HTTPStatus.UNPROCESSABLE_ENTITY, HTTPStatus.SERVICE_UNAVAILABLE
+        HTTPStatus.FORBIDDEN,
+        HTTPStatus.CONFLICT,
+        HTTPStatus.UNPROCESSABLE_ENTITY,
+        HTTPStatus.SERVICE_UNAVAILABLE,
     ),
 )
 async def register(body: RegisterRequest, service: AuthServiceDep) -> User:
+    """Make an account. You get a 403 with the code `registration_closed` if this server
+    does not accept new accounts."""
     return await service.register(
         full_name=body.full_name, email=body.email, password=body.password
     )
@@ -103,11 +114,14 @@ async def me(user: CurrentUser) -> User:
 
 
 @router.get("/providers", dependencies=[Depends(GENERAL)])
-async def providers(google_client_id: GoogleClientId) -> AuthProvidersResponse:
-    """Which ways to log in exist besides email and password. The login and registration
-    pages ask this before they show the button of Google."""
+async def providers(
+    google_client_id: GoogleClientId, registration: RegistrationEnabled
+) -> AuthProvidersResponse:
+    """Which ways to log in exist besides email and password, and whether new accounts
+    can be made. The login and registration pages ask this before they show the button
+    of Google and the link to the registration."""
     google = GoogleProvider(client_id=google_client_id) if google_client_id else None
-    return AuthProvidersResponse(google=google)
+    return AuthProvidersResponse(google=google, registration=registration)
 
 
 @router.post(
@@ -148,7 +162,8 @@ async def google_login(
 
     Answers with the same tokens as a password login. A Google account that is new here
     gets an account, which counts as a registration for the address. If its email already
-    has an account, the answer is 409 and nothing is connected."""
+    has an account, the answer is 409 and nothing is connected. If this server does not
+    accept new accounts, a Google account that is new here gets a 403."""
 
     async def before_new_account() -> None:
         await count_new_account(limiter, request)

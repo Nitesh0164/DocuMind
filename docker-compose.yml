@@ -130,6 +130,8 @@ services:
     # `make up`: only `docker compose --profile local up -d llama` starts it.
     profiles: ["local"]
     # Pinned by its checksum: the tag "server" moves with every build of llama.cpp.
+    # Dependabot leaves this line alone (.github/dependabot.yml). Change it by hand, and
+    # only together with a new evaluation of the local model: finetune/README.md.
     image: ghcr.io/ggml-org/llama.cpp:server@sha256:b5197d09c3a2c93bd2b8348b4e9c1080975213ed101f3af1b96276f27ab9a30b
     command:
       - --model

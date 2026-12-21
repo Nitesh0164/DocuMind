@@ -20,7 +20,12 @@ from app.llm.tracing import LLMTracer
 from app.main import create_app
 from app.models import UsageLog, User, UserRole
 from app.repositories.usage import UsageRepository
-from app.services.cost_guard import CostGuard, DailyLimitError
+from app.services.cost_guard import (
+    CostGuard,
+    DailyLimitError,
+    TooExpensiveError,
+    TotalLimitError,
+)
 from app.services.llm import LLMService
 from tests.conftest import ReadLogs
 from tests.integration.conftest import Sessions, migrate
@@ -309,3 +314,175 @@ async def test_migration_keeps_existing_rows_as_real_costs(engine: AsyncEngine) 
         await transaction.rollback()
 
     assert tuple(row) == (Decimal("0.0000038"), False)
+
+
+# --- the limit for all users together ---
+
+
+async def test_all_callers_together_stop_at_the_total_limit(
+    sessions: Sessions, user_id: UUID, read_logs: ReadLogs
+) -> None:
+    other_id = await add_user(sessions, "b@example.com")
+    provider = FakeOpenAI().provider()
+    guard = CostGuard(sessions, PLENTY, RESERVED.cost * 2)
+
+    await guard.reserve(provider, RESERVED, operation="chat", user_id=user_id)
+    await guard.reserve(provider, RESERVED, operation="evals", user_id=None)  # counts as well
+
+    for who in (other_id, user_id, None):  # nobody has spent as much as one user may
+        with pytest.raises(TotalLimitError) as refused:
+            await guard.reserve(provider, RESERVED, operation="chat", user_id=who)
+        assert (refused.value.status_code, refused.value.code) == (429, "service_limit_reached")
+        assert "This server has reached its limit for today" in refused.value.message
+        assert refused.value.headers is not None
+        assert int(refused.value.headers["Retry-After"]) > 0
+    assert len(await read_rows(sessions)) == 2  # a refused call leaves no row
+    last = read_logs()[-1]
+    assert (last["event"], last["user_id"]) == ("total_limit_reached", None)
+
+
+async def test_exactly_the_total_limit_is_allowed(sessions: Sessions, user_id: UUID) -> None:
+    provider = FakeOpenAI().provider()
+    guard = CostGuard(sessions, PLENTY, RESERVED.cost)
+
+    await guard.reserve(provider, RESERVED, operation="chat", user_id=user_id)
+    with pytest.raises(TotalLimitError):
+        await guard.reserve(provider, RESERVED, operation="chat", user_id=user_id)
+
+
+async def test_user_who_reached_the_own_limit_is_told_so_and_not_about_the_server(
+    sessions: Sessions, user_id: UUID
+) -> None:
+    provider = FakeOpenAI().provider()
+    guard = CostGuard(sessions, RESERVED.cost, RESERVED.cost * 10)
+    await guard.reserve(provider, RESERVED, operation="chat", user_id=user_id)
+
+    with pytest.raises(DailyLimitError) as refused:
+        await guard.reserve(provider, RESERVED, operation="chat", user_id=user_id)
+
+    assert type(refused.value) is DailyLimitError
+    assert refused.value.code == "daily_limit_reached"
+
+
+async def test_simultaneous_calls_of_many_users_and_two_processes_cannot_exceed_the_total(
+    engine: AsyncEngine, sessions: Sessions
+) -> None:
+    """The API and the worker each have a guard of their own. PostgreSQL is what they share."""
+    users = [await add_user(sessions, f"user{number}@example.com") for number in range(10)]
+    openai = FakeOpenAI(*[answer(usage=SMALL_USAGE) for _ in range(20)])
+    openai.may_answer.clear()
+    tracer = LLMTracer(None, capture_content=False)
+    total = RESERVED.cost * 3
+    api = LLMService(openai.provider(), tracer, CostGuard(sessions, PLENTY, total))
+    worker = LLMService(openai.provider(), tracer, CostGuard(sessions, PLENTY, total))
+
+    calls = [
+        asyncio.create_task(service.complete(MESSAGES, operation="chat", user_id=user))
+        for user in users
+        for service in (api, worker)
+    ]
+    async with asyncio.timeout(20):
+        for finished in islice(asyncio.as_completed(calls), 17):
+            with pytest.raises(TotalLimitError):
+                await finished
+        for _ in range(3):
+            await openai.arrived.acquire()
+
+    assert len(openai.requests) == 3
+    rows = await read_rows(sessions)
+    assert sum(row.cost_usd for row in rows) == total  # reserved, and never a cent more
+    # Nothing in the database is held while the model is working.
+    assert isinstance(engine.pool, AsyncAdaptedQueuePool)
+    assert engine.pool.checkedout() == 0
+
+    openai.may_answer.set()
+    await asyncio.wait(calls)
+    assert [row.is_estimate for row in await read_rows(sessions)] == [False] * 3
+
+
+async def test_money_that_a_finished_call_did_not_use_is_free_for_the_next_one(
+    sessions: Sessions, user_id: UUID
+) -> None:
+    """A reservation is the highest possible cost. The real cost is far below it."""
+    # Room for one reservation, and for what two finished calls really cost.
+    guard = CostGuard(sessions, PLENTY, RESERVED.cost + SMALL_COST * 2)
+    tracer = LLMTracer(None, capture_content=False)
+
+    async def ask() -> None:
+        openai = FakeOpenAI(answer(usage=SMALL_USAGE))
+        await LLMService(openai.provider(), tracer, guard).complete(
+            MESSAGES, operation="chat", user_id=user_id
+        )
+
+    for _ in range(3):  # each reserves the highest cost, and gives almost all of it back
+        await ask()
+    with pytest.raises(TotalLimitError):  # three real costs leave no room for a fourth
+        await ask()
+
+    assert sum(row.cost_usd for row in await read_rows(sessions)) == SMALL_COST * 3
+
+
+async def test_total_limit_counts_only_today(sessions: Sessions, user_id: UUID) -> None:
+    midnight = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    provider = FakeOpenAI().provider()
+    guard = CostGuard(sessions, PLENTY, RESERVED.cost)
+    await guard.reserve(provider, RESERVED, operation="chat", user_id=user_id)
+
+    async with sessions() as session:
+        await session.execute(
+            text("UPDATE usage_logs SET created_at = :when"),
+            {"when": midnight - timedelta(seconds=1)},
+        )
+        await session.commit()
+
+    await guard.reserve(provider, RESERVED, operation="chat", user_id=user_id)
+
+
+async def test_without_a_total_limit_only_the_limit_of_each_user_counts(
+    sessions: Sessions, user_id: UUID
+) -> None:
+    other_id = await add_user(sessions, "b@example.com")
+    provider = FakeOpenAI().provider()
+    guard = CostGuard(sessions, RESERVED.cost)
+
+    await guard.reserve(provider, RESERVED, operation="chat", user_id=user_id)
+    await guard.reserve(provider, RESERVED, operation="chat", user_id=other_id)
+
+    assert len(await read_rows(sessions)) == 2
+
+
+async def test_work_of_several_calls_is_refused_early_if_the_server_has_no_room(
+    sessions: Sessions, user_id: UUID
+) -> None:
+    provider = FakeOpenAI().provider()
+    guard = CostGuard(sessions, PLENTY, RESERVED.cost * 2)
+
+    await guard.check_total(user_id, RESERVED.cost * 2)  # fits exactly
+    with pytest.raises(TooExpensiveError) as never:
+        await guard.check_total(user_id, RESERVED.cost * 3)
+    assert never.value.possible_tomorrow is False
+
+    reservation = await guard.reserve(provider, RESERVED, operation="chat", user_id=None)
+    await guard.check_total(user_id, RESERVED.cost * 2)  # a reservation is not counted here
+    await guard.settle(reservation, RESERVED, 1, is_estimate=False)
+    with pytest.raises(TooExpensiveError) as today:
+        await guard.check_total(user_id, RESERVED.cost * 2)
+    assert today.value.possible_tomorrow is True
+
+
+async def test_server_at_its_limit_answers_a_clear_429(sessions: Sessions, user_id: UUID) -> None:
+    tracer = LLMTracer(None, capture_content=False)
+    guard = CostGuard(sessions, PLENTY, Decimal("0.00000001"))
+    service = LLMService(FakeOpenAI().provider(), tracer, guard)
+    app: FastAPI = create_app()
+
+    @app.get("/ask")
+    async def ask() -> str:
+        return (await service.complete(MESSAGES, operation="chat", user_id=user_id)).text
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/ask")
+
+    assert response.status_code == 429
+    assert response.json()["code"] == "service_limit_reached"
+    assert int(response.headers["Retry-After"]) > 0

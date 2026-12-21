@@ -68,12 +68,15 @@ class ChatHistoryService:
         self._session_factory = session_factory
 
     async def list_sessions(
-        self, user_id: UUID, limit: int, cursor: str | None
+        self, user_id: UUID, limit: int, cursor: str | None, *, visitor_id: UUID | None = None
     ) -> ChatSessionListResponse:
+        """`visitor_id` is the login of a demo account. It gets only its own conversations."""
         after = None if cursor is None else decode_cursor(cursor)
         async with self._session_factory() as session:
             # One more than needed, to know if there is another page.
-            found = await ChatRepository(session).list_sessions(user_id, limit + 1, after=after)
+            found = await ChatRepository(session).list_sessions(
+                user_id, limit + 1, visitor_id=visitor_id, after=after
+            )
         page = found[:limit]
         return ChatSessionListResponse(
             items=[ChatSessionResponse.model_validate(chat) for chat in page],
@@ -83,24 +86,35 @@ class ChatHistoryService:
         )
 
     async def get_session(
-        self, user_id: UUID, session_id: UUID, limit: int, cursor: UUID | None
+        self,
+        user_id: UUID,
+        session_id: UUID,
+        limit: int,
+        cursor: UUID | None,
+        *,
+        visitor_id: UUID | None = None,
     ) -> ChatHistoryResponse:
         """Raises ChatNotFoundError or InvalidCursorError.
 
         Here the cursor is the ID of a message. Its sequence stays secret, because that
-        number counts the messages of all users.
+        number counts the messages of all users. A conversation of another login of the
+        same demo account does not exist for this one: the same error as for a wrong ID.
         """
         async with self._session_factory() as session:
             repository = ChatRepository(session)
-            chat = await repository.get(user_id, session_id)
+            chat = await repository.get(user_id, session_id, visitor_id=visitor_id)
             if chat is None:
                 raise ChatNotFoundError
             before = None
             if cursor is not None:
-                before = await repository.find_sequence(user_id, session_id, cursor)
+                before = await repository.find_sequence(
+                    user_id, session_id, cursor, visitor_id=visitor_id
+                )
                 if before is None:
                     raise InvalidCursorError
-            found = await repository.list_messages(user_id, session_id, limit + 1, before=before)
+            found = await repository.list_messages(
+                user_id, session_id, limit + 1, visitor_id=visitor_id, before=before
+            )
             page = found[:limit]
             # One question for the whole page. Filtered by the owner, like every question
             # about documents: a document of somebody else counts as deleted here.

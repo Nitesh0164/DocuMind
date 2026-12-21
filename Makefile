@@ -5,7 +5,9 @@
 .PHONY: help install hooks dev dev-backend dev-frontend test test-integration test-all \
 	coverage-services lint migrate migration infra up up-backend watch down \
 	prod-secrets prod-build prod-up prod-down prod-ps prod-logs prod-backup prod-restore \
-	prod-proxy-check prod-smoke
+	prod-proxy-check prod-smoke prod-account prod-password prod-seed \
+	demo-build demo-up demo-down demo-ps demo-logs demo-backup demo-smoke \
+	demo-account demo-password demo-seed
 
 UV := uv --directory backend run
 # Every file in app/services must be tested at least this much, in percent. The total of
@@ -17,7 +19,13 @@ NPM := npm --prefix frontend
 PROD_ENV_FILE ?= .env.prod
 # The backup scripts read it from their environment.
 export PROD_ENV_FILE
-PROD := docker compose --env-file $(PROD_ENV_FILE) -f docker-compose.prod.yml
+# A second Compose file on top of the first. Empty everywhere but on the demo server.
+PROD_EXTRA_FILE ?=
+export PROD_EXTRA_FILE
+PROD := docker compose --env-file $(PROD_ENV_FILE) -f docker-compose.prod.yml \
+	$(if $(PROD_EXTRA_FILE),-f $(PROD_EXTRA_FILE))
+# The demo server: the production targets with its settings and with Caddy in front.
+DEMO := $(MAKE) PROD_ENV_FILE=.env.demo PROD_EXTRA_FILE=docker-compose.demo.yml
 PROXY_CHECK := docker compose -f deploy/proxy-check/docker-compose.yml
 
 help:
@@ -46,6 +54,12 @@ help:
 	@echo make prod-restore from=backups/NAME - production: replace all data by a backup
 	@echo make prod-proxy-check - check the production nginx with a stand-in API, no cost
 	@echo make prod-smoke   - production: ask the running stack if it works and is locked down
+	@echo make prod-account email=.. name=.. role=user/admin/demo - production: make an account
+	@echo make prod-password email=.. - production: give an account a new password
+	@echo make prod-seed email=..     - production: give the sample PDFs to an account
+	@echo make demo-up      - demo server: the stack with HTTPS in front, see docs/demo-server.md
+	@echo make demo-build, demo-down, demo-ps, demo-logs, demo-backup, demo-smoke,
+	@echo "     demo-account, demo-password, demo-seed - demo server: as the prod- targets"
 
 install:
 	uv --directory backend sync
@@ -157,3 +171,56 @@ prod-proxy-check:
 # Needs prod-up first. With another port: make prod-smoke url=http://127.0.0.1:8088
 prod-smoke:
 	sh deploy/smoke.sh $(url)
+
+# --- Accounts (the stack must be running). docs/demo-server.md ---
+
+# Asks for the password twice and does not show it. It is never an argument: arguments
+# stay in the history of the shell and in the list of processes.
+#   make prod-account email=me@example.com name="My Name" role=admin
+prod-account:
+	$(PROD) exec api python -m app.manage create-account \
+		--email "$(email)" --name "$(name)" --role "$(role)"
+
+#   make prod-password email=me@example.com
+prod-password:
+	$(PROD) exec api python -m app.manage set-password --email "$(email)"
+
+# Gives the PDFs in sample_data/ to an account, each once. The worker then reads them,
+# and that asks OpenAI for embeddings: a small paid call for every new file.
+#   make prod-seed email=demo@example.com
+prod-seed:
+	$(PROD) run --rm --no-deps --volume ./sample_data:/samples:ro api \
+		python -m app.manage seed --email "$(email)" --folder /samples
+
+# --- The demo server: .env.demo and docker-compose.demo.yml on top. ---
+
+demo-build:
+	$(DEMO) prod-build
+
+demo-up:
+	$(DEMO) prod-up
+
+demo-down:
+	$(DEMO) prod-down
+
+demo-ps:
+	$(DEMO) prod-ps
+
+demo-logs:
+	$(DEMO) prod-logs
+
+demo-backup:
+	$(DEMO) prod-backup
+
+# First through nginx on the machine itself, then from outside: make demo-smoke url=https://NAME
+demo-smoke:
+	$(DEMO) prod-smoke url=$(url)
+
+demo-account:
+	$(DEMO) prod-account email="$(email)" name="$(name)" role="$(role)"
+
+demo-password:
+	$(DEMO) prod-password email="$(email)"
+
+demo-seed:
+	$(DEMO) prod-seed email="$(email)"

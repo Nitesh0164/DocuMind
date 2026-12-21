@@ -122,6 +122,13 @@ class Settings(BaseSettings):
     openai_model: OpenAIModel = "gpt-6-luna"
     # What one user may spend on model calls per day (UTC), in dollars.
     daily_cost_limit_usd: Annotated[Decimal, Field(gt=0)] = Decimal("0.025")
+    # What all users together may spend per day (UTC), in dollars. Not set: no such limit,
+    # only the one above for each user. A public demo sets it, because its owner pays.
+    daily_cost_limit_total_usd: Annotated[Decimal, Field(gt=0)] | None = None
+
+    # False: nobody can make an account, neither with a password nor with Google. The
+    # owner makes the accounts then: `python -m app.manage create-account`.
+    registration_enabled: bool = True
 
     # Optional. Without both keys nothing is sent to Langfuse.
     langfuse_public_key: str | None = None
@@ -262,6 +269,7 @@ class Settings(BaseSettings):
         "langfuse_secret_key",
         "tavily_api_key",
         "google_client_id",
+        "daily_cost_limit_total_usd",
         mode="before",
     )
     @classmethod

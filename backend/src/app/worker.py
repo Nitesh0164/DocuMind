@@ -1,6 +1,7 @@
 """Background worker. docker-compose.yml has the command that starts it."""
 
 import asyncio
+from datetime import timedelta
 from typing import Any, ClassVar
 from uuid import UUID
 
@@ -29,6 +30,7 @@ from app.services.llm import LLMService
 from app.services.media_texts import MediaTexts
 from app.services.transcription import TranscriptionService
 from app.services.video_description import VideoDescriber
+from app.services.visitor_chats import VisitorChats
 from app.storage.local import LocalStorage
 from app.vectorstore.chroma import COLLECTION_FAMILY, ChromaStore, collection_name
 
@@ -87,6 +89,16 @@ async def queue_cleanups(ctx: Context) -> None:
     await cleanup.queue_due(JobQueue(ctx["redis"]))
 
 
+async def remove_ended_visits(ctx: Context) -> None:
+    """Remove the chats of logins to a demo account that have ended. Nobody can open
+    them any more: all tokens of such a login have expired."""
+    chats: VisitorChats = ctx["visitor_chats"]
+    settings = get_settings()
+    await chats.remove_ended(
+        timedelta(days=settings.refresh_token_days, minutes=settings.access_token_minutes)
+    )
+
+
 async def start(ctx: Context) -> None:
     """Runs once, before the first job. Nothing connects yet."""
     settings = get_settings()
@@ -96,7 +108,8 @@ async def start(ctx: Context) -> None:
     ctx["tracer"] = LLMTracer(
         create_langfuse_client(settings), capture_content=settings.langfuse_capture_content
     )
-    guard = CostGuard(sessions, settings.daily_cost_limit_usd)
+    # The same two limits as in the API: an upload costs money in this process.
+    guard = CostGuard(sessions, settings.daily_cost_limit_usd, settings.daily_cost_limit_total_usd)
     llm = LLMService(OpenAIProvider(ctx["openai"], settings.openai_model), ctx["tracer"], guard)
     texts = MediaTexts(sessions)
     speech = TranscriptionService(OpenAITranscription(ctx["openai"]), ctx["tracer"], guard)
@@ -120,6 +133,7 @@ async def start(ctx: Context) -> None:
         locks=locks,
     )
     ctx["cleanup"] = DocumentCleanupService(sessions, storage, vectors, locks)
+    ctx["visitor_chats"] = VisitorChats(sessions)
 
 
 async def stop(ctx: Context) -> None:
@@ -163,6 +177,8 @@ class WorkerSettings:
         cron(requeue_waiting, second=0, run_at_startup=True, timeout=30),
         # Half a minute apart from the other one.
         cron(queue_cleanups, second=30, run_at_startup=True, timeout=30),
+        # Once an hour is enough: an ended chat can be opened by nobody.
+        cron(remove_ended_visits, minute=17, second=15, run_at_startup=True, timeout=60),
     ]
     on_startup = start
     on_shutdown = stop

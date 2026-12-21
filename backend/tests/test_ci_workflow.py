@@ -407,4 +407,53 @@ def test_dependabot_looks_monthly_at_actions_and_images_only() -> None:
     assert set(updates) == {"github-actions", "docker", "docker-compose"}
     for entry in updates.values():
         assert entry["schedule"] == {"interval": "monthly"}
-    assert set(updates["docker"]["directories"]) == {"/backend", "/frontend", "/deploy/chroma"}
+    assert set(updates["docker"]["directories"]) == {
+        "/backend",
+        "/frontend",
+        "/deploy/chroma",
+        "/deploy/caddy",
+    }
+
+
+def ignored_by_dependabot(ecosystem: str) -> list[dict[str, Any]]:
+    config = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text(encoding="utf-8"))
+    (entry,) = [e for e in config["updates"] if e["package-ecosystem"] == ecosystem]
+    rules: list[dict[str, Any]] = entry["ignore"]
+    return rules
+
+
+def test_dependabot_leaves_the_image_of_the_local_model_to_a_person() -> None:
+    """The tag is a nightly build and CI never starts it: a green check would prove nothing."""
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    llama = compose["services"]["llama"]
+
+    # The rule names exactly the image of that service, without the registry and the tag.
+    image = llama["image"].removeprefix("ghcr.io/").split(":")[0]
+    assert image == "ggml-org/llama.cpp"
+    # No update-types: every update of it is ignored, also a new checksum.
+    assert {"dependency-name": image} in ignored_by_dependabot("docker-compose")
+    # It stays pinned and optional, so nothing changes it by itself.
+    assert re.search(r"@sha256:[0-9a-f]{64}$", llama["image"])
+    assert llama["profiles"] == ["local"]
+    # Where a person finds how to update it.
+    readme = (ROOT / "finetune/README.md").read_text(encoding="utf-8")
+    assert "### The version of llama-server" in readme
+
+
+def test_dependabot_ignores_nothing_else_than_before() -> None:
+    """One rule was added for the local model. All others are what they were."""
+    assert ignored_by_dependabot("docker") == [
+        {
+            "dependency-name": "python",
+            "update-types": ["version-update:semver-major", "version-update:semver-minor"],
+        },
+        {"dependency-name": "node", "update-types": ["version-update:semver-major"]},
+        {"dependency-name": "chromadb/chroma"},
+        {"dependency-name": "astral-sh/uv"},
+    ]
+    assert ignored_by_dependabot("docker-compose") == [
+        {"dependency-name": "*", "update-types": ["version-update:semver-major"]},
+        {"dependency-name": "python", "update-types": ["version-update:semver-minor"]},
+        {"dependency-name": "chromadb/chroma"},
+        {"dependency-name": "ggml-org/llama.cpp"},
+    ]

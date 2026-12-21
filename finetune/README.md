@@ -374,6 +374,22 @@ model file stays in `models/`.
 If the laptop gets slow while the model runs, stop llama-server first. An answer that needs more than 120
 seconds ends with the error "llm_unavailable", and no other model answers in its place.
 
+### The version of llama-server
+
+`docker-compose.yml` names the image of llama-server by its checksum. The tag `server` is a nightly build:
+it has no version number and changes every day. Dependabot is told to leave this image alone
+(`.github/dependabot.yml`), because CI never starts llama-server, so a green check would say nothing about
+a new build.
+
+Update it by hand, and only when the local model is evaluated again:
+
+1. Read the checksum of the newest build, without downloading it:
+   `docker buildx imagetools inspect ghcr.io/ggml-org/llama.cpp:server`
+2. Put that checksum into the `image:` line of the service `llama` in `docker-compose.yml`.
+3. Start llama-server (Step 2) and run the comparison of Step 4 again. A new build can read the chat
+   template or the settings differently, so the old numbers do not count for it.
+4. Commit the new checksum together with the new results.
+
 ### Step 3: Try the model as a developer
 
 `LOCAL_MODEL_EXPERIMENTAL=true` offers the model only to users with the role `admin`. The app has no page

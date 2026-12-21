@@ -235,3 +235,19 @@ blockers that were added since, are in the table at the end of
 - `tests/test_rate_limit_routes.py`: the limit, and 503 without Redis.
 - Frontend: `documents.test.tsx` (dialog, cancel, errors, one request), `history.test.tsx`
   (deleted sources), `admin.test.tsx` (clean-ups).
+
+## The closed demo server (Phase 10.3)
+
+For the demo server of [demo-server.md](demo-server.md) the owner has **deferred case 1
+and accepted it in writing** (2026-12-20). The reasons that make this safe enough there,
+and only there:
+
+- Nobody can register. The owner makes every account by hand.
+- The demo account is shared and holds only the made-up samples of `sample_data/`. It
+  cannot upload, so no visitor can put personal data into a document.
+- What a visitor types into the chat is kept apart from other visitors and removed by
+  the server 7 days and 15 minutes after its last use.
+- The owner can close an account at once (`app.manage set-active`), and removing the
+  machine removes everything.
+
+Before the app is open to the public, case 1 must be built.

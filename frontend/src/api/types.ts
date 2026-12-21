@@ -11,7 +11,8 @@ export interface User {
   email: string
   /** null for accounts from before we asked for it */
   full_name: string | null
-  role: 'user' | 'admin'
+  /** 'demo': one account for many visitors. It reads and asks, and changes no document. */
+  role: 'user' | 'admin' | 'demo'
   created_at: string
 }
 

@@ -2,13 +2,16 @@
 
 import json
 from collections.abc import AsyncIterator
+from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.api.dependencies import get_session
+from app.api.dependencies import get_auth_service, get_registration_enabled, get_session
+from app.core.config import get_settings
 from app.main import create_app
 from app.schemas.auth import RegisterRequest
+from app.services.auth import AuthService
 
 GOOD = {"full_name": "Anna Muster", "email": "a@example.com", "password": "correct horse battery"}
 
@@ -129,3 +132,45 @@ async def test_half_a_character_in_a_name_is_refused(client: AsyncClient) -> Non
 )
 def test_names_of_all_kinds_are_accepted(sent: str, saved: str) -> None:
     assert RegisterRequest.model_validate(GOOD | {"full_name": sent}).full_name == saved
+
+
+# --- a server that accepts no new accounts ---
+
+
+class NoDatabase:
+    """Any question to the database fails the test."""
+
+    def __getattr__(self, name: str) -> object:
+        raise AssertionError(f"the database was asked: {name}")
+
+
+async def test_closed_server_answers_403_to_the_registration_form() -> None:
+    app = create_app()
+    settings = get_settings().model_copy(update={"registration_enabled": False})
+    database: Any = NoDatabase()
+    app.dependency_overrides[get_auth_service] = lambda: AuthService(database, database, settings)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test/api/v1/auth"
+    ) as client:
+        response = await client.post("/register", json=GOOD)
+
+    assert response.status_code == 403
+    assert response.json()["code"] == "registration_closed"
+    assert GOOD["password"] not in response.text
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_page_is_told_whether_new_accounts_can_be_made(enabled: bool) -> None:
+    app = create_app()
+    app.dependency_overrides[get_registration_enabled] = lambda: enabled
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test/api/v1/auth"
+    ) as client:
+        response = await client.get("/providers")
+
+    assert response.json() == {"google": None, "registration": enabled}
+
+
+def test_registration_is_open_unless_the_owner_closes_it() -> None:
+    assert get_settings().registration_enabled is True
+    assert get_registration_enabled() is True

@@ -307,17 +307,22 @@ class ChatService:
         session_id: UUID | None,
         model: ModelChoice = "default",
         role: UserRole | None = None,
+        *,
+        visitor_id: UUID | None = None,
     ) -> AsyncGenerator[ChatText | ChatDone]:
         """Yield pieces of the answer, then ChatDone. Use it with aclosing().
 
         Problems that are known before the first text are raised before the first event.
         `role` is the role of the user. Without it, an experimental model is refused.
+        `visitor_id` is the login of a demo account: the conversation belongs to it.
         """
         # First: a search that nobody can answer would cost money.
         llm = self._choose(model, role)
         if session_id is not None:
             async with self._session_factory() as session:
-                if not await ChatRepository(session).exists(user_id, session_id):
+                if not await ChatRepository(session).exists(
+                    user_id, session_id, visitor_id=visitor_id
+                ):
                     raise ChatNotFoundError
 
         # Marks the usage rows of this answer. Never from the client, so it is unique.
@@ -331,7 +336,13 @@ class ChatService:
                 # No search and no model: neither an embedding nor an answer is paid for.
                 # Saved before the text is sent, so the user never sees an unsaved answer.
                 done = await self._answer_again(
-                    user_id, session_id, question, cached, execution_id, started_at
+                    user_id,
+                    session_id,
+                    question,
+                    cached,
+                    execution_id,
+                    started_at,
+                    visitor_id=visitor_id,
                 )
                 yield ChatText(text=cached.content)
                 yield done
@@ -391,6 +402,7 @@ class ChatService:
                 text_removed=citations.dropped,
             ),
             sources,
+            visitor_id=visitor_id,
         )
         # After saving: the user has paid for the answer, so nothing may stop it now.
         cost, is_estimate = await self._read_cost(user_id, execution_id)
@@ -475,6 +487,8 @@ class ChatService:
         cached: CachedAnswer,
         execution_id: str,
         started_at: float,
+        *,
+        visitor_id: UUID | None,
     ) -> ChatDone:
         """Save the question with the cached answer as a new message, and record its cost: 0."""
         done = await self._save(
@@ -488,6 +502,7 @@ class ChatService:
                 model=cached.model,
             ),
             cached.sources,
+            visitor_id=visitor_id,
         )
         await self._record_cache_hit(user_id, cached.model, execution_id, started_at)
         logger.info(
@@ -553,6 +568,7 @@ class ChatService:
         model: ModelChoice = "default",
         *,
         web_search: bool = False,
+        visitor_id: UUID | None = None,
     ) -> AsyncGenerator[ChatStep | ChatText | AgentDone]:
         """Yield a ChatStep after each tool, the answer in one piece, then AgentDone.
 
@@ -571,7 +587,9 @@ class ChatService:
             raise WebSearchNotAvailableError
         if session_id is not None:
             async with self._session_factory() as session:
-                if not await ChatRepository(session).exists(user_id, session_id):
+                if not await ChatRepository(session).exists(
+                    user_id, session_id, visitor_id=visitor_id
+                ):
                     raise ChatNotFoundError
 
         execution_id = uuid4().hex  # never from the client, so it is unique
@@ -600,7 +618,7 @@ class ChatService:
             steps=[step.model_dump(mode="json") for step in steps],
             text_removed=result.text_removed,
         )
-        chat_id = await self._store(user_id, session_id, question, answer)
+        chat_id = await self._store(user_id, session_id, question, answer, visitor_id=visitor_id)
         # After saving: the user has paid for the answer, so nothing may stop it now.
         cost, is_estimate = await self._read_cost(user_id, execution_id)
         logger.info(
@@ -644,8 +662,10 @@ class ChatService:
         question: str,
         answer: Message,
         sources: list[ChatSource],
+        *,
+        visitor_id: UUID | None,
     ) -> ChatDone:
-        chat_id = await self._store(user_id, session_id, question, answer)
+        chat_id = await self._store(user_id, session_id, question, answer, visitor_id=visitor_id)
         return ChatDone(
             session_id=chat_id,
             message_id=answer.id,
@@ -656,16 +676,24 @@ class ChatService:
         )
 
     async def _store(
-        self, user_id: UUID, session_id: UUID | None, question: str, answer: Message
+        self,
+        user_id: UUID,
+        session_id: UUID | None,
+        question: str,
+        answer: Message,
+        *,
+        visitor_id: UUID | None,
     ) -> UUID:
         """Save the question and the answer in one transaction. Return the ID of the chat."""
         async with self._session_factory() as session:
             repository = ChatRepository(session)
             if session_id is None:
                 title = " ".join(question.split())[:TITLE_LENGTH]
-                chat = ChatSession(user_id=user_id, title=title)
+                chat = ChatSession(user_id=user_id, visitor_id=visitor_id, title=title)
                 await repository.add(chat)
-            elif (existing := await repository.lock(user_id, session_id)) is not None:
+            elif (
+                existing := await repository.lock(user_id, session_id, visitor_id=visitor_id)
+            ) is not None:
                 chat = existing
             else:
                 raise ChatNotFoundError

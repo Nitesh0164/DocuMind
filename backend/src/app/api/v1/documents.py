@@ -6,7 +6,12 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 
-from app.api.dependencies import CurrentUser, DocumentServiceDep, UploadingUser
+from app.api.dependencies import (
+    CurrentUser,
+    DocumentServiceDep,
+    FullUploadingUser,
+    FullUser,
+)
 from app.api.rate_limits import DOCUMENT_DELETE, GENERAL, UPLOAD
 from app.api.uploads import UPLOAD_BODY, receive_file
 from app.api.v1.auth import RATE_LIMITED, errors
@@ -34,6 +39,7 @@ router = APIRouter(prefix="/documents", tags=["documents"], responses=RATE_LIMIT
         200: {"model": DocumentResponse, "description": "You have already uploaded this file"},
         **errors(
             HTTPStatus.UNAUTHORIZED,
+            HTTPStatus.FORBIDDEN,
             HTTPStatus.REQUEST_TIMEOUT,
             HTTPStatus.CONFLICT,
             HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
@@ -44,12 +50,13 @@ router = APIRouter(prefix="/documents", tags=["documents"], responses=RATE_LIMIT
     },
 )
 async def upload_document(
-    user: UploadingUser, request: Request, response: Response, service: DocumentServiceDep
+    user: FullUploadingUser, request: Request, response: Response, service: DocumentServiceDep
 ) -> Document:
     """Upload a PDF, PNG, JPG or MP4 in the form field "file".
 
     You get a 409 with the code `document_limit_reached` if you have as many documents as
     one user may have. A file that you have uploaded before is still answered with 200.
+    A demo account gets a 403 with the code `demo_read_only`.
     """
     async with receive_file(request) as file:
         document, is_new = await service.upload(user.id, file.filename or "", file.file)
@@ -98,13 +105,14 @@ async def get_document(
     response_class=Response,
     responses=errors(
         HTTPStatus.UNAUTHORIZED,
+        HTTPStatus.FORBIDDEN,
         HTTPStatus.NOT_FOUND,
         HTTPStatus.UNPROCESSABLE_ENTITY,
         HTTPStatus.SERVICE_UNAVAILABLE,
     ),
 )
 async def delete_document(
-    document_id: UUID, user: CurrentUser, service: DocumentServiceDep
+    document_id: UUID, user: FullUser, service: DocumentServiceDep
 ) -> Response:
     """Delete one of your documents. This cannot be undone.
 
@@ -112,7 +120,8 @@ async def delete_document(
     search data are erased from the server shortly afterwards. Answers in your chats stay
     as they are, with the sources that they name.
 
-    You get a 404 if the document is not yours, or deleted already.
+    You get a 404 if the document is not yours, or deleted already. A demo account gets
+    a 403 with the code `demo_read_only`.
     """
     await service.delete(user.id, document_id)
     return Response(status_code=HTTPStatus.NO_CONTENT)

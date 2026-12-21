@@ -58,6 +58,9 @@ x-backend: &backend
     REFRESH_TOKEN_DAYS: ${REFRESH_TOKEN_DAYS:-7}
     OPENAI_MODEL: ${OPENAI_MODEL:-gpt-6-luna}
     DAILY_COST_LIMIT_USD: ${DAILY_COST_LIMIT_USD:-0.025}
+    # Empty means: no limit for all users together.
+    DAILY_COST_LIMIT_TOTAL_USD: ${DAILY_COST_LIMIT_TOTAL_USD:-}
+    REGISTRATION_ENABLED: ${REGISTRATION_ENABLED:-true}
     LANGFUSE_HOST: ${LANGFUSE_HOST:-https://cloud.langfuse.com}
     LANGFUSE_CAPTURE_CONTENT: ${LANGFUSE_CAPTURE_CONTENT:-false}
     UPLOAD_DIR: /app/uploads

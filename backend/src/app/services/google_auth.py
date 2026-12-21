@@ -25,6 +25,7 @@ from app.core.logging import get_logger
 from app.models import User, UserRole
 from app.repositories.user import DuplicateEmailError, DuplicateGoogleAccountError
 from app.schemas.auth import FullName, TokenPairResponse
+from app.services.auth import RegistrationClosedError
 from app.services.google_identity import GoogleIdentity, GoogleTokenError
 from app.services.google_nonce import IssuedNonce
 
@@ -100,12 +101,15 @@ class GoogleAuthService:
         transaction: Transaction,
         google: GoogleSignIn,
         tokens: TokenIssuer,
+        *,
+        registration_enabled: bool = True,
     ) -> None:
         self._users = users
         self._transaction = transaction
         self._verifier = google.verifier
         self._nonces = google.nonces
         self._tokens = tokens
+        self._registration_enabled = registration_enabled
 
     async def start(self) -> IssuedNonce:
         """The first step of every login with Google. Raises GoogleUnavailableError."""
@@ -125,7 +129,7 @@ class GoogleAuthService:
         counts new accounts for an address there, like for the registration form.
 
         Raises GoogleTokenError, GoogleEmailNotVerifiedError, GoogleNonceError,
-        GoogleAccountExistsError or GoogleUnavailableError.
+        GoogleAccountExistsError, RegistrationClosedError or GoogleUnavailableError.
         """
         identity = await self._verifier.verify(credential)
         # Only now: a token that Google did not sign for us must not be able to use up
@@ -144,6 +148,12 @@ class GoogleAuthService:
     async def _register(
         self, identity: GoogleIdentity, before_new_account: Callable[[], Awaitable[None]]
     ) -> User:
+        if not self._registration_enabled:
+            # A first login with Google would make an account, so it is a registration.
+            # Accounts that are connected with Google already never come here. Refused
+            # before the email is looked up: the answer must not say which emails exist.
+            logger.warning("google_login_failed", reason="registration_closed")
+            raise RegistrationClosedError
         taken = await self._users.get_by_email(identity.email)
         if taken is not None:
             if taken.google_sub != identity.subject:

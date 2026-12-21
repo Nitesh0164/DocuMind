@@ -1,4 +1,4 @@
-import { Link, useLocation, useNavigate } from 'react-router'
+import { Link, Navigate, useLocation, useNavigate } from 'react-router'
 import { logIn, register } from '@/api/auth'
 import { usePageTitle } from '@/lib/usePageTitle'
 import { AuthForm } from './AuthForm.tsx'
@@ -9,6 +9,7 @@ import { GoogleSignIn } from './google/GoogleSignIn.tsx'
 import { getLoginState, type LoginPageState } from './login-state.ts'
 import { PasswordStrengthMeter } from './PasswordStrengthMeter.tsx'
 import { useAuthForm } from './useAuthForm.ts'
+import { useAuthProviders } from './useAuthProviders.ts'
 import {
   checkConfirmation,
   checkEmail,
@@ -21,6 +22,7 @@ export function RegisterPage() {
   usePageTitle('Create an account')
   const location = useLocation()
   const navigate = useNavigate()
+  const isClosed = useAuthProviders()?.registration === false
 
   const { formProps, getFieldProps, values } = useAuthForm({
     initialValues: { fullName: '', email: '', password: '', confirmation: '' },
@@ -45,6 +47,10 @@ export function RegisterPage() {
       }
     },
   })
+
+  // A server on which only the owner makes accounts. The form would end in an error, and
+  // the server refuses it anyway: this only saves the visitor from filling it in.
+  if (isClosed) return <Navigate to="/login" replace state={location.state} />
 
   return (
     <AuthLayout panel={<RegisterPanel />}>
