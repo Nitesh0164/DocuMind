@@ -178,9 +178,15 @@ Phase 10 — Ship (feat/ship)
 
 &#x20;    test, build), docker build; run on PRs and main.
 
-10.3 Deploy on Render: API + worker as web/background services, Postgres,
+10.3 Deploy on one cloud VM: the production compose stack as it is, Caddy and a
 
-&#x20;    Redis (Key Value), frontend as Static Site. Seed demo user + sample docs.
+&#x20;    free DuckDNS name for HTTPS, an optional closed demo mode (no registration,
+
+&#x20;    read-only demo role, total cost limit). Done on 2026-12-21 on Azure for
+
+&#x20;    Students: paid from student credit, so not free for ever. The first plan
+
+&#x20;    was Render. It was not used: see docs/deployment.md.
 
 
 

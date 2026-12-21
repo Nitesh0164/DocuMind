@@ -8179,3 +8179,172 @@ gh pr close 17 --comment "Ignored on purpose: this image is updated by hand with
 - Dependabot reads its file only from `main`. The rule works after the merge. Until
   then #17 stays open, and closing it is the owner's step.
 - **Not verified:** that Dependabot honours the rule. That shows in its next monthly run.
+
+## 2026-12-21 — Phase 10.3c and 10.3d: the server at Azure, and the documents that describe it
+
+**Built:** No code. The owner deployed DocuMind on a machine at Azure (10.3c, their own
+steps). This step (10.3d) makes the documents say what really runs: Azure and not Oracle,
+paid from student credit and not free, open for registration and not a closed demo.
+
+**Files:** `docs/demo-server.md` (rewritten), `docs/deployment.md` (intro, files, HTTPS,
+the new numbers of CI, a new table of open points), `docs/data-lifecycle.md` (an update at
+the end), `docs/README.md`, `PLAN.md` (the line of 10.3), `CLAUDE.md` (the line "Infra").
+
+**How it works:**
+- **What the owner reported:** Azure for Students, Ubuntu 24.04, 2 vCPU, 4 GB memory, 2 GB
+  swap. The production Compose stack with Caddy and a DuckDNS name. Registration, Google
+  sign-in, the agent and Tavily switched on. All seven long-running containers healthy.
+  Tried by hand: upload and processing of documents, answers from documents, an image, a
+  report of the agent.
+- **What I saw from outside**, with seven requests that only read: HTTPS with a
+  certificate that `curl` trusts, HSTS and the page headers, 308 from plain HTTP, health
+  `ok` for the database and Redis, Google offered and registration open, the API
+  description closed (404), 401 without a login, no answer on port 8080.
+- **Three kinds of sentences in the documents.** "Reported by the owner", "seen from
+  outside", and "not recorded here". Nothing is written as a fact that nobody told or
+  measured: not the size name of the machine, not the values of the spending limits on
+  the server, not the cost per day.
+- **The address of the server is in no file.** The documents say `NAME.duckdns.org`. The
+  owner decides where the real one is published.
+- **The table of open points was written again** for the server as it runs. A closed demo
+  had closed some points. An open server opens them again.
+
+**Key concepts:**
+- **Open server, closed demo:** the same code and the same Compose files. Four switches in
+  `.env.demo` decide: registration, Google, agent, web search.
+- **Student credit:** Azure for Students gives a fixed credit for 12 months. A machine of
+  this size is paid from it. When the credit or the time ends, Azure switches the
+  subscription off. "Free" was the plan with Oracle, not what runs.
+- **Stopped and deallocated:** a machine at Azure that is shut down from inside still
+  costs. Only "stop (deallocate)" in the portal ends the cost of the machine. The disk and
+  a fixed address still cost a little.
+- **Network security group:** the firewall of Azure in front of the machine. Oracle has a
+  second one on the machine itself. Azure's Ubuntu image has none switched on.
+- **Evidence levels:** a test with a stand-in, a run by hand in development, a run by hand
+  on the server, a request from outside. They prove different things, so the documents
+  name which one it was.
+
+**Decisions:**
+- Rewrite `demo-server.md` around the server that exists. Rejected: keep the Oracle guide
+  and add a note. A reader would follow steps for a machine that nobody built.
+- Keep the Oracle notes as a short part at the end, marked "not used, not tried".
+  Rejected: delete them. The ARM workflow exists because of that plan.
+- Blocker 1 (users cannot be deleted) is written as **open again**. Rejected: leave it as
+  "deferred, accepted". The owner accepted it for a server where nobody can register.
+  That is not this server, and I cannot accept it for them.
+- No cost per day and no size name in the documents. Rejected: a price from a price
+  list. Nobody read the real figure, and CLAUDE.md forbids invented numbers.
+- No change to `deploy/smoke.sh`, although it fails on an open server at its line about
+  registration. This step changes documents only. It is listed as open point 21.
+
+**Commands:**
+```
+curl -sI https://NAME.duckdns.org/ | grep -i -e '^HTTP' -e strict-transport
+curl -s  https://NAME.duckdns.org/api/v1/auth/providers     # what is switched on
+curl -s  https://NAME.duckdns.org/api/v1/health
+gh run list --workflow arm-images.yml --limit 1             # the ARM run of 2026-12-21
+```
+
+**Interview Q&A:**
+1. *Where does DocuMind run, and what does it cost?* On one Linux machine at Azure, as a
+   Docker Compose stack with Caddy in front for HTTPS. The machine is paid from student
+   credit, so it ends when the credit ends. OpenAI is held by a daily limit per user and
+   one for the whole server.
+2. *You planned a closed demo and run an open server. What changed in the risk?* Three
+   things. Anybody can spend up to the limits, so the total limit must be set. Strangers
+   can upload personal files, so backups and deleting accounts matter. And one person can
+   make several accounts, so the limit per account alone holds nothing.
+3. *How do you know that the deployment works?* Not from one source. CI starts the same
+   stack on every change. The owner used four features by hand on the server. Requests
+   from outside showed HTTPS, the headers and the health. What nobody tried, for example
+   videos and a restore, is listed as not verified.
+
+**Gotchas:**
+- **A deferral has a reason, and the reason can go away.** "Users cannot be deleted" was
+  accepted because nobody could register. The switch was turned, and the acceptance in the
+  documents was silently wrong until this step.
+- **`make demo-smoke` fails on the open server** at "registration is open on the demo
+  server". The script was written for the closed demo.
+- **`curl -o /dev/null` fails on this Windows machine** with `MSYS_NO_PATHCONV=1`. The
+  checks wrote to files in the scratch folder.
+- **Dependabot pull request #19** (PostgreSQL, a new checksum of the same tag) is open
+  and green. It is not part of this step.
+- **Not verified on the server:** videos, deleting a document, chat history, the admin
+  page, a login with a real Google account, a web search, a spending limit refusing a real
+  call, the real address of a visitor in the rate limits, a backup and a restore, the
+  renewal of the certificate, a restart of the machine, and the cost per day.
+
+## 2026-12-21 — Phase 11.1: the README
+
+**Built:** `README.md` in the repository root. It says what DocuMind does, how it is
+built, which numbers the evaluations gave, how to run and test it, what protects it, where
+it runs, and what does not work. It has no link to the server and no login.
+
+**Files:** `README.md` (new). `docs/README.md` links to it.
+
+**How it works:**
+- **Every number has a file.** The evaluation tables are read from `evals/results/`. The
+  test counts are from run 50725199160 of GitHub Actions on `main`. No number is rounded
+  up and none is estimated.
+- **Two diagrams in Mermaid.** GitHub draws them from text, so they are reviewed like
+  code. One shows the containers and who may talk to whom. One shows a question, from the
+  rate limit to the saved answer.
+- **A table of evidence.** For each feature: is there an automated test, was it tried by
+  hand in development, and what is known on the server. "Switched on" and "confirmed" are
+  different words in it.
+- **Limitations are a part of their own**, not small print: Markdown reports only, each
+  question alone, citations not verified in detail, a small evaluation, no account
+  deletion, hosting on student credit.
+
+**Key concepts:**
+- **Citation hit and citation support:** the evaluation counts whether the expected page
+  was cited. It does not check that each cited sentence is really said by its source.
+  The second needs a person, or a measure that does not exist here yet.
+- **Stateless questions:** the model gets the system prompt, the question and the
+  passages. Earlier turns are saved and shown, but not sent. So a follow-up question must
+  be complete.
+- **LLM as judge:** a model gives 1 to 5 for correctness. Here it is the same model that
+  answered, which can be kind to itself. The README says so beside the number.
+- **Mermaid:** a text format for diagrams that GitHub renders in Markdown.
+- **Status badge:** a picture that GitHub Actions serves for a workflow. It shows the
+  state of `main` without a claim written by hand.
+
+**Decisions:**
+- The link to the server is left out. The owner asked to approve it first. Rejected: a
+  placeholder link. A dead link looks worse than a plain sentence.
+- No demo video, no screenshots, no licence badge: none of them exists. PLAN.md names a
+  video for 11.1. It is in the roadmap of the README.
+- "Confirmed by hand" is explained as "used once and seen to work". Rejected: "tested".
+  A reader would take that for a repeated, measured test.
+- The fine-tuned model is shown with its failure. Rejected: only the table where it got
+  better. The model card says the facts got worse, and the gate was not passed.
+- Three set-up commands became four (`cp`, `make install`, `make up`, `make migrate`).
+  Rejected: hiding one to match the plan. The tables do not exist without `make migrate`.
+
+**Commands:**
+```
+gh run view 50725199160 --log | grep -E "passed|Total coverage"    # where the test numbers come from
+uv --directory backend run python -c "import json;print(json.load(open('../evals/results/2026-12-16-baseline.json'))['metrics'])"
+```
+
+**Interview Q&A:**
+1. *What are the weak points of your RAG system?* Each question is answered alone, so a
+   follow-up fails. Citations are forced and counted, but not checked sentence by
+   sentence. The evaluation has 20 questions on three made-up PDFs. Scanned PDFs are not
+   read.
+2. *Your evaluation says 14 of 15 good answers. How much do you trust it?* As a signal, not
+   as a proof. It is one run, a small set, and the judge is the answering model. It was
+   good enough to see that 3 passages are worse than 5, and I would not publish it as a
+   benchmark.
+3. *Why does the README list what was not verified?* Because a reviewer finds it anyway.
+   A feature that is switched on is not a feature that was tried. Saying which is which
+   makes the rest of the README believable.
+
+**Gotchas:**
+- **The diagrams were not rendered here.** A tool for that would need a large download.
+  Look at the README on GitHub once: a wrong line shows as an error box.
+- **PLAN.md says "local setup in 3 commands".** The honest count is four.
+- **PLAN.md still names GPT-4o-mini** in its first lines. The app uses `gpt-6-luna`. The
+  plan was not rewritten: only the line of 10.3 changed.
+- **Not done in 11.1:** the live link, a demo video, a licence file. Each needs the
+  owner.
