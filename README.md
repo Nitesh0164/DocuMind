@@ -14,8 +14,7 @@ guessing.
 It is a portfolio project, built phase by phase with tests, evaluations and a real
 deployment. This README says what works, how it was checked, and what is not done.
 
-> **Status.** The app runs on a cloud server with HTTPS. The link is not published here
-> yet. There is no demo video yet.
+ **🚀 Live Demo:** [Open DocuMind](https://documind-rag.duckdns.org) — Deployed on Microsoft Azure with HTTPS..
 
 ## Contents
 
