@@ -1,13 +1,18 @@
 # Deployment: the production stack
 
 Phase 10.1 built a second way to run DocuMind: `docker-compose.prod.yml`. It is for one
-machine with Docker. It is **not deployed anywhere yet**.
+machine with Docker.
 
-Phase 10.3 changed the plan: not Render, but one free cloud machine that runs exactly this
-stack, closed to the public, as a demo for reviewers. [demo-server.md](demo-server.md) is
-its guide, and [the blockers for it](#phase-103-the-demo-server-and-the-blockers) are at
-the end of this file. The [notes about Render](#render-what-does-not-carry-over) stay as
-the record of why.
+**Since 2026-12-21 it runs on a cloud machine at Azure**, with a Caddy container in front
+for HTTPS (`docker-compose.demo.yml`). [demo-server.md](demo-server.md) has the facts of
+that server, the steps to build it again, and what was checked on it.
+[The open points of that server](#phase-103-the-server-and-the-blockers) are at the end of
+this file.
+
+Two earlier plans are kept here as history. Phase 10.3 first named Render: see
+[the notes about Render](#render-what-does-not-carry-over). Then it named a free machine
+at Oracle with a closed demo: the app can still be run that way, but the server is at
+Azure, is paid from student credit, and is open for registration.
 
 Development is untouched: `docker-compose.yml`, `backend/Dockerfile`, `frontend/Dockerfile`
 and `.env` are the same files as before, and the production stack has its own project
@@ -44,6 +49,10 @@ browser ──> 127.0.0.1:8080 ──> frontend (nginx: the built page, security
 | `frontend/Dockerfile.prod` | Builds the page with Node, serves it with nginx. Two stages |
 | `frontend/nginx/` | The nginx configuration: template, page headers, start-up check |
 | `deploy/chroma/Dockerfile` | ChromaDB with a data folder that a non-root user owns |
+| `docker-compose.demo.yml` | On top of the stack: Caddy for HTTPS. `make demo-...` uses both files |
+| `.env.demo.example` | The settings of a closed demo server. Copy to `.env.demo` |
+| `deploy/caddy/` | The image of Caddy and its `Caddyfile` |
+| `.github/workflows/arm-images.yml` | Builds and starts the stack on ARM. Started by hand |
 | `deploy/backup.sh`, `deploy/restore.sh` | Save and bring back all three stores together |
 | `deploy/smoke.sh` | Asks the running stack whether it works and is locked down |
 | `deploy/proxy-check/` | nginx with a stand-in API, for `make prod-proxy-check` |
@@ -186,7 +195,9 @@ Checked on the running stack:
 ## HTTPS and HSTS
 
 Nothing in this stack speaks HTTPS. Put something in front that does: a reverse proxy on
-the same machine (then keep `PUBLISH_ADDRESS=127.0.0.1`), or a load balancer.
+the same machine (then keep `PUBLISH_ADDRESS=127.0.0.1`), or a load balancer. The server
+at Azure uses the first way: `docker-compose.demo.yml` adds Caddy and sets both values
+below ([demo-server.md](demo-server.md)).
 
 HSTS tells a browser to use only HTTPS for this host for a year. Sent over plain HTTP on
 `localhost` it could lock a developer out of other local apps, so two things must both be
@@ -295,9 +306,12 @@ volumes, throwaway secrets, an OpenAI key that is not real). No paid call was ma
 | Backup, delete the data, restore | all three stores identical to the backup moment; junk added after the backup is gone; login works |
 | Development after the test | six containers healthy, all seven tables identical to before |
 
-Not checked: a real answer from OpenAI through this stack (no paid calls), Google sign-in
-in production (it needs the public address), a real HTTPS proxy in front, and a Linux
-server (the test machine is Windows with Docker Desktop).
+Not checked in Phase 10.1: a real answer from OpenAI through this stack (no paid calls),
+Google sign-in in production (it needs the public address), a real HTTPS proxy in front,
+and a Linux server (the test machine is Windows with Docker Desktop). Since 2026-12-21 a
+Linux server with real HTTPS answers real questions:
+[demo-server.md](demo-server.md#what-was-checked-and-what-was-not) says what was tried on
+it. A login with a real Google account is still not recorded.
 
 Memory when idle: API 148 MB, worker 123 MB, PostgreSQL 49 MB, ChromaDB 15 MB, nginx
 13 MB, Redis 4 MB.
@@ -331,7 +345,12 @@ hand. It deploys nothing and pushes no image. Six jobs, five of them side by sid
 | Production images, nginx, stack start | the three production images, `make prod-proxy-check`, `make prod-up`, `make prod-smoke` | 33 nginx checks, 10 smoke checks; backend 1.15 GB, ChromaDB 640 MB, frontend 19.5 MB on Linux |
 | CI passed | fails unless the five jobs above all ended with `success` | passed |
 
-The numbers are from run 50647528502 of 2026-12-20, which took 5 minutes. The image
+The newest run on `main` when this was written, run 50725199160 of 2026-12-21, after
+Phase 10.3a and 10.3b: 2275 unit tests (81.97% alone), 541 integration tests, 98.05%
+together, all 37 service files at 80% or more, 246 files typed, 295 frontend tests in 16
+files, 42 browser tests, 33 nginx checks, and the smoke check passed.
+
+The numbers in the table are from run 50647528502 of 2026-12-20, which took 5 minutes. The image
 sizes are what `docker images` printed on the runner. They are smaller than in the table
 above, which was measured with Docker Desktop on Windows. Why the two differ was not
 looked into.
@@ -401,27 +420,33 @@ were open after Phase 10.0 are 1, 2, 3, 4, 5 and 7.
 | 14 | Nobody is told when a container is unhealthy or the disk is full | **Open** | Monitoring of the platform |
 | 15 | Base images are fixed by checksum and do not update themselves | **Prepared** (Phase 10.2): `.github/dependabot.yml` asks monthly for actions and Docker images. It has not run yet, because it works only from `main` | After the merge, its first run must show that it finds `Dockerfile.prod` and the checksums. A regular rebuild is still by hand |
 
-## Phase 10.3: the demo server and the blockers
+## Phase 10.3: the server and the blockers
 
-The demo server is this stack on one machine, with `docker-compose.demo.yml` on top
-([demo-server.md](demo-server.md)). How each blocker stands for it, after the steps 10.3a
-(demo mode in the app) and 10.3b (HTTPS edge and the guide). **Nothing is deployed yet.**
+The server is this stack on one machine at Azure, with `docker-compose.demo.yml` on top
+([demo-server.md](demo-server.md)). It runs since 2026-12-21.
 
-| # | Blocker | For the demo server |
+Steps 10.3a and 10.3b prepared a **closed** demo. The server runs **open**: registration,
+Google sign-in, the agent and the web search are switched on. Some points that were closed
+for a closed demo are therefore open again. This table is about the server as it runs.
+
+| # | Blocker | For the server as it runs |
 |---|---|---|
-| 1 | Users cannot be deleted | **Deferred, accepted by the owner** (2026-12-20) for this closed demo. Nobody can register, the owner makes every account, and `set-active` closes one. Must be built before the app is ever open to the public |
-| 2 | One ChromaDB and one storage per database | Held by structure, as here: own project, own volumes, own secrets, empty at the start |
-| 3 | No sweep for files or vectors that no row knows | Avoided, as here. The demo holds only the samples of `sample_data/` |
-| 4 | Backups of the three stores must match | `make demo-backup`. A timer is optional and written down. Not copied off the machine: accepted, the samples can be seeded again |
-| 7 | A failed clean-up needs a person | Open. `make demo-logs` by hand. Only the owner can delete on the demo |
-| 9 | API and worker cannot share a disk on Render | **Gone**: one machine, one shared volume |
-| 10 | Nothing here speaks HTTPS | **Built**: Caddy in front, nginx trusts exactly its address, HSTS on. Checked with a certificate that Caddy signed itself. A real certificate needs the server |
-| 11 | Google sign-in needs the public address | Not needed: `GOOGLE_AUTH_ENABLED=false` on the demo. The code and its tests stay |
-| 12 | ChromaDB has no login | Held, as here: no port, a network without a way out |
+| 1 | Users cannot be deleted | **Open again.** It was deferred on 2026-12-20 for a closed demo, because nobody could register there. With registration on, people make accounts and upload files, and cannot delete the account. The owner can close an account (`app.manage set-active`) and remove its data by hand with the steps of [data-lifecycle.md](data-lifecycle.md). The owner must decide: build it, or close registration |
+| 2 | One ChromaDB and one storage per database | Held by structure: own project, own volumes, own secrets, empty at the start |
+| 3 | No sweep for files or vectors that no row knows | Avoided: the server started on empty volumes |
+| 4 | Backups of the three stores must match | `make demo-backup` does it. Not run on the server yet, no timer is recorded, nothing is copied off the machine. It matters more now: the data is that of real visitors |
+| 7 | A failed clean-up needs a person | Open. Every user can delete documents now. `make demo-logs` by hand, or the admin page |
+| 9 | API and worker cannot share a disk on Render | Gone: one machine, one shared volume |
+| 10 | Nothing here speaks HTTPS | **Done.** Caddy in front with a certificate from Let's Encrypt, 308 from plain HTTP, HSTS. Seen from outside on 2026-12-21. The first renewal of the certificate has not happened yet |
+| 11 | Google sign-in needs the public address | Switched on, and the server offers Google. A login with a real Google account is not recorded as tried |
+| 12 | ChromaDB has no login | Held: no port, a network without a way out |
 | 13 | No CI | Done, and required for `main` |
-| 14 | Nobody is told when a container is unhealthy or the disk is full | Open, accepted for a demo. Oracle may also take back a machine that looks idle |
-| 15 | Base images do not update themselves | Dependabot runs. Its first pull request (#17) was about the optional local model image, a nightly build that CI never starts. That image is ignored now and updated by hand with a new evaluation of the local model (`finetune/README.md`). `deploy/caddy` is in its list now |
-| 16 | Anybody could make an account and spend money | **Closed** (10.3a): `REGISTRATION_ENABLED=false`, for the form and for a first login with Google |
-| 17 | A shared demo login would show every visitor the chats of the others | **Closed** (10.3a): each login has its own history, and a demo account cannot upload or delete |
-| 18 | The spending limit was per account only | **Closed** (10.3a): `DAILY_COST_LIMIT_TOTAL_USD` for all accounts together, safe for calls at the same moment |
-| 19 | The images were never built or started on ARM | **Open until run**: the workflow "ARM images" does it on GitHub, by hand |
+| 14 | Nobody is told when a container is unhealthy or the disk is full | **Open.** Nothing is set up. Azure can send alerts for a machine and for the budget of the subscription |
+| 15 | Base images do not update themselves | Dependabot asks monthly. Its pull requests are merged by hand, and the server gets them only with the next `git pull`, build and start |
+| 16 | Anybody could make an account and spend money | **Open by choice.** The switch exists (10.3a), and registration is on. Only the spending limits and the OpenAI project hold the cost |
+| 17 | A shared demo login would show every visitor the chats of the others | Built (10.3a), not in use: everybody has an account of their own |
+| 18 | The spending limit was per account only | Built (10.3a): `DAILY_COST_LIMIT_TOTAL_USD`. **What it is set to on the server is not recorded.** Empty means no limit for the server as a whole, and on an open server one person can make several accounts |
+| 19 | The images were never built or started on ARM | Done: the workflow "ARM images" passed on 2026-12-21 (run 50725324353) |
+| 20 | The hosting ends with the student credit | **Open, new.** The machine is paid from the credit of Azure for Students. When the credit or its 12 months end, Azure switches it off. No budget alert is recorded |
+| 21 | `make demo-smoke` expects a closed demo | Open, new, small. On the open server it ends with "registration is open on the demo server". Every line before it is still worth reading |
+| 22 | A restart of the machine was never tried | Open, new. `restart: unless-stopped` should bring every container back. Nobody has seen it |

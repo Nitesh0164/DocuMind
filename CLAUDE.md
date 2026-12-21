@@ -40,7 +40,9 @@ ESLint, Vitest.
 
 Infra: uv for Python deps (pyproject.toml), Docker, Docker Compose,
 
-GitHub Actions, Render.
+GitHub Actions, Caddy (HTTPS in front of nginx), one cloud VM with the production
+
+compose stack (Azure for Students). Not Render: see docs/deployment.md.
 
 
 

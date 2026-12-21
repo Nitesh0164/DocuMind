@@ -251,3 +251,18 @@ and only there:
   machine removes everything.
 
 Before the app is open to the public, case 1 must be built.
+
+### Update of 2026-12-21: the server runs open
+
+The server at Azure does **not** run as the closed demo above. Registration is switched
+on, and visitors upload their own files. So the first three reasons of the list do not
+hold for it, and **case 1 is open again**: a visitor who wants their account erased cannot
+do it in the app.
+
+Until it is built, the owner does it by hand, in this order:
+
+1. Close the account: `python -m app.manage set-active --email ... --active no`.
+2. Remove its data with the steps of [Deleting a user](#deleting-a-user-not-built).
+
+Nobody has done this on the server yet, and no tool does the steps 2 to 4 of that list.
+The other way out is to switch registration off again.
