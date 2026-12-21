@@ -171,7 +171,7 @@ async def test_switched_off_the_page_is_told_that_there_is_no_google_login(
     response = await switched_off.get("/providers")
 
     assert response.status_code == 200
-    assert response.json() == {"google": None}
+    assert response.json() == {"google": None, "registration": True}
 
 
 def test_dependencies_read_the_switch_and_the_id_from_the_settings(
@@ -204,7 +204,7 @@ async def test_switched_on_the_routes_use_what_startup_has_built(
         providers = await client.get("/providers")
         started = await client.post("/google/nonce")
 
-    assert providers.json() == {"google": {"client_id": CLIENT_ID}}
+    assert providers.json() == {"google": {"client_id": CLIENT_ID}, "registration": True}
     assert started.status_code == 200
     assert len(redis.entries) == 1
 
@@ -247,7 +247,7 @@ async def test_page_is_told_the_public_client_id(world: World) -> None:
     response = await world.client().get("/providers")
 
     assert response.status_code == 200
-    assert response.json() == {"google": {"client_id": CLIENT_ID}}
+    assert response.json() == {"google": {"client_id": CLIENT_ID}, "registration": True}
 
 
 async def test_start_gives_a_nonce_and_a_secret_that_nobody_may_keep(world: World) -> None:

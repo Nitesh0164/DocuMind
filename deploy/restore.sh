@@ -17,7 +17,12 @@ SOURCE="$(cd "$SOURCE" && pwd)"
 cd "$(dirname "$0")/.."
 ENV_FILE="${PROD_ENV_FILE:-.env.prod}"
 [ -f "$ENV_FILE" ] || { echo "restore: $ENV_FILE not found" >&2; exit 1; }
-compose() { docker compose --env-file "$ENV_FILE" -f docker-compose.prod.yml "$@"; }
+# PROD_EXTRA_FILE: a second Compose file, as the demo server has one. Without it, the
+# last "up" below would start nginx as the first file alone describes it.
+compose() {
+    docker compose --env-file "$ENV_FILE" -f docker-compose.prod.yml \
+        ${PROD_EXTRA_FILE:+-f "$PROD_EXTRA_FILE"} "$@"
+}
 sql() { compose exec -T postgres psql -U documind -d postgres -v ON_ERROR_STOP=1 -q "$@"; }
 
 if [ "${RESTORE_CONFIRM:-}" != "replace-everything" ]; then

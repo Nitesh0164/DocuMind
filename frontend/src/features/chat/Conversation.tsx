@@ -24,8 +24,18 @@ import { useFollowBottom } from './useFollowBottom.ts'
 
 function Welcome() {
   const { total } = useDocuments()
-  const { openFilePicker } = useUploads()
+  const { canUpload, openFilePicker } = useUploads()
   const hasNone = total === 0
+  if (hasNone && !canUpload) {
+    return (
+      <div className="m-auto flex flex-col items-center gap-3 py-8 text-center">
+        <h2 className="text-xl font-semibold">No documents yet</h2>
+        <p className="text-muted-foreground max-w-md">
+          The owner of this demo has not added any documents yet.
+        </p>
+      </div>
+    )
+  }
   return (
     <div className="m-auto flex flex-col items-center gap-3 py-8 text-center">
       <h2 className="text-xl font-semibold">

@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, type FormEvent, type KeyboardEvent } from 'rea
 import type { ChatModel, ModelChoice } from '@/api/types'
 import { PaperclipIcon, SendIcon, StopIcon } from '@/components/icons'
 import { Button } from '@/components/ui/button'
+import { DEMO_HINT } from '@/features/auth/auth-context'
 import { useUploads } from '@/features/documents/upload-context'
 import { useMediaQuery } from '@/lib/useMediaQuery'
 import { useChat } from './chat-context.ts'
@@ -102,7 +103,7 @@ export function Composer({ chatId, isCurrent }: { chatId: string | null; isCurre
   const { agentOffer, agentMode, webSearch } = useChat()
   /** An answer is being written in another chat. */
   const mustWait = isAnswering && !isCurrent
-  const { openFilePicker } = useUploads()
+  const { canUpload, openFilePicker } = useUploads()
   const input = useRef<HTMLTextAreaElement>(null)
   const excess = countExcess(draft)
   const hasRoom = useMediaQuery('(min-width: 1024px)') // for the long placeholder
@@ -134,7 +135,8 @@ export function Composer({ chatId, isCurrent }: { chatId: string | null; isCurre
           variant="ghost"
           size="icon"
           aria-label="Upload files"
-          title="Upload PDF, PNG, JPG or MP4 files"
+          aria-disabled={!canUpload}
+          title={canUpload ? 'Upload PDF, PNG, JPG or MP4 files' : DEMO_HINT}
           onClick={openFilePicker}
           className="text-muted-foreground my-0.5"
         >

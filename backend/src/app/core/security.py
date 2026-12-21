@@ -2,6 +2,7 @@
 
 import asyncio
 import secrets
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from uuid import UUID
@@ -45,17 +46,38 @@ class InvalidTokenError(Exception):
     """The token is expired, altered, of the wrong type, or not a token at all."""
 
 
+@dataclass(frozen=True)
+class TokenClaims:
+    """What a checked token says."""
+
+    user_id: UUID
+    # Only in tokens of a shared demo account: which of its logins this is.
+    visitor_id: UUID | None = None
+
+
 def create_token(
-    user_id: UUID, token_type: TokenType, *, lifetime: timedelta, secret: SecretStr
+    user_id: UUID,
+    token_type: TokenType,
+    *,
+    lifetime: timedelta,
+    secret: SecretStr,
+    visitor_id: UUID | None = None,
 ) -> str:
     """Create a signed token. Everyone can read its content, so it holds no secrets."""
     now = datetime.now(UTC)
     claims = {"sub": str(user_id), "type": token_type.value, "iat": now, "exp": now + lifetime}
+    if visitor_id is not None:
+        claims["vis"] = str(visitor_id)
     return jwt.encode(claims, secret.get_secret_value(), algorithm=_ALGORITHM)
 
 
 def decode_token(token: str, expected_type: TokenType, *, secret: SecretStr) -> UUID:
     """Check the token and return the user's ID, or raise InvalidTokenError."""
+    return read_token(token, expected_type, secret=secret).user_id
+
+
+def read_token(token: str, expected_type: TokenType, *, secret: SecretStr) -> TokenClaims:
+    """Check the token and return what it says, or raise InvalidTokenError."""
     try:
         claims = jwt.decode(
             token,
@@ -67,6 +89,11 @@ def decode_token(token: str, expected_type: TokenType, *, secret: SecretStr) -> 
         )
         if claims["type"] != expected_type.value:
             raise InvalidTokenError("wrong type")
-        return UUID(claims["sub"])
+        visitor = claims.get("vis")
+        return TokenClaims(
+            user_id=UUID(claims["sub"]),
+            # A value that is no UUID is an error, like any other damaged token.
+            visitor_id=None if visitor is None else UUID(str(visitor)),
+        )
     except (jwt.InvalidTokenError, ValueError) as exc:
         raise InvalidTokenError(type(exc).__name__) from exc

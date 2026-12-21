@@ -153,7 +153,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         create_langfuse_client(settings), capture_content=settings.langfuse_capture_content
     )
     # One budget for everything a user does: questions, answers and documents.
-    guard = CostGuard(app.state.session_factory, settings.daily_cost_limit_usd)
+    guard = CostGuard(
+        app.state.session_factory,
+        settings.daily_cost_limit_usd,
+        settings.daily_cost_limit_total_usd,
+    )
     # Only if it is switched on. Otherwise nobody can choose it, and nothing connects to it.
     # LOCAL_MODEL_ENABLED offers it to everybody. LOCAL_MODEL_EXPERIMENTAL alone offers it to
     # admins only, because the model has not passed the quality gate.

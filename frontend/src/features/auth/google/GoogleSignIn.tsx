@@ -1,9 +1,8 @@
-import { useQuery } from '@tanstack/react-query'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { getAuthProviders } from '@/api/auth'
 import { Alert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
+import { useAuthProviders } from '../useAuthProviders.ts'
 import {
   attachGoogleSignIn,
   drawGoogleButton,
@@ -91,15 +90,6 @@ function GoogleButton({ clientId }: { clientId: string }) {
  * all unless the server says that it has such a login.
  */
 export function GoogleSignIn() {
-  const providers = useQuery({
-    queryKey: ['auth', 'providers'],
-    // Without the signal of the query: React StrictMode removes this component and shows
-    // it again, and a request that can be cancelled would be cancelled and sent twice.
-    queryFn: getAuthProviders,
-    staleTime: Infinity, // a switch of the server, which does not change while a tab is open
-    // No answer means no button. The forms for email and password do not wait for this.
-    retry: false,
-  })
-  const clientId = providers.data?.google?.client_id
+  const clientId = useAuthProviders()?.google?.client_id
   return clientId ? <GoogleButton clientId={clientId} /> : null
 }

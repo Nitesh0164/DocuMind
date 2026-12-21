@@ -91,6 +91,8 @@ class AuthProvidersResponse(BaseModel):
     """Which ways to log in exist besides email and password."""
 
     google: GoogleProvider | None  # None: there is no login with Google
+    # False: nobody can make an account here. The pages then offer no registration.
+    registration: bool = True
 
 
 class AccessTokenResponse(BaseModel):

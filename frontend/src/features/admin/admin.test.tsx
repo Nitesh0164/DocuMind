@@ -371,6 +371,15 @@ describe('the list of users', () => {
     aUser('anna'),
   ]
 
+  it('names the role of a demo account', async () => {
+    startSession(tokensFor('admin'))
+    backend({ users: [aUser('guest', { role: 'demo' })] })
+    openApp('/admin')
+
+    const table = await within(await section('Users')).findByRole('table', { name: 'All users' })
+    expect(cellsOf(table)[0]?.[1]).toBe('Demo')
+  })
+
   it('shows what each account holds and has cost, and loads more on request', async () => {
     startSession(tokensFor('admin'))
     const requests = backend({ users })

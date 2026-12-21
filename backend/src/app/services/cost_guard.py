@@ -1,4 +1,5 @@
-"""Keeps each user below their daily limit, and records what every call costs.
+"""Keeps each user below their daily limit, and all users together below the limit of
+the server if it has one. Records what every call costs.
 
 We learn the real cost only after a call. Two calls at the same time could both see
 "below the limit" and both spend. So the highest possible cost is reserved first:
@@ -39,10 +40,20 @@ def seconds_until_tomorrow(now: datetime) -> int:
 class DailyLimitError(AppError):
     status_code = HTTPStatus.TOO_MANY_REQUESTS
     code = "daily_limit_reached"
+    text = "You have reached your daily limit. It starts again at 00:00 UTC."
 
     def __init__(self) -> None:
-        super().__init__("You have reached your daily limit. It starts again at 00:00 UTC.")
+        super().__init__(self.text)
         self.headers = {"Retry-After": str(seconds_until_tomorrow(datetime.now(UTC)))}
+
+
+class TotalLimitError(DailyLimitError):
+    """All users together have spent what the server may spend today. A kind of
+    DailyLimitError, so everything that waits for tomorrow after that one also waits
+    after this one: a document stays in the queue, and a chat gets the same 429."""
+
+    code = "service_limit_reached"
+    text = "This server has reached its limit for today. It starts again at 00:00 UTC."
 
 
 class TooExpensiveError(Exception):
@@ -55,18 +66,24 @@ class TooExpensiveError(Exception):
 
 class CostGuard:
     def __init__(
-        self, session_factory: async_sessionmaker[AsyncSession], daily_limit: Decimal
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        daily_limit: Decimal,
+        total_limit: Decimal | None = None,
     ) -> None:
+        """`daily_limit` is for one user, `total_limit` for all together. None: no such limit."""
         self._session_factory = session_factory
         self._daily_limit = daily_limit
+        self._total_limit = total_limit
 
     async def reserve(
         self, provider: NamedModel, highest: Charge, *, operation: str, user_id: UUID | None
     ) -> UUID:
-        """Save the highest possible cost, or raise DailyLimitError.
+        """Save the highest possible cost, or raise DailyLimitError or TotalLimitError.
 
         Any other error also stops the call: what we cannot record, we do not buy.
-        Calls without a user, such as evals, are recorded but not limited.
+        Calls without a user, such as evals, are recorded and have no limit of their own.
+        The limit for all together counts them too, and stops them too.
         """
         context = get_contextvars()
         usage = UsageLog(
@@ -98,6 +115,21 @@ class CostGuard:
                         needed_usd=f"{highest.cost:f}",
                     )
                     raise DailyLimitError
+            if self._total_limit is not None:
+                # Every call that costs money comes through here, whoever makes it: a
+                # question, an upload in the worker, a second tab. They wait for each
+                # other at this lock. So two calls can never both see "there is room"
+                # and both spend. A reservation counts as spent until it is settled.
+                await repository.lock_total_cost()
+                spent_by_all = await repository.cost_today_of_all()
+                if spent_by_all + highest.cost > self._total_limit:
+                    logger.warning(
+                        "total_limit_reached",
+                        user_id=None if user_id is None else str(user_id),
+                        spent_usd=f"{spent_by_all:f}",
+                        needed_usd=f"{highest.cost:f}",
+                    )
+                    raise TotalLimitError
             await repository.add(usage)
             await session.commit()
         return usage.id
@@ -109,11 +141,24 @@ class CostGuard:
         reserve(). Amounts that are reserved by other calls are ignored here, because most
         of that money comes back within seconds.
         """
-        if cost > self._daily_limit:
+        smallest_limit = min(self._daily_limit, self._total_limit or self._daily_limit)
+        if cost > smallest_limit:
             raise TooExpensiveError(possible_tomorrow=False)
         async with self._session_factory() as session:
-            spent = await UsageRepository(session).cost_today(user_id, with_estimates=False)
+            repository = UsageRepository(session)
+            spent = await repository.cost_today(user_id, with_estimates=False)
+            spent_by_all = (
+                None
+                if self._total_limit is None
+                else await repository.cost_today_of_all(with_estimates=False)
+            )
         if spent + cost > self._daily_limit:
+            raise TooExpensiveError(possible_tomorrow=True)
+        if (
+            self._total_limit is not None
+            and spent_by_all is not None
+            and spent_by_all + cost > self._total_limit
+        ):
             raise TooExpensiveError(possible_tomorrow=True)
 
     async def settle_failed(

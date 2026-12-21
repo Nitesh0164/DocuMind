@@ -29,6 +29,7 @@ import {
   useAdminUsers,
 } from './useAdmin.ts'
 
+const ROLE_NAMES = { admin: 'Admin', user: 'User', demo: 'Demo' } // one for each role
 const CELL = 'px-4 py-2.5'
 const NUMBER = cn(CELL, 'text-right tabular-nums whitespace-nowrap')
 const HEAD_ROW = 'text-muted-foreground border-b text-[13px] [&>th]:font-medium'
@@ -293,7 +294,7 @@ function UserTable({ users }: { users: AdminUser[] }) {
                 )}
               </th>
               <td className={cn(CELL, 'whitespace-nowrap')}>
-                {user.role === 'admin' ? 'Admin' : 'User'}
+                {ROLE_NAMES[user.role]}
                 {!user.is_active && <span className="text-muted-foreground"> · switched off</span>}
               </td>
               <td className={cn(CELL, 'whitespace-nowrap')}>{formatDateTime(user.created_at)}</td>

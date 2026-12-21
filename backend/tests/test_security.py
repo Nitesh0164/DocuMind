@@ -12,10 +12,12 @@ from pydantic import SecretStr
 
 from app.core.security import (
     InvalidTokenError,
+    TokenClaims,
     TokenType,
     create_token,
     decode_token,
     hash_password,
+    read_token,
     verify_password,
 )
 
@@ -119,3 +121,42 @@ def with_other_content() -> str:
 def test_bad_token_is_refused(token: str) -> None:
     with pytest.raises(InvalidTokenError):
         decode_token(token, TokenType.ACCESS, secret=SECRET)
+
+
+# --- the login of a demo account ---
+
+
+@pytest.mark.parametrize("token_type", list(TokenType))
+def test_token_can_name_one_login_of_a_shared_account(token_type: TokenType) -> None:
+    visitor = uuid4()
+    token = create_token(
+        USER_ID, token_type, lifetime=timedelta(minutes=5), secret=SECRET, visitor_id=visitor
+    )
+
+    assert read_token(token, token_type, secret=SECRET) == TokenClaims(USER_ID, visitor)
+    assert decode_token(token, token_type, secret=SECRET) == USER_ID
+
+
+def test_normal_token_names_no_login() -> None:
+    token = create_token(USER_ID, TokenType.ACCESS, lifetime=timedelta(minutes=5), secret=SECRET)
+
+    assert read_token(token, TokenType.ACCESS, secret=SECRET) == TokenClaims(USER_ID, None)
+    assert "vis" not in jwt.decode(token, options={"verify_signature": False})
+
+
+def test_nobody_can_choose_the_login_of_somebody_else_without_the_secret() -> None:
+    """The number is inside the signed part. Changed by hand, the signature is wrong."""
+    mine = create_token(
+        USER_ID, TokenType.ACCESS, lifetime=timedelta(minutes=5), secret=SECRET, visitor_id=uuid4()
+    )
+    forged = sign({"vis": str(uuid4())}, key="x" * 48)
+
+    assert read_token(mine, TokenType.ACCESS, secret=SECRET).visitor_id is not None
+    with pytest.raises(InvalidTokenError):
+        read_token(forged, TokenType.ACCESS, secret=SECRET)
+
+
+@pytest.mark.parametrize("visitor", ["", "not-a-uuid", 7, ["a"]])
+def test_damaged_login_number_is_refused(visitor: object) -> None:
+    with pytest.raises(InvalidTokenError):
+        read_token(sign({"vis": visitor}), TokenType.ACCESS, secret=SECRET)

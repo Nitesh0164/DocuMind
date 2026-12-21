@@ -105,7 +105,12 @@ async def test_switches_decide_who_is_offered_the_local_model(
         }
 
     default = ("default", False)  # always there, always the first
-    assert offered == {UserRole.USER: [default, *for_users], UserRole.ADMIN: [default, *for_admins]}
+    assert offered == {
+        UserRole.USER: [default, *for_users],
+        UserRole.ADMIN: [default, *for_admins],
+        # A demo account gets what every user gets, and never an experimental model.
+        UserRole.DEMO: [default, *for_users],
+    }
 
 
 # --- The agent (step 8.1d)

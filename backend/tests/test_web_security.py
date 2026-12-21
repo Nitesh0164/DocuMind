@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, Response
 
 from app.api.dependencies import (
+    get_chat_login,
     get_chat_service,
     get_current_user,
     get_document_service,
@@ -22,6 +23,7 @@ from app.core.rate_limit import RateLimitedError, RateLimitUnavailableError
 from app.main import create_app
 from app.models import User
 from app.schemas.chat import ChatDone, ChatText
+from app.services.auth import Login
 from app.services.health import HealthService
 
 USER_ID = uuid4()
@@ -91,6 +93,7 @@ def app_with(monkeypatch: pytest.MonkeyPatch, **settings: object) -> FastAPI:
 def logged_in(app: FastAPI) -> None:
     app.dependency_overrides[get_current_user] = lambda: User(id=USER_ID)
     app.dependency_overrides[get_uploading_user] = lambda: User(id=USER_ID)
+    app.dependency_overrides[get_chat_login] = lambda: Login(User(id=USER_ID))
     app.dependency_overrides[get_chat_service] = FakeChat
     app.dependency_overrides[get_document_service] = FakeDocuments
 

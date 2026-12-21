@@ -1,6 +1,7 @@
 import { LayersIcon } from '@/components/icons'
 import { Alert } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { useIsDemo } from '@/features/auth/auth-context'
 import { PageCard, PageTitle } from '@/layout/PageCard'
 import { usePageTitle } from '@/lib/usePageTitle'
 import { DocumentList } from './DocumentList.tsx'
@@ -60,11 +61,19 @@ function Documents() {
 
 export function DocumentsPage() {
   usePageTitle('Documents')
+  const isDemo = useIsDemo()
   return (
     <PageCard className="overflow-y-auto pb-6">
       <PageTitle icon={<LayersIcon width={26} height={26} />}>Documents</PageTitle>
       <div className="mt-[22px] flex flex-col gap-6">
-        <UploadArea />
+        {isDemo ? (
+          <Alert kind="info">
+            This is a demo account. You can open these documents and ask questions about
+            them. Uploading and deleting are switched off.
+          </Alert>
+        ) : (
+          <UploadArea />
+        )}
         <Documents />
       </div>
     </PageCard>

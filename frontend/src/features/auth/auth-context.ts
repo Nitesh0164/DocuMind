@@ -16,3 +16,17 @@ export function useAuth(): Auth {
   if (!auth) throw new Error('useAuth needs an AuthProvider above it')
   return auth
 }
+
+/** The words of the server for the same thing, so the page and an error say it alike. */
+export const DEMO_HINT = 'The demo account cannot upload or delete documents.'
+
+/**
+ * A demo account is shared by many visitors: it reads and asks, and changes no document.
+ *
+ * This only greys out what would end in an error. What protects the documents is the
+ * server: it answers every upload and delete of such an account with 403.
+ */
+export function useIsDemo(): boolean {
+  const auth = useAuth()
+  return auth.status === 'signed_in' && auth.user.role === 'demo'
+}

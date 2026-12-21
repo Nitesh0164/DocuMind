@@ -4,6 +4,7 @@ __pycache__/
 .env
 # Production: settings and one file per secret. Never commit them.
 .env.prod
+.env.demo
 secrets/
 backups/
 chroma_db/

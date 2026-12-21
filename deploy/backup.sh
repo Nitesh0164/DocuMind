@@ -17,7 +17,12 @@ export MSYS_NO_PATHCONV=1
 cd "$(dirname "$0")/.."
 ENV_FILE="${PROD_ENV_FILE:-.env.prod}"
 [ -f "$ENV_FILE" ] || { echo "backup: $ENV_FILE not found" >&2; exit 1; }
-compose() { docker compose --env-file "$ENV_FILE" -f docker-compose.prod.yml "$@"; }
+# PROD_EXTRA_FILE: a second Compose file, as the demo server has one. Without it, the
+# last "up" below would start nginx as the first file alone describes it.
+compose() {
+    docker compose --env-file "$ENV_FILE" -f docker-compose.prod.yml \
+        ${PROD_EXTRA_FILE:+-f "$PROD_EXTRA_FILE"} "$@"
+}
 
 TARGET="${1:-backups}/documind-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$TARGET"

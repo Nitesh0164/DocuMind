@@ -29,6 +29,8 @@ export function getCurrentUser(signal: AbortSignal): Promise<User> {
 export interface AuthProviders {
   /** null: this server has no login with Google. The ID is public. */
   google: { client_id: string } | null
+  /** false: the owner makes the accounts, and nobody can register. Missing means true. */
+  registration?: boolean
 }
 
 export function getAuthProviders(): Promise<AuthProviders> {

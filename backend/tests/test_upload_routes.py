@@ -22,7 +22,7 @@ from app.api.dependencies import (
 )
 from app.api.uploads import UploadInterruptedError, UploadTimeoutError, receive_file
 from app.main import create_app
-from app.models import ContentType, Document, DocumentStatus, User
+from app.models import ContentType, Document, DocumentStatus, User, UserRole
 from app.services.documents import DocumentNotFoundError
 from tests.files import PDF
 
@@ -303,5 +303,74 @@ async def test_docs_say_what_deleting_means(client: AsyncClient) -> None:
     schema = (await client.get("/api/v1/openapi.json")).json()
     operation = schema["paths"][f"{URL}/{{document_id}}"]
 
-    assert set(operation["delete"]["responses"]) == {"204", "401", "404", "422", "429", "503"}
+    assert set(operation["delete"]["responses"]) == {
+        "204",
+        "401",
+        "403",
+        "404",
+        "422",
+        "429",
+        "503",
+    }
     assert "cannot be undone" in operation["delete"]["description"]
+
+
+# --- a demo account ---
+
+
+async def test_demo_account_cannot_upload_and_the_file_is_never_looked_at(
+    app: FastAPI, client: AsyncClient, service: FakeService
+) -> None:
+    app.dependency_overrides[get_uploading_user] = lambda: User(id=USER_ID, role=UserRole.DEMO)
+
+    response = await client.post(URL, files={"file": ("a.pdf", PDF, "application/pdf")})
+
+    assert response.status_code == 403
+    assert response.json()["code"] == "demo_read_only"
+    assert service.uploads == []
+
+
+async def test_demo_account_cannot_delete(
+    app: FastAPI, client: AsyncClient, service: FakeService
+) -> None:
+    app.dependency_overrides[get_current_user] = lambda: User(id=USER_ID, role=UserRole.DEMO)
+    document_id = uuid4()
+    service.known.add(document_id)
+
+    response = await client.delete(f"{URL}/{document_id}")
+
+    assert (response.status_code, response.json()["code"]) == (403, "demo_read_only")
+    assert service.deleted == []
+
+
+@pytest.mark.parametrize("role", [UserRole.USER, UserRole.ADMIN])
+async def test_owner_and_normal_users_keep_upload_and_delete(
+    app: FastAPI, client: AsyncClient, service: FakeService, role: UserRole
+) -> None:
+    app.dependency_overrides[get_uploading_user] = lambda: User(id=USER_ID, role=role)
+    app.dependency_overrides[get_current_user] = lambda: User(id=USER_ID, role=role)
+    document_id = uuid4()
+    service.known.add(document_id)
+
+    uploaded = await client.post(URL, files={"file": ("a.pdf", PDF, "application/pdf")})
+    deleted = await client.delete(f"{URL}/{document_id}")
+
+    assert (uploaded.status_code, deleted.status_code) == (201, 204)
+
+
+async def test_docs_name_the_two_routes_that_a_demo_account_cannot_use(
+    client: AsyncClient,
+) -> None:
+    """Only the two that change documents. Listing, opening, previews and videos stay."""
+    paths = (await client.get("/api/v1/openapi.json")).json()["paths"]
+
+    refusing = {
+        (method, path)
+        for path, operations in paths.items()
+        if path.startswith(URL)
+        for method, operation in operations.items()
+        if "403" in operation["responses"]
+    }
+    assert refusing == {("post", URL), ("delete", f"{URL}/{{document_id}}")}
+    assert "demo_read_only" in paths[URL]["post"]["description"]
+    assert "demo_read_only" in paths[f"{URL}/{{document_id}}"]["delete"]["description"]

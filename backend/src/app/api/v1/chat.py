@@ -8,7 +8,13 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel
 
-from app.api.dependencies import ChatHistoryServiceDep, ChatServiceDep, ChatUser, CurrentUser
+from app.api.dependencies import (
+    ChatHistoryServiceDep,
+    ChatLogin,
+    ChatServiceDep,
+    CurrentLogin,
+    CurrentUser,
+)
 from app.api.event_stream import EventStream
 from app.api.rate_limits import CHAT, GENERAL
 from app.api.v1.auth import RATE_LIMITED, errors
@@ -42,7 +48,7 @@ router = APIRouter(prefix="/chat", tags=["chat"], responses=RATE_LIMITED)
         HTTPStatus.SERVICE_UNAVAILABLE,
     ),
 )
-async def ask(request: ChatRequest, user: ChatUser, service: ChatServiceDep) -> EventStream:
+async def ask(request: ChatRequest, login: ChatLogin, service: ChatServiceDep) -> EventStream:
     """Ask a question about your documents. The answer arrives as Server-Sent Events.
 
     - `text`: `{"text": "..."}`, the next piece of the answer
@@ -65,7 +71,9 @@ async def ask(request: ChatRequest, user: ChatUser, service: ChatServiceDep) -> 
     You never get an answer without the agent in its place.
     """
     events: AsyncGenerator[BaseModel]
-    # The ID of the user is the one of the login token, in both cases.
+    user = login.user
+    # The ID of the user is the one of the login token, in both cases. So is the visitor:
+    # the login of a demo account, which keeps its conversations apart from other logins.
     if request.agent:
         events = service.answer_with_agent(
             user.id,
@@ -73,10 +81,16 @@ async def ask(request: ChatRequest, user: ChatUser, service: ChatServiceDep) -> 
             request.session_id,
             request.model,
             web_search=request.web_search,
+            visitor_id=login.visitor_id,
         )
     else:
         events = service.answer(
-            user.id, request.question, request.session_id, request.model, user.role
+            user.id,
+            request.question,
+            request.session_id,
+            request.model,
+            user.role,
+            visitor_id=login.visitor_id,
         )
     return EventStream(
         events, names={ChatText: "text", ChatDone: "done", ChatStep: "step", AgentDone: "done"}
@@ -113,7 +127,7 @@ def keep_private(response: Response) -> None:
     responses=errors(HTTPStatus.UNAUTHORIZED, HTTPStatus.UNPROCESSABLE_ENTITY),
 )
 async def list_sessions(
-    user: CurrentUser,
+    login: CurrentLogin,
     service: ChatHistoryServiceDep,
     response: Response,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
@@ -122,9 +136,10 @@ async def list_sessions(
     """Return your conversations, the last used first.
 
     Send `next_cursor` as `cursor` to get the next page. It is null on the last one.
+    A demo account is shared: there you get only the conversations of your own login.
     """
     keep_private(response)
-    return await service.list_sessions(user.id, limit, cursor)
+    return await service.list_sessions(login.user.id, limit, cursor, visitor_id=login.visitor_id)
 
 
 @router.get(
@@ -136,7 +151,7 @@ async def list_sessions(
 )
 async def get_session(
     session_id: UUID,
-    user: CurrentUser,
+    login: CurrentLogin,
     service: ChatHistoryServiceDep,
     response: Response,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
@@ -147,4 +162,6 @@ async def get_session(
     Send `next_cursor` as `cursor` to get earlier messages.
     """
     keep_private(response)
-    return await service.get_session(user.id, session_id, limit, cursor)
+    return await service.get_session(
+        login.user.id, session_id, limit, cursor, visitor_id=login.visitor_id
+    )

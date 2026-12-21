@@ -11,6 +11,9 @@ from app.models.base import Base, IdMixin, TimestampMixin, enum_type
 class UserRole(StrEnum):
     USER = "user"
     ADMIN = "admin"
+    # One account that many visitors of a demo share. It can read and ask, but it cannot
+    # upload or delete, and each login sees only its own chats (see ChatSession.visitor_id).
+    DEMO = "demo"
 
 
 class User(IdMixin, TimestampMixin, Base):

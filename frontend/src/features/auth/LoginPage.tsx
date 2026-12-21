@@ -9,6 +9,7 @@ import { PasswordField, TextField } from './FormFields.tsx'
 import { GoogleSignIn } from './google/GoogleSignIn.tsx'
 import { getLoginState } from './login-state.ts'
 import { useAuthForm } from './useAuthForm.ts'
+import { useAuthProviders } from './useAuthProviders.ts'
 import { checkEmail } from './validation.ts'
 
 export function LoginPage() {
@@ -16,6 +17,7 @@ export function LoginPage() {
   const auth = useAuth()
   const location = useLocation()
   const { registeredEmail } = getLoginState(location.state)
+  const isClosed = useAuthProviders()?.registration === false
 
   let notice: string | undefined
   if (registeredEmail) notice = 'Your account is ready. Please log in.'
@@ -43,16 +45,21 @@ export function LoginPage() {
         className="max-w-[400px] gap-[18px]"
         alternative={<GoogleSignIn />}
         footer={
-          <>
-            New to DocuMind?{' '}
-            <Link
-              to="/register"
-              state={location.state}
-              className="text-foreground font-semibold underline"
-            >
-              Create an account
-            </Link>
-          </>
+          isClosed ? (
+            // The owner makes the accounts here, so a link to the form would lead nowhere.
+            'New accounts cannot be made on this server.'
+          ) : (
+            <>
+              New to DocuMind?{' '}
+              <Link
+                to="/register"
+                state={location.state}
+                className="text-foreground font-semibold underline"
+              >
+                Create an account
+              </Link>
+            </>
+          )
         }
       >
         <TextField

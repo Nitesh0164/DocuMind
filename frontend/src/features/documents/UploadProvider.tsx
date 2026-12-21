@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ApiError } from '@/api/client'
 import { uploadDocument } from '@/api/documents'
 import { ACCEPTED_FILES, checkFile } from './file-check.ts'
+import { DEMO_HINT, useIsDemo } from '@/features/auth/auth-context'
 import { UploadContext, type Upload } from './upload-context.ts'
 import { DOCUMENTS_KEY, withNewDocument, type DocumentPages } from './useDocuments.ts'
 import { useFileDrop } from './useFileDrop.ts'
@@ -25,6 +26,7 @@ export function UploadProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient()
   const [uploads, setUploads] = useState<Upload[]>([])
   const [announcement, setAnnouncement] = useState('')
+  const canUpload = !useIsDemo()
   const picker = useRef<HTMLInputElement>(null)
   const nextId = useRef(1)
   const waiting = useRef<Job[]>([])
@@ -85,6 +87,11 @@ export function UploadProvider({ children }: { children: ReactNode }) {
   }
 
   function addFiles(files: File[]): void {
+    if (!canUpload) {
+      // A dropped file is still caught, or the browser would open it in place of the app.
+      setAnnouncement(DEMO_HINT)
+      return
+    }
     const added = files.map((file) => ({ id: nextId.current++, file, problem: checkFile(file) }))
     setUploads((all) => [
       ...all,
@@ -103,15 +110,18 @@ export function UploadProvider({ children }: { children: ReactNode }) {
     void work()
   }
 
-  const isDraggingFiles = useFileDrop(addFiles)
+  const isDraggingFiles = useFileDrop(addFiles) && canUpload
 
   return (
     <UploadContext.Provider
       value={{
         uploads,
         announcement,
+        canUpload,
         isDraggingFiles,
-        openFilePicker: () => picker.current?.click(),
+        openFilePicker: () => {
+          if (canUpload) picker.current?.click()
+        },
         dismiss,
       }}
     >

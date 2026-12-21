@@ -253,6 +253,8 @@ class FakeChat(ChatService):
         session_id: UUID | None,
         model: ModelChoice = "default",
         role: UserRole | None = None,
+        *,
+        visitor_id: UUID | None = None,
     ) -> AsyncGenerator[ChatText | ChatDone]:
         self.asked.append(model)
         yield ChatText(text="I do not know.")

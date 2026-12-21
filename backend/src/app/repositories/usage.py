@@ -11,6 +11,8 @@ from app.models import UsageLog, User
 
 # Names the lock of count_since() in PostgreSQL. Any number works, if nobody else uses it.
 _COUNT_LOCK = 8_100_001
+# Names the lock of the limit for all users together.
+_TOTAL_COST_LOCK = 8_100_002
 
 
 class UsageRepository:
@@ -52,6 +54,27 @@ class UsageRepository:
         await self._session.execute(
             select(User.id).where(User.id == user_id).with_for_update(key_share=True)
         )
+
+    async def lock_total_cost(self) -> None:
+        """Let all other callers of this method wait until our transaction ends.
+
+        The limit for all users together has no row that could be locked, so the callers
+        agree on a number. Always taken after lock_user(), never before: two callers
+        that take two locks in the same order cannot wait for each other for ever.
+        """
+        await self._session.execute(select(func.pg_advisory_xact_lock(_TOTAL_COST_LOCK)))
+
+    async def cost_today_of_all(self, *, with_estimates: bool = True) -> Decimal:
+        """Add up all costs since midnight UTC: of every user, of users who were deleted
+        since, and of calls without a user."""
+        midnight = func.date_trunc("day", func.now(), "UTC")
+        total = await self._session.scalar(
+            select(func.sum(UsageLog.cost_usd)).where(
+                UsageLog.created_at >= midnight,
+                true() if with_estimates else UsageLog.is_estimate.is_(False),
+            )
+        )
+        return total or Decimal(0)
 
     async def cost_today(self, user_id: UUID, *, with_estimates: bool = True) -> Decimal:
         """Add up the user's costs since midnight UTC."""

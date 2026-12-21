@@ -2,6 +2,7 @@
 
 from uuid import UUID, uuid4
 
+import jwt
 import pytest
 from pydantic import SecretStr
 
@@ -11,7 +12,14 @@ from app.core.exceptions import AuthenticationError
 from app.core.security import TokenType, verify_password
 from app.models import User, UserRole
 from app.repositories.user import DuplicateEmailError
-from app.services.auth import AuthService, EmailTakenError, InvalidCredentialsError
+from app.services.auth import (
+    AuthService,
+    EmailTakenError,
+    InvalidCredentialsError,
+    Login,
+    RegistrationClosedError,
+    UnknownAccountError,
+)
 from tests.conftest import ReadLogs
 
 NAME = "Anna Muster"
@@ -213,3 +221,175 @@ async def test_logs_name_the_user_by_id_and_hold_no_secrets(
         tokens.refresh_token,
     ]:
         assert secret not in str(lines)
+
+
+# --- a server that accepts no new accounts ---
+
+
+def closed(database: FakeDatabase) -> AuthService:
+    settings = get_settings().model_copy(update={"registration_enabled": False})
+    return AuthService(database, database, settings)
+
+
+async def test_closed_server_refuses_registration_before_it_looks_at_the_email(
+    database: FakeDatabase, service: AuthService, read_logs: ReadLogs
+) -> None:
+    await service.create_account(NAME, EMAIL, PASSWORD, UserRole.USER)
+
+    answers = set()
+    for email in (EMAIL, "new@example.com"):  # one has an account, one has none
+        with pytest.raises(RegistrationClosedError) as error:
+            await closed(database).register(NAME, email, PASSWORD)
+        answers.add((error.value.status_code, error.value.code, error.value.message))
+
+    assert answers == {(403, "registration_closed", "New accounts cannot be made on this server.")}
+    assert len(database.users) == 1
+    assert [line["event"] for line in read_logs()][-2:] == ["registration_refused"] * 2
+
+
+async def test_closed_server_still_logs_in_the_accounts_that_exist(database: FakeDatabase) -> None:
+    service = closed(database)
+    user = await service.create_account(NAME, EMAIL, PASSWORD, UserRole.USER)
+
+    tokens = await service.login(EMAIL, PASSWORD)
+
+    assert await service.get_user_for_token(tokens.access_token, TokenType.ACCESS) is user
+
+
+@pytest.mark.parametrize("role", list(UserRole))
+async def test_owner_can_make_an_account_of_any_role_on_a_closed_server(
+    database: FakeDatabase, role: UserRole
+) -> None:
+    user = await closed(database).create_account(NAME, EMAIL, PASSWORD, role)
+
+    assert (user.email, user.role) == (EMAIL, role)
+    assert user.password_hash is not None
+    assert await verify_password(PASSWORD, user.password_hash)
+    with pytest.raises(EmailTakenError):
+        await closed(database).create_account(NAME, EMAIL, PASSWORD, role)
+
+
+async def test_new_password_replaces_the_old_one(service: AuthService) -> None:
+    await service.register(NAME, EMAIL, PASSWORD)
+    new = SecretStr("another long password")
+
+    await service.set_password(EMAIL, new)
+
+    with pytest.raises(InvalidCredentialsError):
+        await service.login(EMAIL, PASSWORD)
+    assert (await service.login(EMAIL, new)).access_token
+
+
+async def test_closed_account_is_refused_at_once_and_can_be_opened_again(
+    service: AuthService,
+) -> None:
+    user = await service.register(NAME, EMAIL, PASSWORD)
+    tokens = await service.login(EMAIL, PASSWORD)
+
+    await service.set_active(EMAIL, active=False)
+    with pytest.raises(AuthenticationError):
+        await service.get_user_for_token(tokens.access_token, TokenType.ACCESS)
+    with pytest.raises(InvalidCredentialsError):
+        await service.login(EMAIL, PASSWORD)
+
+    await service.set_active(EMAIL, active=True)
+    assert await service.get_user_for_token(tokens.access_token, TokenType.ACCESS) is user
+
+
+async def test_owner_commands_say_when_no_account_has_the_email(service: AuthService) -> None:
+    with pytest.raises(UnknownAccountError):
+        await service.set_password("nobody@example.com", PASSWORD)
+    with pytest.raises(UnknownAccountError):
+        await service.set_active("nobody@example.com", active=False)
+    with pytest.raises(UnknownAccountError):
+        await service.find_account("nobody@example.com")
+
+
+async def test_password_change_is_logged_without_the_password(
+    service: AuthService, read_logs: ReadLogs
+) -> None:
+    await service.register(NAME, EMAIL, PASSWORD)
+    await service.set_password(EMAIL, SecretStr("another long password"))
+
+    logs = str(read_logs())
+    assert "password_changed" in logs
+    assert "another long password" not in logs
+    assert EMAIL not in logs
+
+
+# --- a demo account: one user, many logins ---
+
+
+async def test_each_login_to_a_demo_account_is_a_visitor_of_its_own(service: AuthService) -> None:
+    demo = await service.create_account(NAME, EMAIL, PASSWORD, UserRole.DEMO)
+
+    first, second = await service.login(EMAIL, PASSWORD), await service.login(EMAIL, PASSWORD)
+    one = await service.get_login_for_token(first.access_token, TokenType.ACCESS)
+    other = await service.get_login_for_token(second.access_token, TokenType.ACCESS)
+
+    assert one.user is demo
+    assert other.user is demo
+    assert one.visitor_id is not None
+    assert other.visitor_id is not None
+    assert one.visitor_id != other.visitor_id
+
+
+async def test_demo_visitor_stays_the_same_through_both_tokens_and_a_refresh(
+    service: AuthService,
+) -> None:
+    await service.create_account(NAME, EMAIL, PASSWORD, UserRole.DEMO)
+    tokens = await service.login(EMAIL, PASSWORD)
+
+    renewed = await service.refresh(tokens.refresh_token)
+
+    visitors = {
+        (await service.get_login_for_token(token, token_type)).visitor_id
+        for token, token_type in [
+            (tokens.access_token, TokenType.ACCESS),
+            (tokens.refresh_token, TokenType.REFRESH),
+            (renewed.access_token, TokenType.ACCESS),
+        ]
+    }
+    assert len(visitors) == 1
+    assert None not in visitors
+
+
+@pytest.mark.parametrize("role", [UserRole.USER, UserRole.ADMIN])
+async def test_normal_account_has_one_history_and_no_visitor(
+    service: AuthService, role: UserRole
+) -> None:
+    user = await service.create_account(NAME, EMAIL, PASSWORD, role)
+    tokens = await service.login(EMAIL, PASSWORD)
+
+    login = await service.get_login_for_token(tokens.access_token, TokenType.ACCESS)
+
+    assert login == Login(user, None)
+    assert "vis" not in jwt.decode(tokens.access_token, options={"verify_signature": False})
+
+
+async def test_token_from_before_an_account_became_a_demo_account_is_refused(
+    service: AuthService, read_logs: ReadLogs
+) -> None:
+    """Without a visitor its chats would be shared with everybody who has such a token."""
+    user = await service.register(NAME, EMAIL, PASSWORD)
+    tokens = await service.login(EMAIL, PASSWORD)
+
+    user.role = UserRole.DEMO
+
+    with pytest.raises(AuthenticationError):
+        await service.get_login_for_token(tokens.access_token, TokenType.ACCESS)
+    with pytest.raises(AuthenticationError):
+        await service.refresh(tokens.refresh_token)
+    assert read_logs()[-1]["reason"] == "demo_without_visitor"
+
+
+async def test_demo_account_that_became_a_normal_one_gets_its_one_history(
+    service: AuthService,
+) -> None:
+    user = await service.create_account(NAME, EMAIL, PASSWORD, UserRole.DEMO)
+    tokens = await service.login(EMAIL, PASSWORD)
+
+    user.role = UserRole.USER
+
+    login = await service.get_login_for_token(tokens.access_token, TokenType.ACCESS)
+    assert login == Login(user, None)

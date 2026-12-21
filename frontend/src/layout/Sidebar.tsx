@@ -11,7 +11,7 @@ import {
   UploadIcon,
 } from '@/components/icons'
 import { Button } from '@/components/ui/button'
-import { useAuth } from '@/features/auth/auth-context'
+import { DEMO_HINT, useAuth } from '@/features/auth/auth-context'
 import { useChat } from '@/features/chat/chat-context'
 import { useChats } from '@/features/chat/useChats'
 import { TYPE_LABELS } from '@/features/documents/document-types'
@@ -219,7 +219,7 @@ function ChatHistory({ onNavigate }: { onNavigate?: () => void }) {
 
 /** `onNavigate` closes the menu on small screens. */
 export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
-  const { openFilePicker } = useUploads()
+  const { canUpload, openFilePicker } = useUploads()
   const { isAnswering, startNew } = useChat()
   const navigate = useNavigate()
   const { pathname } = useLocation()
@@ -264,11 +264,14 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
         ))}
         <button
           type="button"
+          aria-disabled={!canUpload}
+          title={canUpload ? undefined : DEMO_HINT}
           onClick={() => {
+            if (!canUpload) return
             openFilePicker()
             onNavigate?.()
           }}
-          className={NAVIGATION_ROW}
+          className={cn(NAVIGATION_ROW, 'aria-disabled:cursor-default aria-disabled:opacity-60')}
         >
           <UploadIcon />
           Upload Documents

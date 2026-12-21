@@ -40,6 +40,7 @@ from app.models import ContentType, Document, DocumentStatus, User, UserRole
 from app.schemas.auth import AccessTokenResponse, TokenPairResponse
 from app.schemas.chat import ChatDone, ChatText
 from app.schemas.document import DocumentListResponse
+from app.services.auth import Login
 from app.services.health import HealthService
 from tests.files import PDF
 from tests.rate_limit_fakes import FakeRedis, limiter_with
@@ -95,13 +96,13 @@ class FakeAuth:
         self.refreshes += 1
         return AccessTokenResponse(access_token="new", expires_in=900)  # noqa: S106
 
-    async def get_user_for_token(self, token: str, token_type: TokenType) -> User:
+    async def get_login_for_token(self, token: str, token_type: TokenType) -> Login:
         try:
             user_id = decode_token(token, token_type, secret=get_settings().jwt_secret)
         except InvalidTokenError:
             raise AuthenticationError("Not authenticated") from None
         self.users_loaded += 1
-        return User(id=user_id, email="x@example.com", role=UserRole.USER, created_at=NOW)
+        return Login(User(id=user_id, email="x@example.com", role=UserRole.USER, created_at=NOW))
 
 
 class FakeDocuments:

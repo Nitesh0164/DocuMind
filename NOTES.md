@@ -7859,3 +7859,323 @@ gh api repos/Nitesh0164/DocuMind/branches/main/protection/required_status_checks
 - **Not verified:** Dependabot. It reads its file only from `main`, so its first run
   comes after the merge. The layer cache was written by these runs, but how much time it
   saves was not measured.
+
+## 2026-12-20 — Phase 10.3a: demo mode for a closed portfolio server
+
+**Built:** Three switches for a server that shows the project to recruiters and costs
+nothing. Registration can be closed, a `demo` account can read and ask but cannot upload
+or delete, and one limit holds the money of all users together. Every login to the demo
+account gets a chat history of its own. The owner makes accounts with a small command.
+
+**Files:**
+- New: `backend/src/app/manage.py`, `backend/src/app/services/visitor_chats.py`,
+  `backend/migrations/versions/20261221_0900_add_demo_role_and_visitors.py`,
+  `backend/tests/test_manage.py`, `backend/tests/integration/test_demo_account.py`,
+  `frontend/src/features/auth/useAuthProviders.ts`, `frontend/src/features/auth/demo.test.tsx`.
+- Changed (backend): `core/config.py`, `core/security.py`, `models/user.py`,
+  `models/chat.py`, `schemas/auth.py`, `repositories/chat.py`, `repositories/usage.py`,
+  `services/auth.py`, `services/google_auth.py`, `services/chat.py`,
+  `services/chat_history.py`, `services/cost_guard.py`, `api/dependencies.py`,
+  `api/v1/auth.py`, `api/v1/chat.py`, `api/v1/documents.py`, `main.py`, `worker.py`.
+- Changed (frontend): `api/auth.ts`, `api/types.ts`, `features/auth/auth-context.ts`,
+  `LoginPage.tsx`, `RegisterPage.tsx`, `google/GoogleSignIn.tsx`,
+  `features/documents/upload-context.ts`, `UploadProvider.tsx`, `DocumentsPage.tsx`,
+  `DocumentList.tsx`, `features/chat/Composer.tsx`, `Conversation.tsx`,
+  `layout/Sidebar.tsx`, `features/admin/AdminPage.tsx`.
+- Changed (settings): `.env.example`, `.env.prod.example`, `docker-compose.prod.yml`.
+- Changed (tests): 14 existing test files, mostly because a login is now a `Login`
+  (user and visitor) and not only a user.
+
+**How it works:**
+- **Closed registration.** `REGISTRATION_ENABLED=false` makes `POST /auth/register`
+  answer 403 `registration_closed`. The check comes before the email is looked up, so
+  the answer is the same for every email. A first login with Google is refused the same
+  way. A Google account that is already known still logs in. `GET /auth/providers` tells
+  the page, and the page hides the link to the form.
+- **The demo role.** `users.role` can be `demo`. Upload and delete use the new
+  dependencies `FullUploadingUser` and `FullUser`. They answer 403 `demo_read_only`
+  before the file is read. All other routes are unchanged, so a demo account can list,
+  open, search, ask and summarise.
+- **One history per login.** A login to a demo account puts a fresh random number, the
+  visitor, into both tokens as the claim `vis`. Chats are saved with it in the new
+  column `chat_sessions.visitor_id`. Every chat query filters by user and visitor. So
+  two recruiters with the same password never see each other's chats. A refresh keeps
+  the number. Normal accounts have no visitor and work as before.
+- **Old visitor chats go away.** A worker job runs once an hour and removes visitor
+  chats that nobody has used for 7 days and 15 minutes. That is how long the tokens of
+  one login can work, so no token can open such a chat any more.
+- **The limit for all together.** `DAILY_COST_LIMIT_TOTAL_USD` is checked inside
+  `CostGuard.reserve()`, in the same transaction as the limit of one user. A PostgreSQL
+  advisory lock makes all callers wait in a line for the few milliseconds of the check.
+  A reservation counts as spent. Over the limit, the answer is 429
+  `service_limit_reached`.
+- **The owner's command.** `python -m app.manage create-account | set-password |
+  set-active | seed`. The password is typed without echo, or comes as one line on
+  standard input. It is never an argument.
+
+**Key concepts:**
+- **Role-based access with dependencies:** the route names what kind of user it needs
+  (`FullUser`). FastAPI runs the check before the route body. The rule is in one place
+  and shows in the signature.
+- **A claim in a signed token:** the visitor number is inside the signed part of the
+  JWT. The client can read it but cannot change it, because the signature would be
+  wrong. So the server can trust it without a table of sessions.
+- **Advisory lock:** a lock in PostgreSQL that belongs to no row. We lock the number
+  8100002, which only means "the total of today". `pg_advisory_xact_lock` gives it back
+  at the end of the transaction, also after an error.
+- **Lock order:** every caller locks its user row first and the total second. Two
+  callers that take locks in the same order can never wait for each other in a circle,
+  so there is no deadlock.
+- **Reserve, then settle:** the highest possible cost is saved before the model is
+  asked. After the answer the row gets the real cost. Money that was not used is free
+  again at once.
+- **CHECK constraint for an enum:** the roles are text with a rule in the database. A
+  new role means a migration that replaces the rule.
+
+**Decisions:**
+- One shared demo account with a visitor per login. Rejected: one account for each
+  recruiter. Each would need its own copy of the samples and its own embeddings, and a
+  CV goes to many people at once.
+- The visitor lives in the token. Rejected: a table of logins. It would need a write at
+  every login and a clean-up of its own, for nothing that the token cannot carry.
+- The total limit uses an advisory lock in PostgreSQL. Rejected: a counter in Redis.
+  The costs are in PostgreSQL, and a second place could disagree with them after a
+  crash. One transaction cannot.
+- `TotalLimitError` is a kind of `DailyLimitError`. The worker already waits until the
+  next day for that error, and the chat already shows it. Rejected: a new error with
+  new handling in four places.
+- The demo check is on the routes, not in the service. So the owner's `seed` command
+  can still give documents to the demo account through the same service.
+- The command is inside the package (`app/manage.py`). Rejected: `backend/tools/`. The
+  production image holds only the installed package, so a tool there would not exist
+  on the server.
+- The answer cache stays per user, also for a demo account. Two visitors who ask the
+  same question about the same samples get the same answer, and it shows no chat.
+
+**Commands:**
+```
+uv --directory backend run pytest tests/test_manage.py tests/test_auth_service.py tests/test_security.py
+uv --directory backend run pytest -m integration tests/integration/test_demo_account.py tests/integration/test_cost_guard.py tests/integration/test_migrations.py
+npm --prefix frontend test -- src/features/auth/demo.test.tsx
+uv --directory backend run alembic upgrade head
+docker compose exec api python -m app.manage create-account --email demo@example.com --name "Demo" --role demo
+```
+
+**Interview Q&A:**
+1. *Many people share one demo login. How do you keep their chats apart?* Each login
+   gets a random visitor number inside its signed tokens. Chats are saved with it and
+   every query filters by it. Nobody can pick another number, because the token is
+   signed. A chat of another visitor answers 404, the same as a chat that does not
+   exist.
+2. *Two requests arrive at the same moment and only one fits the budget. What happens?*
+   Both must take the same advisory lock inside their transaction. The first one sees
+   room, saves its reservation and commits. Only then the second one reads the sum, sees
+   the reservation and is refused. A test runs 20 calls of 10 users through two guards,
+   and exactly 3 get through.
+3. *Why is the limit checked against the highest possible cost and not the real one?*
+   The real cost is known only after the answer. If we waited for it, many calls could
+   start while the budget still looks free. So each call first books the worst case and
+   gives back the rest.
+
+**Gotchas:**
+- **86 tests answered 500 after the first version.** The demo check was a dependency
+  of its own that asked the real login service. Tests replace `get_uploading_user`, not
+  that one. Fix: the check is built on the dependencies that exist, so every old
+  override still works.
+- **The worker would have loaded the whole chat service** for one delete. The job got
+  a small service of its own, `visitor_chats.py`.
+- **A token from before an account became a demo account has no visitor.** It is
+  refused with 401. Otherwise all such tokens would share one history.
+- **The way back of the migration is closed** while a demo account or a visitor chat
+  exists. Going back would turn a demo account into a normal one that can upload.
+- **Three older migration tests failed.** They compare rows with what they were, and
+  the new column was not in the old rows. They now leave out `visitor_id`, like
+  `google_sub` before.
+- **I ran prettier by mistake and it re-styled 47 frontend files.** The project has no
+  prettier. I restored the files from the last commit and made the edits again.
+- **Checked:** ruff, ruff format, mypy (also with `--platform linux`); 2239 unit tests
+  with 81.89% coverage; 296 integration tests in the files this step touches; 295
+  Vitest tests, ESLint and the build. The service files of this step are at 80% or more
+  with their integration tests.
+- **Not verified:** the full integration suite and the browser tests were not run again
+  here. CI runs both. The shared demo account also shares the limit of 10 logins in 15
+  minutes and the daily limit of one user. `docs/demo-server.md` says how to set them.
+
+## 2026-12-21 — Phase 10.3b: HTTPS edge, server guide and ARM build for the demo
+
+**Built:** Everything the free demo server needs besides the app itself. A second Compose
+file puts a Caddy container in front for HTTPS. A settings example keeps the demo closed
+and cheap. New `make` targets make accounts and give the samples to one. A guide lists
+the owner's steps on the server, and a workflow builds and starts the images on ARM.
+Nothing is deployed.
+
+**Files:**
+- New: `docker-compose.demo.yml`, `deploy/caddy/Dockerfile`, `deploy/caddy/Caddyfile`,
+  `.env.demo.example`, `.github/workflows/arm-images.yml`, `docs/demo-server.md`,
+  `backend/tests/test_demo_stack.py`, `backend/tests/test_arm_workflow.py`.
+- Changed: `Makefile` (`PROD_EXTRA_FILE`, `prod-account`, `prod-password`, `prod-seed`,
+  the `demo-` targets), `deploy/backup.sh`, `deploy/restore.sh`, `deploy/smoke.sh`,
+  `.gitignore`, `.pre-commit-config.yaml`, `.github/dependabot.yml`,
+  `.env.prod.example`, `docs/deployment.md`, `docs/data-lifecycle.md`,
+  `backend/tests/test_ci_workflow.py`.
+
+**How it works:**
+- **The chain.** internet → Caddy (80, 443) → nginx → API. Caddy gets a certificate from
+  Let's Encrypt for the name in `DEMO_DOMAIN`, renews it, and sends plain HTTP on to
+  HTTPS. It passes everything on to nginx and does nothing else.
+- **Who is believed.** Caddy has a fixed address (`10.91.0.2`) on a network of its own.
+  The second Compose file sets `TRUSTED_PROXIES` of nginx to exactly that address. So
+  nginx believes "the visitor came by HTTPS" and "this is the visitor's address" from
+  Caddy only. Caddy itself believes nobody: it writes both headers anew.
+- **The second file.** Compose merges `-f docker-compose.prod.yml -f
+  docker-compose.demo.yml`: the second adds the service `caddy` and two keys of
+  `frontend`. The Makefile adds the second file when `PROD_EXTRA_FILE` is set, and the
+  `demo-` targets set it together with `.env.demo`.
+- **Caddy without any right.** Our image takes the "may open low ports" right off the
+  program and gives `/data` to user 10003. The container runs with `cap_drop: ALL`, a
+  read-only file system and limits, like the others.
+- **Accounts.** `make demo-account email=.. name=.. role=..` runs `python -m app.manage`
+  inside the API container. `make demo-seed` starts a short-lived container that sees
+  `sample_data/` read-only and uploads the PDFs through the normal service.
+- **ARM.** The workflow `arm-images.yml` runs only by hand, on GitHub's ARM machine. It
+  builds the four images, starts the demo stack with made-up secrets and the name
+  `localhost`, runs the smoke check, asks through Caddy by HTTPS, makes an account and
+  logs in.
+
+**Key concepts:**
+- **Reverse proxy chain and trust:** every proxy can write `X-Forwarded-For`. So each one
+  must believe only the proxy directly in front of it, by address. One hop that believes
+  everybody lets a visitor pick an address and walk around every rate limit.
+- **ACME and Let's Encrypt:** the server proves that it controls a name by answering a
+  question on port 80 or 443. That is why those two ports must be open and the name must
+  already point at the machine.
+- **Public Suffix List:** `duckdns.org` is on it, so each free name counts as its own
+  domain for the limits of Let's Encrypt and for cookies. A name under a domain that is
+  not on the list shares its limits with every other user of that domain.
+- **Compose override files:** later files are merged over earlier ones, key by key. Maps
+  like `environment` and `networks` are merged, so a second file can add without
+  repeating.
+- **File capabilities:** a right stored on a program file. A container that has dropped
+  all capabilities cannot even start such a program. Inside a container Docker lets
+  every user open ports below 1024 anyway, so the right is not needed.
+- **`workflow_dispatch`:** a workflow that only runs when a person starts it. It is not
+  a check of pull requests.
+
+**Decisions:**
+- Caddy in front of nginx. Rejected: teaching nginx to get certificates (certbot, a
+  timer, reloads). Caddy does it alone, and nginx stays the one place for the page
+  headers and limits.
+- A second Compose file. Rejected: a profile or more switches in the first file. The
+  production file stays what CI tests, and the demo cannot change it by accident.
+- Our own Caddy image. Rejected: the official image as it is. It would need either root
+  or an added capability to start and to write its volume.
+- Caddy listens on 80 and 443 inside the container. Rejected: 8080 and 8443 inside. The
+  first try did that, and the redirect to HTTPS then named port 8443.
+- No email for Let's Encrypt and no name in the repository. The name comes from
+  `.env.demo`, which Git ignores.
+- The demo settings are a complete file of their own. Rejected: "copy `.env.prod` and
+  change five lines". A test can check a file, not a habit.
+- The smoke check asks `GET /auth/providers` to see that registration is closed.
+  Rejected: trying to register. On a server that is open by mistake, that would make an
+  account.
+- Dependabot PR #17 is reviewed and left open for the owner. It is not closed and no
+  ignore rule is added without a decision.
+
+**Commands:**
+```
+uv --directory backend run pytest tests/test_demo_stack.py tests/test_arm_workflow.py
+docker compose --env-file .env.demo.example -f docker-compose.prod.yml -f docker-compose.demo.yml config   # stops: DEMO_DOMAIN is empty
+gh workflow run arm-images.yml        # after the merge: builds and starts on ARM
+make demo-up                          # on the server only. See docs/demo-server.md
+```
+
+**Interview Q&A:**
+1. *How does your app get HTTPS without a paid domain or a paid load balancer?* A Caddy
+   container in front gets a free certificate from Let's Encrypt for a free DuckDNS name
+   and renews it. It forwards to nginx on a private network. nginx trusts only Caddy's
+   fixed address for the visitor's address and for "came by HTTPS".
+2. *Why must a proxy not simply pass on `X-Forwarded-For`?* Because the visitor can send
+   that header too. If any hop keeps what it received, the visitor chooses the address
+   that the rate limits count. Each hop overwrites it with what it saw itself, or
+   believes it only from a known proxy address.
+3. *How did you test a deployment without deploying?* In layers. Tests read the files and
+   fail on a broken rule. A stand-in API behind the real nginx and the real Caddy showed
+   the headers. Then the whole stack ran once on my machine with made-up secrets and the
+   name `localhost`. What needs the real server is listed as not checked.
+
+**Gotchas:**
+- **Ports 8080 and 8443 inside Caddy broke the redirect.** Caddy puts its HTTPS port
+  into the redirect, so visitors would have been sent to `:8443`. With 80 and 443 inside
+  the container the redirect is right, and no capability is needed for them in Docker.
+- **A program with a file capability does not start under `cap_drop: ALL`.** The image
+  removes it with `setcap -r`.
+- **`backup.sh` would have broken the demo.** Its last step starts the app again from
+  the first Compose file alone. nginx would have come back without Caddy's address. The
+  three scripts now add the second file when `PROD_EXTRA_FILE` is set. Checked: after a
+  backup nginx still trusted `10.91.0.2`.
+- **Building four images at once failed on my machine** ("frontend grpc server closed
+  unexpectedly") while other containers were running. One after the other worked. The
+  guide has the loop.
+- **The pre-commit hook blocks every `.env.*` file.** `.env.demo.example` is now allowed
+  by name, and a test checks that `.env.demo` itself is still blocked.
+- **On Docker Desktop every visitor looks like Docker's gateway.** So the real visitor
+  address through Caddy could not be shown here. The guide says how to check it on the
+  server.
+- **Checked:** ruff, ruff format, mypy; 2271 unit tests with 81.89% coverage; the
+  pre-commit hooks on the changed files; the demo stack once on my machine (details in
+  `docs/demo-server.md`).
+- **Not verified:** a real certificate, DuckDNS, Oracle's two firewalls, the build on
+  ARM (the workflow has not run: it exists only on this branch), memory on the server,
+  and any paid call. PLAN.md and CLAUDE.md still say "Render": that is Phase 10.3d.
+
+## 2026-12-21 — Phase 10.3b (addition): Dependabot leaves the local model image to a person
+
+**Built:** One ignore rule for Dependabot, after the review of its pull request #17. The
+image of the optional llama-server is no longer updated by a bot. This replaces the line
+in the entry above that said no rule would be added: the owner has decided.
+
+**Files:** `.github/dependabot.yml`, `docker-compose.yml` (a comment), `finetune/README.md`
+(new part "The version of llama-server"), `docs/deployment.md` (blocker 15),
+`backend/tests/test_ci_workflow.py`.
+
+**How it works:** In the `docker-compose` part of `dependabot.yml`, the rule
+`dependency-name: ggml-org/llama.cpp` has no `update-types`. So every update of that image
+is ignored, also a new checksum of the same tag. A person changes the checksum, and only
+together with a new evaluation of the local model. The README lists the four steps.
+
+**Key concepts:**
+- **A moving tag:** `server` is the newest nightly build of llama.cpp. It has no version
+  number, so Dependabot can only say "from server to server" and has no changelog.
+- **A green check must test the change:** CI never starts llama-server. All six checks of
+  #17 were green and proved nothing about the new image.
+- **Dependency name in Dependabot:** for images it is the name without the registry and
+  without the tag: `ggml-org/llama.cpp`, not `ghcr.io/ggml-org/llama.cpp:server`.
+
+**Decisions:**
+- Ignore this one image. Rejected: merging #17. Low risk, but an untested change every
+  month, and the numbers in `finetune/MODEL_CARD.md` belong to the old build.
+- Rejected: removing the checksum, or ignoring all images of the compose files. PostgreSQL
+  and Redis still get their updates, and every other rule is unchanged. A test lists all
+  rules, so a new one cannot slip in.
+
+**Commands:**
+```
+uv --directory backend run pytest tests/test_ci_workflow.py -k dependabot
+docker buildx imagetools inspect ghcr.io/ggml-org/llama.cpp:server     # the newest checksum, no download
+gh pr close 17 --comment "Ignored on purpose: this image is updated by hand with a new evaluation of the local model. See finetune/README.md."
+```
+
+**Interview Q&A:**
+1. *Why not let the bot update everything?* An update is only safe if a check tests it.
+   This image is optional and never started in CI, so its pull requests would be merged
+   blind.
+2. *Why pin an image by checksum at all?* A tag can point to other code tomorrow. A
+   checksum names one exact image, so what was evaluated is what runs.
+3. *How do you keep such an exception from growing?* A test compares the whole list of
+   ignore rules with the expected one, and checks that the rule names exactly the image
+   of the `llama` service.
+
+**Gotchas:**
+- Dependabot reads its file only from `main`. The rule works after the merge. Until
+  then #17 stays open, and closing it is the owner's step.
+- **Not verified:** that Dependabot honours the rule. That shows in its next monthly run.
