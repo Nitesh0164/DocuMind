@@ -8348,3 +8348,133 @@ uv --directory backend run python -c "import json;print(json.load(open('../evals
   plan was not rewritten: only the line of 10.3 changed.
 - **Not done in 11.1:** the live link, a demo video, a licence file. Each needs the
   owner.
+
+## 2026-12-21 — Phase 11.2: architecture, API and runbook guides
+
+**Built:** Three guides in `docs/`, written from the code and not from memory.
+`architecture.md` explains every part and why it is built that way. `api.md` lists every
+route, error code, rate limit and stream event. `runbook.md` says what to do on the
+server. No application code, test, setting or container changed.
+
+**Files:**
+- `docs/architecture.md` (new): the system, the code layers, the database with a
+  diagram, logins, the way from an upload to a searchable document, images and videos,
+  RAG, the agent, the model layer, cost controls, rate limits, deletion, the frontend,
+  deployment, a security table, and the limitations.
+- `docs/api.md` (new): conventions, the error form and all 44 codes, the rate-limit
+  rules, the 24 routes with examples, the four stream events, limits, and what the API
+  does not have.
+- `docs/runbook.md` (new): the commands, a two-minute look at the server, update,
+  accounts, keys and secrets, backup and restore, stopping the spending, reading the
+  logs, queries for the database, and a part "when something is wrong" by symptom.
+- `docs/README.md`: links to the three guides.
+- `README.md`: links to the guides in three places. Roadmap item 8 is now only the demo
+  video.
+- `docs/deployment.md`: one paragraph under "Changing a secret" (see Gotchas).
+- `PLAN.md`: 11.2 marked as done.
+
+**How it works:**
+1. *The source was the code.* The routes and schemas came from the OpenAPI description
+   that the app generates itself (`create_app().openapi()`, with made-up settings as in
+   `tests/conftest.py`). The error codes came from every class with `code = "..."`. The
+   limits came from the constants and `core/config.py`. The log events came from every
+   `logger.info/warning/error` call.
+2. *Each guide has one reader.* `architecture.md` is for somebody who wants to
+   understand (an interviewer, or me in six months). `api.md` is for somebody who writes
+   a client. `runbook.md` is for somebody with a problem at the server, so it is sorted
+   by symptom, not by component.
+3. *The guides link, and do not repeat.* The container details stay in `deployment.md`,
+   the deletion story in `data-lifecycle.md`. The new guides give the short version and
+   the link.
+4. *Every claim was checked against a file* after writing. That found eight mistakes in
+   the first drafts (see Gotchas).
+
+**Key concepts:**
+- **Source of truth.** A document that is written from memory describes the system that
+  the author meant to build. A document that is written from the code describes the
+  system that runs. FastAPI makes this easy for the API: the OpenAPI description is made
+  from the same Pydantic classes that check the requests, so it cannot be out of date.
+- **Runbook.** A list of steps for known situations, written before they happen. Its
+  reader is under stress, so it is sorted by what they see ("logins answer 503"), gives
+  the command, and says what the answer means. Explanations belong somewhere else.
+- **API contract.** What a client may rely on: paths, fields, status codes, error
+  codes. `code` is for programs and stays stable. `message` is for people and may be
+  reworded. That is why the error table lists codes and not messages.
+- **Stateless questions.** Each `POST /chat` sends the rules, the passages and one
+  question to the model. The conversation is only a place to save. This is the most
+  surprising fact for a reader, so all three guides say it.
+- **Fail closed.** If the counter store is down, a route that costs money or gives out
+  a login answers 503. The other choice, "fail open", would let every request through
+  exactly when nobody can count. The runbook explains this, because from outside it
+  looks like a broken login.
+
+**Decisions:**
+- **Three hand-written guides, not generated docs.** Rejected: a site made from
+  docstrings (MkDocs or Sphinx). It would be a new tool to install and keep alive, and
+  generated pages list functions. They do not say why PostgreSQL decides which index
+  counts.
+- **`api.md` written by hand, although Swagger UI exists.** Rejected: only pointing to
+  `/api/v1/docs`. Production switches it off, it cannot describe the event stream, and
+  it does not say which code means what to do. The hand-written page was checked
+  against the generated one.
+- **Limitations inside the guides, not in a file of their own.** A reader meets "each
+  question stands alone" where the prompt is explained. A separate file is skipped.
+- **The runbook says what was never tried on the server.** Rejected: writing it as if
+  every command had been run there. A runbook that fails at 2 a.m. is worse than one
+  that says "not tried".
+- **No live address in any file**, as before. The guides say `NAME.duckdns.org`.
+
+**Commands:**
+```
+git status --short                                   # 4 changed files, 3 new ones
+python <scratch>/check_links.py . README.md docs/*.md   # 147 links, 0 problems
+backend/.venv/Scripts/pre-commit.exe run --files README.md PLAN.md NOTES.md docs/*.md
+uv --directory backend run pytest tests/test_demo_stack.py tests/test_arm_workflow.py \
+  tests/test_ci_workflow.py tests/test_production_stack.py -q
+```
+Read the guides on GitHub once: the four Mermaid diagrams are drawn there.
+
+**Interview Q&A:**
+1. *Walk me through what happens when a user asks a question.* Rate limit, login, and a
+   check that the conversation is theirs. A look into the answer cache. The question is
+   embedded, ChromaDB returns the 10 nearest chunks of this owner, and PostgreSQL
+   confirms that each belongs to a ready document of this user. The best 5 go to the
+   model as JSON, with the rules in the system message. The answer streams through a
+   filter that lets only cited text pass. Question and answer are saved in one
+   transaction, the cost is read from the usage rows, and the last event carries the
+   sources and the cost.
+2. *Why is PostgreSQL the truth, and not the vector database?* ChromaDB does not know
+   users, and it cannot check a condition while it writes. So every attempt of the
+   worker writes under an index of its own, and one transaction in PostgreSQL decides
+   which index counts. Every search hit is confirmed in PostgreSQL before it is used. If
+   ChromaDB were wrong or stale, the worst case is a missing passage, never a passage of
+   another user.
+3. *How would you find out why a user's request failed?* Every error answer has a
+   `request_id`, and the header `X-Request-ID` has it too. Every log line of that
+   request carries it, and so do the lines of the worker job that an upload or a delete
+   started. One `grep` over the logs of the API and the worker shows the whole story.
+
+**Gotchas:**
+- **Eight mistakes in my first drafts, found by checking against the code.** The
+  refresh token is in the *session* storage of the tab, not "the browser's storage".
+  The setting is `RATE_LIMIT_LOGIN_IP`, not `RATE_LIMIT_LOGIN`. `.env.prod.example` is in
+  the repository root, not in `backend/`. The page does **not** show the `request_id`:
+  it is only in the answer. `request_finished` has no `user_id`. The secret files that
+  `make_secrets.py` writes are read-only (`0444`), so a plain `>` into them fails. A
+  failed migration does not make the API "wait for ever": it is not started. The report
+  tool is used only if the question asks for a report.
+- **Changing a secret file may not reach a running container.** `deployment.md` said
+  "replace the file, then `make prod-up`". Compose compares the settings of a container,
+  not the content of a file, so it may see nothing to do, and the app keeps the old
+  value until it is started again. The runbook now gives the command with
+  `--force-recreate`, and `deployment.md` points to it. **Not tried:** I did not change
+  a secret on a running stack to see it. This comes from how Compose works.
+- **There is no `demo-restore` target.** The runbook gives the long form with
+  `PROD_ENV_FILE` and `PROD_EXTRA_FILE`, which `deploy/restore.sh` reads.
+- **`make demo-smoke` fails on the open server** at its registration line. Known since
+  10.3d, and now also in the runbook.
+- **Not verified:** the Mermaid diagrams were not rendered here, and no command of the
+  runbook was run on the live server. The server, its data and its secrets were not
+  touched.
+- **Not done in 11.2:** the live link in the README, a demo video and a licence file.
+  Each needs the owner.

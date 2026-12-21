@@ -200,3 +200,7 @@ Phase 11 — Docs + demo (docs/readme)
 
 11.2 docs/: architecture.md, api.md, runbook.md (deploy, rotate keys, debug).
 
+&#x20;    Done on 2026-12-21. Written from the code, with the limitations in
+
+&#x20;    each guide. The runbook's commands were not tried on the live server.
+
