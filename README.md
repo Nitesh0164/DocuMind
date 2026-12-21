@@ -145,6 +145,9 @@ routes (app/api)  ->  services (app/services)  ->  repositories  ->  models (SQL
 - Logs are JSON, with a request id on every line. Errors have one form:
   `{code, message, request_id}`.
 
+More: [docs/architecture.md](docs/architecture.md) explains every part, with the tables
+of the database. [docs/api.md](docs/api.md) lists every route.
+
 ## Technologies
 
 | Area | Used |
@@ -339,6 +342,8 @@ server, by hand.
   checked on it.
 - [docs/deployment.md](docs/deployment.md): the production stack, secrets, backup and
   restore, and the list of open points.
+- [docs/runbook.md](docs/runbook.md): the daily work on the server: update, accounts,
+  keys, logs, and what to do when something is wrong.
 
 ## Limitations
 
@@ -417,7 +422,7 @@ In rough order of importance:
 5. Alerts for unhealthy containers and a full disk, and backups copied off the machine.
 6. PDF export of reports.
 7. Scored evaluations for images, videos and the agent.
-8. Architecture, API and runbook guides in `docs/` (Phase 11.2), and a demo video.
+8. A demo video.
 
 ## Repository layout and further reading
 
@@ -435,6 +440,9 @@ docs/        guides
 |---|---|
 | [PLAN.md](PLAN.md) | The phases of the project |
 | [NOTES.md](NOTES.md) | The build diary: what each step built, why, and what went wrong |
+| [docs/architecture.md](docs/architecture.md) | How every part works: database, logins, ingestion, RAG, agent, cost controls, and the limitations |
+| [docs/api.md](docs/api.md) | Every route, the error codes, the rate limits and the events of the answer stream |
+| [docs/runbook.md](docs/runbook.md) | Running the server: update, accounts, keys, backup, logs, troubleshooting |
 | [docs/deployment.md](docs/deployment.md) | The production stack and its open points |
 | [docs/demo-server.md](docs/demo-server.md) | The server on Azure |
 | [docs/data-lifecycle.md](docs/data-lifecycle.md) | What must be removed when a document or a user is deleted |

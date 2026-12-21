@@ -123,6 +123,12 @@ Windows drives have no Linux rights. Use Linux for a real server.
 | `postgres_password` | First `ALTER USER documind PASSWORD '...'` in the database, then write the same value into `postgres_password` and `database_url`. The file alone changes nothing: PostgreSQL reads it only when its volume is empty |
 | `redis_password` | Write the same value into `redis_password` and `redis_url`, then `make prod-up` |
 
+A running container keeps the value that it read at its start, and Compose does not look
+into a secret file. If `make prod-up` changes nothing after a new file, replace the
+containers yourself. The commands are in
+[runbook.md](runbook.md#keys-and-secrets). Changing a secret was not tried on a running
+server.
+
 ## What protects each container
 
 `backend/tests/test_production_stack.py` reads the compose file and fails if one of these

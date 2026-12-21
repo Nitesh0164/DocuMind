@@ -1,7 +1,20 @@
 # Documentation
 
-The [README](../README.md) in the repository root is the overview. Architecture, API
-and runbook guides are written in Phase 11.2.
+The [README](../README.md) in the repository root is the overview.
+
+**How it is built and how to use it**
+
+- [architecture.md](architecture.md): every part of the system and why it is built that
+  way: the containers, the code layers, the database, logins, the way from an upload to
+  a searchable document, images and videos, answering a question, the agent, the model
+  layer, cost controls, rate limits, and the limitations.
+- [api.md](api.md): every route with its request, its answer and its errors, the rate
+  limits, and the events of the answer stream.
+- [runbook.md](runbook.md): the work on the server: update, accounts, keys and secrets,
+  backup and restore, stopping the spending, reading the logs, and what to do when
+  something is wrong.
+
+**Single topics**
 
 - [data-lifecycle.md](data-lifecycle.md): what must be cleaned up when users or documents
   are deleted. Read it before Phases 3, 6 and 9.
